@@ -1,0 +1,2774 @@
+// fang - linear-time Thompson NFA / PikeVM regex engine with SIMD prefilter extraction
+#![dialect(Rust)]
+
+use crate::search::{
+    LiteralSearcher, MultiLiteralSearcher, ascii_lower, ascii_other_case, is_word_byte,
+    find_line_end, memchr_byte, scan_byte_range_u8, scan_byte_range_plus1_u8,
+};
+
+#[derive(Clone, Copy)]
+pub struct ByteClass {
+    pub bits: [u64; 4],
+}
+
+impl ByteClass {
+    pub fn empty() -> Self {
+        ByteClass { bits: [0, 0, 0, 0] }
+    }
+
+    pub fn full() -> Self {
+        ByteClass { bits: [!0u64, !0u64, !0u64, !0u64] }
+    }
+
+    #[inline(always)]
+    pub fn add(&mut self, b: u8) {
+        let idx = (b >> 6) as usize;
+        let bit = (b & 63) as u32;
+        self.bits[idx] |= 1u64 << bit;
+    }
+
+    #[inline(always)]
+    pub fn add_range(&mut self, lo: u8, hi: u8) {
+        let mut c = lo as usize;
+        let end = hi as usize;
+        while c <= end {
+            self.add(c as u8);
+            c += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_icase(&mut self, b: u8) {
+        self.add(b);
+        self.add(ascii_other_case(b));
+    }
+
+    #[inline(always)]
+    pub fn union_with(&mut self, other: &ByteClass) {
+        self.bits[0] |= other.bits[0];
+        self.bits[1] |= other.bits[1];
+        self.bits[2] |= other.bits[2];
+        self.bits[3] |= other.bits[3];
+    }
+
+    #[inline(always)]
+    pub fn invert(&mut self) {
+        self.bits[0] = !self.bits[0];
+        self.bits[1] = !self.bits[1];
+        self.bits[2] = !self.bits[2];
+        self.bits[3] = !self.bits[3];
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, b: u8) -> bool {
+        let idx = (b >> 6) as usize;
+        let bit = (b & 63) as u32;
+        ((self.bits[idx] >> bit) & 1) != 0
+    }
+
+    pub fn digits() -> Self {
+        let mut c = Self::empty();
+        c.add_range(b'0', b'9');
+        c
+    }
+
+    pub fn word() -> Self {
+        let mut c = Self::empty();
+        c.add_range(b'0', b'9');
+        c.add_range(b'A', b'Z');
+        c.add_range(b'a', b'z');
+        c.add(b'_');
+        c.add_range(128, 255);
+        c
+    }
+
+    pub fn space() -> Self {
+        let mut c = Self::empty();
+        c.add(b' ');
+        c.add(b'\t');
+        c.add(b'\n');
+        c.add(b'\r');
+        c.add(0x0b);
+        c.add(0x0c);
+        c
+    }
+
+    pub fn contiguous_range(&self) -> Option<(u8, u8)> {
+        if self.contains(b'\n') {
+            return None;
+        }
+        let mut lo: Option<u8> = None;
+        let mut hi: u8 = 0;
+        let mut cnt: usize = 0;
+        let mut b: usize = 0;
+        while b < 256 {
+            if self.contains(b as u8) {
+                if lo.is_none() {
+                    lo = Some(b as u8);
+                }
+                hi = b as u8;
+                cnt += 1;
+            }
+            b += 1;
+        }
+        if let Some(l) = lo {
+            let span = (hi as usize) - (l as usize) + 1;
+            if span == cnt && span >= 2 && span <= 32 {
+                return Some((l, hi));
+            }
+        }
+        None
+    }
+
+    /// Detects a single contiguous byte range [lo..=hi] plus 1 extra byte (e.g. [A-Z_]).
+    pub fn range_plus1(&self) -> Option<(u8, u8, u8)> {
+        if self.contains(b'\n') {
+            return None;
+        }
+        let mut runs: Vec<(u8, u8)> = Vec::new();
+        let mut b: usize = 0;
+        while b < 256 {
+            if self.contains(b as u8) {
+                let start = b as u8;
+                while b + 1 < 256 && self.contains((b + 1) as u8) {
+                    b += 1;
+                }
+                runs.push((start, b as u8));
+                if runs.len() > 2 {
+                    return None;
+                }
+            }
+            b += 1;
+        }
+        if runs.len() == 2 {
+            let (l0, h0) = runs[0];
+            let (l1, h1) = runs[1];
+            if l1 == h1 {
+                return Some((l0, h0, l1));
+            }
+            if l0 == h0 {
+                return Some((l1, h1, l0));
+            }
+        }
+        None
+    }
+
+    pub fn single_byte(&self) -> Option<u8> {
+        let mut found: Option<u8> = None;
+        let mut w = 0usize;
+        while w < 4 {
+            let mut v = self.bits[w];
+            while v != 0 {
+                let tz = v.trailing_zeros() as usize;
+                let b = (w * 64 + tz) as u8;
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(b);
+                v &= v - 1;
+            }
+            w += 1;
+        }
+        found
+    }
+
+    pub fn count(&self) -> usize {
+        (self.bits[0].count_ones()
+            + self.bits[1].count_ones()
+            + self.bits[2].count_ones()
+            + self.bits[3].count_ones()) as usize
+    }
+}
+
+#[derive(Clone)]
+pub enum Ast {
+    Empty,
+    Byte(u8),
+    ByteIcase(u8),
+    Class(ByteClass),
+    Any { dotall: bool },
+    AnchorStart,
+    AnchorEnd,
+    AnchorTextStart,
+    AnchorTextEnd,
+    WordBoundary,
+    NotWordBoundary,
+    Concat(Vec<Ast>),
+    Alt(Vec<Ast>),
+    Repeat {
+        expr: Box<Ast>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+    Capture {
+        index: usize,
+        expr: Box<Ast>,
+    },
+}
+
+struct Parser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    ignore_case: bool,
+    dotall: bool,
+    next_cap: usize,
+    cap_names: Vec<(String, usize)>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a [u8], ignore_case: bool, dotall: bool) -> Self {
+        Parser {
+            src,
+            pos: 0,
+            ignore_case,
+            dotall,
+            next_cap: 1,
+            cap_names: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.pos < self.src.len() {
+            Some(self.src[self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        if self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            self.pos += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn parse_alt(&mut self) -> Result<Ast, String> {
+        let mut branches = Vec::new();
+        branches.push(self.parse_concat()?);
+        while self.peek() == Some(b'|') {
+            self.bump();
+            branches.push(self.parse_concat()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(Ast::Alt(branches))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Result<Ast, String> {
+        let mut items = Vec::new();
+        while let Some(b) = self.peek() {
+            if b == b')' || b == b'|' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let item = self.parse_quantifier(atom)?;
+            if !matches!(item, Ast::Empty) {
+                items.push(item);
+            }
+        }
+        if items.is_empty() {
+            Ok(Ast::Empty)
+        } else if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(Ast::Concat(items))
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<Ast, String> {
+        let b = match self.bump() {
+            Some(c) => c,
+            None => return Ok(Ast::Empty),
+        };
+        match b {
+            b'.' => Ok(Ast::Any { dotall: self.dotall }),
+            b'^' => Ok(Ast::AnchorStart),
+            b'$' => Ok(Ast::AnchorEnd),
+            b'*' | b'+' | b'?' => Err(format!("unexpected quantifier '{}'", b as char)),
+            b'(' => self.parse_group(),
+            b'[' => self.parse_class(),
+            b'\\' => self.parse_escape(),
+            c => Ok(self.make_byte_ast(c)),
+        }
+    }
+
+    fn make_byte_ast(&self, b: u8) -> Ast {
+        if self.ignore_case && ((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) {
+            Ast::ByteIcase(ascii_lower(b))
+        } else {
+            Ast::Byte(b)
+        }
+    }
+
+    fn parse_group(&mut self) -> Result<Ast, String> {
+        let saved_ic = self.ignore_case;
+        let saved_da = self.dotall;
+
+        if self.peek() == Some(b'?') {
+            self.bump();
+            match self.peek() {
+                Some(b':') => {
+                    self.bump();
+                    let inner = self.parse_alt()?;
+                    if self.bump() != Some(b')') {
+                        return Err("unclosed non-capturing group".to_string());
+                    }
+                    self.ignore_case = saved_ic;
+                    self.dotall = saved_da;
+                    return Ok(inner);
+                }
+                Some(b'P') | Some(b'<') => {
+                    if self.peek() == Some(b'P') {
+                        self.bump();
+                        if self.bump() != Some(b'<') {
+                            return Err("expected '<' after '(?P'".to_string());
+                        }
+                    } else {
+                        self.bump();
+                    }
+                    let name_start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c == b'>' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                    let name_end = self.pos;
+                    if self.bump() != Some(b'>') {
+                        return Err("unclosed named capture group".to_string());
+                    }
+                    let name = String::from_utf8_lossy(&self.src[name_start..name_end]).to_string();
+                    let idx = self.next_cap;
+                    self.next_cap += 1;
+                    self.cap_names.push((name, idx));
+                    let inner = self.parse_alt()?;
+                    if self.bump() != Some(b')') {
+                        return Err("unclosed named capture group".to_string());
+                    }
+                    self.ignore_case = saved_ic;
+                    self.dotall = saved_da;
+                    return Ok(Ast::Capture {
+                        index: idx,
+                        expr: Box::new(inner),
+                    });
+                }
+                _ => {
+                    let mut neg = false;
+                    let mut new_ic = self.ignore_case;
+                    let mut new_da = self.dotall;
+                    loop {
+                        match self.peek() {
+                            Some(b'-') => {
+                                neg = true;
+                                self.bump();
+                            }
+                            Some(b'i') => {
+                                new_ic = !neg;
+                                self.bump();
+                            }
+                            Some(b's') => {
+                                new_da = !neg;
+                                self.bump();
+                            }
+                            Some(b'm') | Some(b'u') | Some(b'U') => {
+                                self.bump();
+                            }
+                            Some(b')') => {
+                                self.bump();
+                                self.ignore_case = new_ic;
+                                self.dotall = new_da;
+                                return Ok(Ast::Empty);
+                            }
+                            Some(b':') => {
+                                self.bump();
+                                self.ignore_case = new_ic;
+                                self.dotall = new_da;
+                                let inner = self.parse_alt()?;
+                                if self.bump() != Some(b')') {
+                                    return Err("unclosed flag group".to_string());
+                                }
+                                self.ignore_case = saved_ic;
+                                self.dotall = saved_da;
+                                return Ok(inner);
+                            }
+                            _ => return Err("unsupported or malformed (?...) group".to_string()),
+                        }
+                    }
+                }
+            }
+        }
+
+        let idx = self.next_cap;
+        self.next_cap += 1;
+        let inner = self.parse_alt()?;
+        if self.bump() != Some(b')') {
+            return Err("unclosed '('".to_string());
+        }
+        self.ignore_case = saved_ic;
+        self.dotall = saved_da;
+        Ok(Ast::Capture {
+            index: idx,
+            expr: Box::new(inner),
+        })
+    }
+
+    fn parse_escape(&mut self) -> Result<Ast, String> {
+        let c = match self.bump() {
+            Some(b) => b,
+            None => return Err("trailing backslash".to_string()),
+        };
+        match c {
+            b'd' => Ok(Ast::Class(ByteClass::digits())),
+            b'D' => {
+                let mut cls = ByteClass::digits();
+                cls.invert();
+                Ok(Ast::Class(cls))
+            }
+            b'w' => Ok(Ast::Class(ByteClass::word())),
+            b'W' => {
+                let mut cls = ByteClass::word();
+                cls.invert();
+                Ok(Ast::Class(cls))
+            }
+            b's' => Ok(Ast::Class(ByteClass::space())),
+            b'S' => {
+                let mut cls = ByteClass::space();
+                cls.invert();
+                Ok(Ast::Class(cls))
+            }
+            b'b' => Ok(Ast::WordBoundary),
+            b'B' => Ok(Ast::NotWordBoundary),
+            b'A' => Ok(Ast::AnchorTextStart),
+            b'z' => Ok(Ast::AnchorTextEnd),
+            b'n' => Ok(Ast::Byte(b'\n')),
+            b'r' => Ok(Ast::Byte(b'\r')),
+            b't' => Ok(Ast::Byte(b'\t')),
+            b'x' => {
+                let h1 = self.bump().ok_or_else(|| "incomplete \\x escape".to_string())?;
+                let h2 = self.bump().ok_or_else(|| "incomplete \\x escape".to_string())?;
+                let v = hex_val(h1).ok_or_else(|| "invalid hex in \\x".to_string())? * 16
+                    + hex_val(h2).ok_or_else(|| "invalid hex in \\x".to_string())?;
+                Ok(self.make_byte_ast(v))
+            }
+            other => Ok(self.make_byte_ast(other)),
+        }
+    }
+
+    fn parse_class(&mut self) -> Result<Ast, String> {
+        let mut cls = ByteClass::empty();
+        let mut negated = false;
+        if self.peek() == Some(b'^') {
+            negated = true;
+            self.bump();
+        }
+        let mut first = true;
+        while let Some(c) = self.peek() {
+            if c == b']' && !first {
+                self.bump();
+                if negated {
+                    cls.invert();
+                }
+                return Ok(Ast::Class(cls));
+            }
+            first = false;
+            let item = self.parse_class_item()?;
+            match item {
+                ClassItem::Single(b1) => {
+                    if self.peek() == Some(b'-')
+                        && self.pos + 1 < self.src.len()
+                        && self.src[self.pos + 1] != b']'
+                    {
+                        self.bump();
+                        match self.parse_class_item()? {
+                            ClassItem::Single(b2) => {
+                                if b1 > b2 {
+                                    return Err("invalid character class range".to_string());
+                                }
+                                let mut ch = b1 as usize;
+                                while ch <= b2 as usize {
+                                    if self.ignore_case {
+                                        cls.add_icase(ch as u8);
+                                    } else {
+                                        cls.add(ch as u8);
+                                    }
+                                    ch += 1;
+                                }
+                            }
+                            ClassItem::Class(sub) => {
+                                if self.ignore_case {
+                                    cls.add_icase(b1);
+                                } else {
+                                    cls.add(b1);
+                                }
+                                cls.add(b'-');
+                                cls.union_with(&sub);
+                            }
+                        }
+                    } else if self.ignore_case {
+                        cls.add_icase(b1);
+                    } else {
+                        cls.add(b1);
+                    }
+                }
+                ClassItem::Class(sub) => {
+                    cls.union_with(&sub);
+                }
+            }
+        }
+        Err("unclosed character class '['".to_string())
+    }
+
+    fn parse_class_item(&mut self) -> Result<ClassItem, String> {
+        let c = self.bump().ok_or_else(|| "unclosed character class".to_string())?;
+        if c == b'\\' {
+            let e = self.bump().ok_or_else(|| "trailing backslash in class".to_string())?;
+            match e {
+                b'd' => Ok(ClassItem::Class(ByteClass::digits())),
+                b'D' => {
+                    let mut x = ByteClass::digits();
+                    x.invert();
+                    Ok(ClassItem::Class(x))
+                }
+                b'w' => Ok(ClassItem::Class(ByteClass::word())),
+                b'W' => {
+                    let mut x = ByteClass::word();
+                    x.invert();
+                    Ok(ClassItem::Class(x))
+                }
+                b's' => Ok(ClassItem::Class(ByteClass::space())),
+                b'S' => {
+                    let mut x = ByteClass::space();
+                    x.invert();
+                    Ok(ClassItem::Class(x))
+                }
+                b'n' => Ok(ClassItem::Single(b'\n')),
+                b'r' => Ok(ClassItem::Single(b'\r')),
+                b't' => Ok(ClassItem::Single(b'\t')),
+                b'x' => {
+                    let h1 = self.bump().ok_or_else(|| "incomplete \\x".to_string())?;
+                    let h2 = self.bump().ok_or_else(|| "incomplete \\x".to_string())?;
+                    let v = hex_val(h1).ok_or_else(|| "bad hex".to_string())? * 16
+                        + hex_val(h2).ok_or_else(|| "bad hex".to_string())?;
+                    Ok(ClassItem::Single(v))
+                }
+                other => Ok(ClassItem::Single(other)),
+            }
+        } else {
+            Ok(ClassItem::Single(c))
+        }
+    }
+
+    fn parse_quantifier(&mut self, mut atom: Ast) -> Result<Ast, String> {
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.bump();
+                    let greedy = if self.peek() == Some(b'?') { self.bump(); false } else { true };
+                    atom = Ast::Repeat { expr: Box::new(atom), min: 0, max: None, greedy };
+                }
+                Some(b'+') => {
+                    self.bump();
+                    let greedy = if self.peek() == Some(b'?') { self.bump(); false } else { true };
+                    atom = Ast::Repeat { expr: Box::new(atom), min: 1, max: None, greedy };
+                }
+                Some(b'?') => {
+                    self.bump();
+                    let greedy = if self.peek() == Some(b'?') { self.bump(); false } else { true };
+                    atom = Ast::Repeat { expr: Box::new(atom), min: 0, max: Some(1), greedy };
+                }
+                Some(b'{') => {
+                    let saved = self.pos;
+                    if let Some((min, max)) = self.try_parse_braces() {
+                        if let Some(mx) = max {
+                            if mx < min {
+                                return Err("invalid repetition range {m,n} where n < m".to_string());
+                            }
+                        }
+                        if min > 1000 || max.unwrap_or(0) > 1000 {
+                            return Err("repetition count too large (max 1000)".to_string());
+                        }
+                        let greedy = if self.peek() == Some(b'?') { self.bump(); false } else { true };
+                        atom = Ast::Repeat { expr: Box::new(atom), min, max, greedy };
+                    } else {
+                        self.pos = saved;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(atom)
+    }
+
+    fn try_parse_braces(&mut self) -> Option<(usize, Option<usize>)> {
+        self.bump();
+        let m = self.parse_uint()?;
+        match self.peek() {
+            Some(b'}') => {
+                self.bump();
+                Some((m, Some(m)))
+            }
+            Some(b',') => {
+                self.bump();
+                if self.peek() == Some(b'}') {
+                    self.bump();
+                    Some((m, None))
+                } else {
+                    let n = self.parse_uint()?;
+                    if self.peek() == Some(b'}') {
+                        self.bump();
+                        Some((m, Some(n)))
+                    } else {
+                        None
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_uint(&mut self) -> Option<usize> {
+        let mut val = 0usize;
+        let mut any = false;
+        while let Some(c) = self.peek() {
+            if c >= b'0' && c <= b'9' {
+                any = true;
+                val = val.checked_mul(10)?.checked_add((c - b'0') as usize)?;
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if any { Some(val) } else { None }
+    }
+}
+
+enum ClassItem {
+    Single(u8),
+    Class(ByteClass),
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub enum Inst {
+    Byte(u8),
+    ByteIcase(u8),
+    Class(ByteClass),
+    AnyNoNl,
+    AnyByte,
+    AnchorStart,
+    AnchorEnd,
+    AnchorTextStart,
+    AnchorTextEnd,
+    WordBoundary,
+    NotWordBoundary,
+    Split(usize, usize),
+    Jmp(usize),
+    Save(usize),
+    Match,
+}
+
+fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, emit_saves: bool) {
+    match ast {
+        Ast::Empty => {}
+        Ast::Byte(b) => prog.push(Inst::Byte(*b)),
+        Ast::ByteIcase(b) => prog.push(Inst::ByteIcase(*b)),
+        Ast::Class(cls) => {
+            if let Some(single) = cls.single_byte() {
+                prog.push(Inst::Byte(single));
+            } else {
+                prog.push(Inst::Class(*cls));
+            }
+        }
+        Ast::Any { dotall } => {
+            if *dotall {
+                prog.push(Inst::AnyByte);
+            } else {
+                prog.push(Inst::AnyNoNl);
+            }
+        }
+        Ast::AnchorStart => prog.push(Inst::AnchorStart),
+        Ast::AnchorEnd => prog.push(Inst::AnchorEnd),
+        Ast::AnchorTextStart => prog.push(Inst::AnchorTextStart),
+        Ast::AnchorTextEnd => prog.push(Inst::AnchorTextEnd),
+        Ast::WordBoundary => prog.push(Inst::WordBoundary),
+        Ast::NotWordBoundary => prog.push(Inst::NotWordBoundary),
+        Ast::Concat(items) => {
+            for it in items {
+                compile_ast(it, prog, emit_saves);
+            }
+        }
+        Ast::Alt(branches) => {
+            if branches.is_empty() {
+                return;
+            }
+            if branches.len() == 1 {
+                compile_ast(&branches[0], prog, emit_saves);
+                return;
+            }
+            let mut jmp_patches = Vec::with_capacity(branches.len());
+            let mut i = 0;
+            while i + 1 < branches.len() {
+                let split_pc = prog.len();
+                prog.push(Inst::Split(0, 0));
+                let left_pc = prog.len();
+                compile_ast(&branches[i], prog, emit_saves);
+                let jmp_pc = prog.len();
+                prog.push(Inst::Jmp(0));
+                jmp_patches.push(jmp_pc);
+                let right_pc = prog.len();
+                prog[split_pc] = Inst::Split(left_pc, right_pc);
+                i += 1;
+            }
+            compile_ast(&branches[branches.len() - 1], prog, emit_saves);
+            let end_pc = prog.len();
+            for jpc in jmp_patches {
+                prog[jpc] = Inst::Jmp(end_pc);
+            }
+        }
+        Ast::Repeat { expr, min, max, greedy } => {
+            let mut i = 0;
+            while i < *min {
+                compile_ast(expr, prog, emit_saves);
+                i += 1;
+            }
+            match max {
+                None => {
+                    let loop_start = prog.len();
+                    let split_pc = prog.len();
+                    prog.push(Inst::Split(0, 0));
+                    let body_pc = prog.len();
+                    compile_ast(expr, prog, emit_saves);
+                    prog.push(Inst::Jmp(loop_start));
+                    let after_pc = prog.len();
+                    if *greedy {
+                        prog[split_pc] = Inst::Split(body_pc, after_pc);
+                    } else {
+                        prog[split_pc] = Inst::Split(after_pc, body_pc);
+                    }
+                }
+                Some(mx) => {
+                    let extra = *mx - *min;
+                    let mut j = 0;
+                    while j < extra {
+                        let split_pc = prog.len();
+                        prog.push(Inst::Split(0, 0));
+                        let body_pc = prog.len();
+                        compile_ast(expr, prog, emit_saves);
+                        let after_pc = prog.len();
+                        if *greedy {
+                            prog[split_pc] = Inst::Split(body_pc, after_pc);
+                        } else {
+                            prog[split_pc] = Inst::Split(after_pc, body_pc);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+        Ast::Capture { index, expr } => {
+            if emit_saves {
+                prog.push(Inst::Save(*index * 2));
+                compile_ast(expr, prog, emit_saves);
+                prog.push(Inst::Save(*index * 2 + 1));
+            } else {
+                compile_ast(expr, prog, emit_saves);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Prefilter {
+    ExactLiteral(LiteralSearcher),
+    MultiLiteral(MultiLiteralSearcher),
+    InnerLiteral(LiteralSearcher),
+    InnerMultiLiteral(MultiLiteralSearcher),
+    StartClass(ByteClass),
+    None,
+}
+
+fn flatten_alt<'a>(ast: &'a Ast, out: &mut Vec<&'a Ast>) {
+    match ast {
+        Ast::Alt(branches) => {
+            for b in branches {
+                flatten_alt(b, out);
+            }
+        }
+        Ast::Capture { expr, .. } => flatten_alt(expr, out),
+        other => out.push(other),
+    }
+}
+
+fn unwrap_boundary_alt<'a>(ast: &'a Ast) -> Option<&'a Ast> {
+    match ast {
+        Ast::Alt(_) => Some(ast),
+        Ast::Concat(items) => {
+            let mut inner: Option<&'a Ast> = None;
+            for it in items {
+                match it {
+                    Ast::WordBoundary | Ast::NotWordBoundary | Ast::AnchorStart | Ast::AnchorEnd | Ast::Empty => {}
+                    other => {
+                        if inner.is_some() {
+                            return None;
+                        }
+                        inner = Some(other);
+                    }
+                }
+            }
+            match inner {
+                Some(a) => unwrap_boundary_alt(a),
+                None => None,
+            }
+        }
+        Ast::Capture { expr, .. } => unwrap_boundary_alt(expr),
+        _ => None,
+    }
+}
+
+fn extract_multi_inner_literals(alts: &[&Ast]) -> Option<(Vec<Vec<u8>>, bool)> {
+    if alts.len() < 2 {
+        return None;
+    }
+    let mut lits: Vec<Vec<u8>> = Vec::with_capacity(alts.len());
+    let mut any_ic = false;
+    for b in alts {
+        if let Some((lb, ic)) = extract_exact_literal(b) {
+            if lb.is_empty() {
+                return None;
+            }
+            if ic { any_ic = true; }
+            lits.push(lb);
+        } else if let Some((lb, ic)) = extract_inner_literal(b) {
+            if lb.is_empty() {
+                return None;
+            }
+            if ic { any_ic = true; }
+            lits.push(lb);
+        } else {
+            return None;
+        }
+    }
+    Some((lits, any_ic))
+}
+
+fn extract_exact_literal(ast: &Ast) -> Option<(Vec<u8>, bool)> {
+    match ast {
+        Ast::Empty => Some((Vec::new(), false)),
+        Ast::Byte(b) => Some((vec![*b], false)),
+        Ast::ByteIcase(b) => Some((vec![*b], true)),
+        Ast::Capture { expr, .. } => extract_exact_literal(expr),
+        Ast::Concat(items) => {
+            let mut bytes = Vec::new();
+            let mut any_ic = false;
+            let mut any_cs_alpha = false;
+            for it in items {
+                let (sub, ic) = extract_exact_literal(it)?;
+                if ic {
+                    any_ic = true;
+                } else {
+                    for &c in &sub {
+                        if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') {
+                            any_cs_alpha = true;
+                        }
+                    }
+                }
+                bytes.extend_from_slice(&sub);
+            }
+            if any_ic && any_cs_alpha {
+                return None;
+            }
+            Some((bytes, any_ic))
+        }
+        _ => None,
+    }
+}
+
+fn extract_inner_literal(ast: &Ast) -> Option<(Vec<u8>, bool)> {
+    if let Some((b, ic)) = extract_exact_literal(ast) {
+        if !b.is_empty() {
+            return Some((b, ic));
+        }
+    }
+    match ast {
+        Ast::Capture { expr, .. } => extract_inner_literal(expr),
+        Ast::Repeat { expr, min, .. } if *min >= 1 => extract_inner_literal(expr),
+        Ast::Concat(items) => {
+            let mut best: Option<(Vec<u8>, bool)> = None;
+            let mut run: Vec<u8> = Vec::new();
+            let mut run_ic: Option<bool> = None;
+
+            let mut flush_run = |run: &mut Vec<u8>, run_ic: &mut Option<bool>, best: &mut Option<(Vec<u8>, bool)>| {
+                if !run.is_empty() {
+                    let take = match best {
+                        None => true,
+                        Some((prev, _)) => run.len() > prev.len(),
+                    };
+                    if take {
+                        *best = Some((run.clone(), run_ic.unwrap_or(false)));
+                    }
+                    run.clear();
+                    *run_ic = None;
+                }
+            };
+
+            for it in items {
+                if let Some((sub, ic)) = extract_exact_literal(it) {
+                    let has_alpha = sub.iter().any(|&c| (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z'));
+                    let compatible = match run_ic {
+                        None => true,
+                        Some(cur) => cur == ic || !has_alpha,
+                    };
+                    if compatible {
+                        if has_alpha || run_ic.is_none() {
+                            run_ic = Some(ic);
+                        }
+                        run.extend_from_slice(&sub);
+                    } else {
+                        flush_run(&mut run, &mut run_ic, &mut best);
+                        run = sub;
+                        run_ic = Some(ic);
+                    }
+                } else {
+                    flush_run(&mut run, &mut run_ic, &mut best);
+                    if let Some((cand, cic)) = extract_inner_literal(it) {
+                        let take = match &best {
+                            None => true,
+                            Some((prev, _)) => cand.len() > prev.len(),
+                        };
+                        if take {
+                            best = Some((cand, cic));
+                        }
+                    }
+                }
+            }
+            flush_run(&mut run, &mut run_ic, &mut best);
+            best
+        }
+        _ => None,
+    }
+}
+
+fn extract_start_class(ast: &Ast) -> Option<ByteClass> {
+    match ast {
+        Ast::Byte(b) => {
+            let mut c = ByteClass::empty();
+            c.add(*b);
+            Some(c)
+        }
+        Ast::ByteIcase(b) => {
+            let mut c = ByteClass::empty();
+            c.add_icase(*b);
+            Some(c)
+        }
+        Ast::Class(cls) => Some(*cls),
+        Ast::Capture { expr, .. } => extract_start_class(expr),
+        Ast::Repeat { expr, min, .. } if *min >= 1 => extract_start_class(expr),
+        Ast::Alt(branches) => {
+            let mut acc = ByteClass::empty();
+            for b in branches {
+                let sub = extract_start_class(b)?;
+                acc.union_with(&sub);
+            }
+            Some(acc)
+        }
+        Ast::Concat(items) => {
+            for it in items {
+                match it {
+                    Ast::AnchorStart | Ast::AnchorTextStart | Ast::WordBoundary | Ast::NotWordBoundary | Ast::Empty => continue,
+                    other => return extract_start_class(other),
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub struct RegexOptions {
+    pub fixed_strings: bool,
+    pub ignore_case: bool,
+    pub word_regexp: bool,
+    pub line_regexp: bool,
+    pub multiline: bool,
+    pub dotall: bool,
+}
+
+#[derive(Clone)]
+pub struct DfaCompiled {
+    pub prog: Vec<Inst>,
+    pub byte_classes: [u8; 256],
+    pub num_classes: usize,
+    pub rep_bytes: Vec<u8>,
+    pub start_anchored: bool,
+    pub lead_wb: bool,
+    pub trail_wb: bool,
+    pub start_byte: Option<u8>,
+    pub start_range: Option<(u8, u8)>,
+    pub start_range_extra: Option<(u8, u8, u8)>,
+    pub prefix_lit: Vec<u8>,
+}
+
+/// Specialized Boyer-Moore stride-min matcher for `[cls]{min,max}` (with optional outer `\b`).
+#[derive(Clone)]
+pub struct ClassRunMatcher {
+    pub lut: [u8; 256],
+    pub min_rep: usize,
+    pub max_rep: Option<usize>,
+    pub lead_wb: bool,
+    pub trail_wb: bool,
+}
+
+impl ClassRunMatcher {
+    pub fn try_build(ast: &Ast) -> Option<Self> {
+        let mut lead_wb = false;
+        let mut trail_wb = false;
+        let inner = match ast {
+            Ast::Concat(parts) if !parts.is_empty() => {
+                let mut s = 0usize;
+                let mut e = parts.len();
+                if matches!(parts[s], Ast::WordBoundary) {
+                    lead_wb = true;
+                    s += 1;
+                }
+                if e > s && matches!(parts[e - 1], Ast::WordBoundary) {
+                    trail_wb = true;
+                    e -= 1;
+                }
+                if e != s + 1 {
+                    return None;
+                }
+                &parts[s]
+            }
+            other => other,
+        };
+        let (cls, min_rep, max_rep) = match inner {
+            Ast::Repeat { expr, min, max, .. } => {
+                if *min < 2 {
+                    return None;
+                }
+                if let Some(mx) = *max {
+                    if mx < *min {
+                        return None;
+                    }
+                }
+                match expr.as_ref() {
+                    Ast::Class(c) => (c, *min, *max),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if cls.contains(b'\n') || cls.contains(b'\r') {
+            return None;
+        }
+        let mut lut = [0u8; 256];
+        let mut b = 0usize;
+        while b < 256 {
+            if cls.contains(b as u8) {
+                if (lead_wb || trail_wb) && !is_word_byte(b as u8) {
+                    return None;
+                }
+                lut[b] = 1;
+            }
+            b += 1;
+        }
+        Some(ClassRunMatcher {
+            lut,
+            min_rep,
+            max_rep,
+            lead_wb,
+            trail_wb,
+        })
+    }
+
+    #[inline(never)]
+    pub fn count_matching_lines(&self, chunk: &[u8]) -> usize {
+        let len = chunk.len();
+        let min_r = self.min_rep;
+        if len < min_r {
+            return 0;
+        }
+        let lut = &self.lut;
+        let lwb = self.lead_wb;
+        let twb = self.trail_wb;
+        let max_r = self.max_rep;
+        let mut pos = 0usize;
+        let mut count = 0usize;
+
+        while pos + min_r <= len {
+            let probe = pos + min_r - 1;
+            if lut[chunk[probe] as usize] == 0 {
+                pos += min_r;
+                continue;
+            }
+            let mut rs = probe;
+            while rs > pos && lut[chunk[rs - 1] as usize] != 0 {
+                rs -= 1;
+            }
+            // Also extend backward if probe wasn't at a line boundary and pos might be mid-run
+            while rs > 0 && lut[chunk[rs - 1] as usize] != 0 {
+                rs -= 1;
+            }
+            let mut re = probe + 1;
+            while re < len && lut[chunk[re] as usize] != 0 {
+                re += 1;
+            }
+            let rlen = re - rs;
+            let mut ok = rlen >= min_r;
+            if ok && lwb {
+                if rs > 0 && chunk[rs - 1] != b'\n' && is_word_byte(chunk[rs - 1]) {
+                    ok = false;
+                }
+            }
+            if ok && twb {
+                if re < len && chunk[re] != b'\n' && is_word_byte(chunk[re]) {
+                    ok = false;
+                }
+            }
+            if ok && lwb && twb {
+                if let Some(mx) = max_r {
+                    if rlen > mx {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                count += 1;
+                let le = find_line_end(chunk, re);
+                pos = if le < len { le + 1 } else { len };
+            } else {
+                pos = re + 1;
+            }
+        }
+        count
+    }
+}
+
+#[derive(Clone)]
+pub struct Matcher {
+    pub prefilter: Prefilter,
+    pub prog: Vec<Inst>,
+    pub prog_cap: Vec<Inst>,
+    pub num_caps: usize,
+    pub cap_names: Vec<(String, usize)>,
+    pub multiline: bool,
+    pub is_exact_literal: bool,
+    pub is_multi_literal: bool,
+    pub prefix_literal: bool,
+    pub prefix_anchored_start: bool,
+    pub prefix_lead_wb: bool,
+    pub dfa: Option<DfaCompiled>,
+    pub class_run: Option<ClassRunMatcher>,
+}
+
+
+fn ast_starts_with_literal(ast: &Ast, target: &[u8], target_ic: bool) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    match ast {
+        Ast::Capture { expr, .. } => ast_starts_with_literal(expr, target, target_ic),
+        Ast::Concat(items) => {
+            let mut collected: Vec<u8> = Vec::new();
+            for item in items {
+                match item {
+                    Ast::Byte(b) => {
+                        if target_ic && ((*b >= b'a' && *b <= b'z') || (*b >= b'A' && *b <= b'Z')) {
+                            return false;
+                        }
+                        collected.push(*b);
+                    }
+                    Ast::ByteIcase(b) => {
+                        if !target_ic {
+                            return false;
+                        }
+                        collected.push(*b);
+                    }
+                    _ => break,
+                }
+                if collected.len() >= target.len() {
+                    break;
+                }
+            }
+            collected.len() == target.len() && collected.as_slice() == target
+        }
+        _ => false,
+    }
+}
+
+fn ast_has_line_start_or_boundary(ast: &Ast) -> bool {
+    match ast {
+        Ast::AnchorStart | Ast::AnchorTextStart | Ast::WordBoundary | Ast::NotWordBoundary => true,
+        Ast::Capture { expr, .. } | Ast::Repeat { expr, .. } => ast_has_line_start_or_boundary(expr),
+        Ast::Concat(items) | Ast::Alt(items) => items.iter().any(ast_has_line_start_or_boundary),
+        _ => false,
+    }
+}
+
+impl Matcher {
+    pub fn compile(patterns: &[String], opts: &RegexOptions) -> Result<Self, String> {
+        if patterns.is_empty() {
+            return Err("no pattern provided".to_string());
+        }
+
+        if opts.fixed_strings && !opts.word_regexp && !opts.line_regexp {
+            if patterns.len() == 1 {
+                let lit = LiteralSearcher::new(patterns[0].as_bytes(), opts.ignore_case);
+                return Ok(Matcher {
+                    prefilter: Prefilter::ExactLiteral(lit),
+                    prog: Vec::new(),
+                    prog_cap: Vec::new(),
+                    num_caps: 1,
+                    cap_names: Vec::new(),
+                    multiline: opts.multiline,
+                    is_exact_literal: true,
+                    is_multi_literal: false,
+                    prefix_literal: false,
+                    prefix_anchored_start: false,
+                    prefix_lead_wb: false,
+                    dfa: None,
+                    class_run: None,
+                });
+            } else {
+                let raw: Vec<Vec<u8>> = patterns.iter().map(|s| s.as_bytes().to_vec()).collect();
+                let multi = MultiLiteralSearcher::new(&raw, opts.ignore_case);
+                return Ok(Matcher {
+                    prefilter: Prefilter::MultiLiteral(multi),
+                    prog: Vec::new(),
+                    prog_cap: Vec::new(),
+                    num_caps: 1,
+                    cap_names: Vec::new(),
+                    multiline: opts.multiline,
+                    is_exact_literal: false,
+                    is_multi_literal: true,
+                    prefix_literal: false,
+                    prefix_anchored_start: false,
+                    prefix_lead_wb: false,
+                    dfa: None,
+                    class_run: None,
+                });
+            }
+        }
+
+        let mut branches = Vec::with_capacity(patterns.len());
+        let mut cap_names = Vec::new();
+        let mut next_cap = 1usize;
+
+        for p in patterns {
+            let ast = if opts.fixed_strings {
+                let mut items = Vec::with_capacity(p.len());
+                for &b in p.as_bytes() {
+                    if opts.ignore_case && ((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) {
+                        items.push(Ast::ByteIcase(ascii_lower(b)));
+                    } else {
+                        items.push(Ast::Byte(b));
+                    }
+                }
+                if items.is_empty() { Ast::Empty } else if items.len() == 1 { items.pop().unwrap() } else { Ast::Concat(items) }
+            } else {
+                let mut parser = Parser::new(p.as_bytes(), opts.ignore_case, opts.dotall);
+                parser.next_cap = next_cap;
+                let a = parser.parse_alt()?;
+                if parser.pos != parser.src.len() {
+                    return Err(format!("unexpected ')' at byte {}", parser.pos));
+                }
+                next_cap = parser.next_cap;
+                for pair in parser.cap_names {
+                    cap_names.push(pair);
+                }
+                a
+            };
+            branches.push(ast);
+        }
+
+        let mut root = if branches.len() == 1 {
+            branches.pop().unwrap()
+        } else {
+            Ast::Alt(branches)
+        };
+
+        if opts.word_regexp {
+            root = Ast::Concat(vec![Ast::WordBoundary, root, Ast::WordBoundary]);
+        }
+        if opts.line_regexp {
+            root = Ast::Concat(vec![Ast::AnchorStart, root, Ast::AnchorEnd]);
+        }
+
+        let mut is_exact_literal = false;
+        let mut is_multi_literal = false;
+        let mut prefix_literal = false;
+        let mut prefix_anchored_start = false;
+        let mut prefix_lead_wb = false;
+        let mut peeled_dfa_info: Option<(Ast, bool, bool, bool)> = None;
+        let prefilter = if let Some((lit_bytes, ic)) = extract_exact_literal(&root) {
+            is_exact_literal = true;
+            Prefilter::ExactLiteral(LiteralSearcher::new(&lit_bytes, ic))
+        } else if let Ast::Alt(_) = root {
+            let mut flat: Vec<&Ast> = Vec::new();
+            flatten_alt(&root, &mut flat);
+            let mut all_lits: Vec<Vec<u8>> = Vec::new();
+            let mut all_ok = true;
+            let mut unified_ic: Option<bool> = None;
+            for b in &flat {
+                if let Some((lb, ic)) = extract_exact_literal(b) {
+                    let has_alpha = lb.iter().any(|&c| (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z'));
+                    if let Some(prev_ic) = unified_ic {
+                        if has_alpha && prev_ic != ic {
+                            all_ok = false;
+                            break;
+                        }
+                    } else if has_alpha {
+                        unified_ic = Some(ic);
+                    }
+                    all_lits.push(lb);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !all_lits.is_empty() {
+                is_multi_literal = true;
+                Prefilter::MultiLiteral(MultiLiteralSearcher::new(&all_lits, unified_ic.unwrap_or(false)))
+            } else if let Some((inner_lits, ic)) = extract_multi_inner_literals(&flat) {
+                Prefilter::InnerMultiLiteral(MultiLiteralSearcher::new(&inner_lits, ic))
+            } else if let Some(sc) = extract_start_class(&root) {
+                if sc.count() > 0 && sc.count() <= 32 {
+                    Prefilter::StartClass(sc)
+                } else {
+                    Prefilter::None
+                }
+            } else {
+                Prefilter::None
+            }
+        } else if let Some((inner, ic)) = extract_inner_literal(&root) {
+            if !opts.word_regexp && !opts.line_regexp && !ast_has_line_start_or_boundary(&root) && ast_starts_with_literal(&root, &inner, ic) {
+                prefix_literal = true;
+            } else if let Some((inner_ast, anch_start, lwb, twb)) = peel_outer_assertions(&root) {
+                if !ast_has_line_start_or_boundary(&inner_ast) && ast_starts_with_literal(&inner_ast, &inner, ic) {
+                    prefix_literal = true;
+                    prefix_anchored_start = anch_start;
+                    prefix_lead_wb = lwb;
+                    peeled_dfa_info = Some((inner_ast, anch_start, lwb, twb));
+                }
+            }
+            Prefilter::InnerLiteral(LiteralSearcher::new(&inner, ic))
+        } else if let Some(alt_node) = unwrap_boundary_alt(&root) {
+            let mut flat: Vec<&Ast> = Vec::new();
+            flatten_alt(alt_node, &mut flat);
+            if let Some((inner_lits, ic)) = extract_multi_inner_literals(&flat) {
+                Prefilter::InnerMultiLiteral(MultiLiteralSearcher::new(&inner_lits, ic))
+            } else if let Some(sc) = extract_start_class(&root) {
+                if sc.count() > 0 && sc.count() <= 32 {
+                    Prefilter::StartClass(sc)
+                } else {
+                    Prefilter::None
+                }
+            } else {
+                Prefilter::None
+            }
+        } else if let Some(sc) = extract_start_class(&root) {
+            if sc.count() > 0 && sc.count() <= 32 {
+                Prefilter::StartClass(sc)
+            } else {
+                Prefilter::None
+            }
+        } else {
+            Prefilter::None
+        };
+
+        let mut prog = Vec::new();
+        compile_ast(&root, &mut prog, false);
+        prog.push(Inst::Match);
+
+        let mut prog_cap = Vec::new();
+        prog_cap.push(Inst::Save(0));
+        compile_ast(&root, &mut prog_cap, true);
+        prog_cap.push(Inst::Save(1));
+        prog_cap.push(Inst::Match);
+
+        let root_sc = extract_start_class(&root);
+        let start_byte = root_sc.and_then(|sc| sc.single_byte()).filter(|&b| b != b'\n');
+        let start_range = if start_byte.is_some() {
+            None
+        } else {
+            root_sc.and_then(|sc| sc.contiguous_range())
+        };
+        let start_range_extra = if start_byte.is_some() || start_range.is_some() {
+            None
+        } else {
+            root_sc.and_then(|sc| sc.range_plus1())
+        };
+        let prefix_lit = if prefix_literal {
+            if let Prefilter::InnerLiteral(ref s) = prefilter {
+                if !s.ignore_case { s.needle.clone() } else { Vec::new() }
+            } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
+        let class_run = if is_exact_literal || is_multi_literal || opts.multiline {
+            None
+        } else {
+            ClassRunMatcher::try_build(&root)
+        };
+        let dfa = if is_exact_literal || is_multi_literal || opts.multiline {
+            None
+        } else if let Some((inner_ast, anch_start, lwb, twb)) = peeled_dfa_info {
+            let inner_sc = extract_start_class(&inner_ast);
+            let isb = inner_sc.and_then(|sc| sc.single_byte()).filter(|&b| b != b'\n');
+            let isr = if isb.is_some() { None } else { inner_sc.and_then(|sc| sc.contiguous_range()) };
+            let isre = if isb.is_some() || isr.is_some() { None } else { inner_sc.and_then(|sc| sc.range_plus1()) };
+            let mut inner_prog = Vec::new();
+            compile_ast(&inner_ast, &mut inner_prog, false);
+            inner_prog.push(Inst::Match);
+            DfaCompiled::build(inner_prog, anch_start, lwb, twb, isb, isr, isre, prefix_lit)
+        } else if let Some((inner_ast, true, false, false)) = peel_outer_assertions(&root) {
+            let mut inner_prog = Vec::new();
+            compile_ast(&inner_ast, &mut inner_prog, false);
+            inner_prog.push(Inst::Match);
+            DfaCompiled::build(inner_prog, true, false, false, None, None, None, prefix_lit)
+        } else {
+            DfaCompiled::build(prog.clone(), false, false, false, start_byte, start_range, start_range_extra, prefix_lit)
+        };
+
+        Ok(Matcher {
+            prefilter,
+            prog,
+            prog_cap,
+            num_caps: next_cap,
+            cap_names,
+            multiline: opts.multiline,
+            is_exact_literal,
+            is_multi_literal,
+            prefix_literal,
+            prefix_anchored_start,
+            prefix_lead_wb,
+            dfa,
+            class_run,
+        })
+    }
+
+    #[inline]
+    pub fn buffer_literal_prefilter(&self) -> Option<&LiteralSearcher> {
+        match &self.prefilter {
+            Prefilter::ExactLiteral(s) => Some(s),
+            Prefilter::InnerLiteral(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn buffer_multi_prefilter(&self) -> Option<&MultiLiteralSearcher> {
+        match &self.prefilter {
+            Prefilter::MultiLiteral(m) => Some(m),
+            Prefilter::InnerMultiLiteral(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn nfa_match_line(&self, line: &[u8], scratch: &mut NfaScratch) -> bool {
+        if let Some(ref dfa) = self.dfa {
+            if !dfa.lead_wb && !dfa.trail_wb {
+                return if dfa.start_anchored {
+                    dfa_is_match_anchored_start(dfa, line, &mut scratch.dfa_anchored)
+                } else {
+                    dfa_is_match_unanchored(dfa, line, &mut scratch.dfa_unanchored)
+                };
+            }
+        }
+        nfa_is_match(&self.prog, line, scratch)
+    }
+
+    #[inline]
+    pub fn nfa_match_at_start(&self, text: &[u8], scratch: &mut NfaScratch) -> bool {
+        if let Some(ref dfa) = self.dfa {
+            return dfa_is_match_anchored_start(dfa, text, &mut scratch.dfa_anchored);
+        }
+        nfa_is_match_anchored_start(&self.prog, text, scratch)
+    }
+
+    #[inline]
+    pub fn has_dfa(&self) -> bool {
+        self.class_run.is_some() || self.dfa.is_some()
+    }
+
+    #[inline]
+    pub fn dfa_count_matching_lines(&self, chunk: &[u8], scratch: &mut NfaScratch) -> Option<usize> {
+        if let Some(ref cr) = self.class_run {
+            return Some(cr.count_matching_lines(chunk));
+        }
+        let dfa = self.dfa.as_ref()?;
+        if dfa.lead_wb || dfa.trail_wb {
+            if !dfa.start_anchored && (dfa.start_range.is_some() || dfa.start_range_extra.is_some()) {
+                return Some(dfa_count_lines_wb_range(dfa, chunk, &mut scratch.dfa_anchored));
+            }
+            return None;
+        }
+        if dfa.start_anchored {
+            return Some(dfa_count_lines_anchored(dfa, chunk, &mut scratch.dfa_anchored));
+        }
+        dfa_count_lines_unanchored(dfa, chunk, &mut scratch.dfa_unanchored)
+    }
+
+    #[inline]
+    pub fn is_match_line(&self, line: &[u8], scratch: &mut NfaScratch) -> bool {
+        match &self.prefilter {
+            Prefilter::ExactLiteral(s) => s.find(line).is_some(),
+            Prefilter::MultiLiteral(m) => m.find(line).is_some(),
+            Prefilter::InnerLiteral(s) => {
+                if s.find(line).is_none() {
+                    return false;
+                }
+                self.nfa_match_line(line, scratch)
+            }
+            Prefilter::InnerMultiLiteral(m) => {
+                if m.find(line).is_none() {
+                    return false;
+                }
+                self.nfa_match_line(line, scratch)
+            }
+            Prefilter::StartClass(cls) => {
+                if self.dfa.is_some() {
+                    return self.nfa_match_line(line, scratch);
+                }
+                let mut i = 0;
+                let len = line.len();
+                let mut any_start = false;
+                while i < len {
+                    if cls.contains(line[i]) {
+                        any_start = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !any_start {
+                    return false;
+                }
+                self.nfa_match_line(line, scratch)
+            }
+            Prefilter::None => self.nfa_match_line(line, scratch),
+        }
+    }
+
+    pub fn find_all_in_line(&self, line: &[u8], scratch: &mut NfaScratch, out: &mut Vec<(usize, usize)>) {
+        out.clear();
+        match &self.prefilter {
+            Prefilter::ExactLiteral(s) => {
+                s.find_all_in_line(line, out);
+                return;
+            }
+            Prefilter::MultiLiteral(m) => {
+                m.find_all_in_line(line, out);
+                return;
+            }
+            Prefilter::InnerLiteral(s) => {
+                if s.find(line).is_none() {
+                    return;
+                }
+            }
+            Prefilter::InnerMultiLiteral(m) => {
+                if m.find(line).is_none() {
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        let len = line.len();
+        let mut pos = 0usize;
+        while pos <= len {
+            match nfa_find_from(&self.prog, line, pos, scratch) {
+                None => break,
+                Some((s, e)) => {
+                    out.push((s, e));
+                    if e > s {
+                        pos = e;
+                    } else {
+                        pos = e + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn find_captures_from(&self, text: &[u8], start_at: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        if self.is_exact_literal {
+            if let Prefilter::ExactLiteral(ref s) = self.prefilter {
+                let rel = s.find(&text[start_at..])?;
+                let st = start_at + rel;
+                return Some(vec![Some((st, st + s.len()))]);
+            }
+        }
+        if self.is_multi_literal {
+            if let Prefilter::MultiLiteral(ref m) = self.prefilter {
+                let (rs, re) = m.find(&text[start_at..])?;
+                return Some(vec![Some((start_at + rs, start_at + re))]);
+            }
+        }
+        pike_find_captures(&self.prog_cap, self.num_caps, text, start_at)
+    }
+
+    /// Expand a replacement template (supporting $0, $1..$9, $name, braced name, $$).
+    pub fn expand_replacement(
+        &self,
+        template: &[u8],
+        text: &[u8],
+        caps: &[Option<(usize, usize)>],
+        out: &mut Vec<u8>,
+    ) {
+        let mut i = 0usize;
+        let len = template.len();
+        while i < len {
+            if template[i] == b'$' && i + 1 < len {
+                let next = template[i + 1];
+                if next == b'$' {
+                    out.push(b'$');
+                    i += 2;
+                    continue;
+                }
+                if next == b'{' {
+                    let mut j = i + 2;
+                    while j < len && template[j] != b'}' {
+                        j += 1;
+                    }
+                    if j < len {
+                        let key = &template[i + 2..j];
+                        self.push_cap_by_key(key, text, caps, out);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if next >= b'0' && next <= b'9' {
+                    let mut j = i + 1;
+                    while j < len && template[j] >= b'0' && template[j] <= b'9' {
+                        j += 1;
+                    }
+                    self.push_cap_by_key(&template[i + 1..j], text, caps, out);
+                    i = j;
+                    continue;
+                }
+                if is_word_byte(next) {
+                    let mut j = i + 1;
+                    while j < len && is_word_byte(template[j]) {
+                        j += 1;
+                    }
+                    self.push_cap_by_key(&template[i + 1..j], text, caps, out);
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(template[i]);
+            i += 1;
+        }
+    }
+
+    fn push_cap_by_key(
+        &self,
+        key: &[u8],
+        text: &[u8],
+        caps: &[Option<(usize, usize)>],
+        out: &mut Vec<u8>,
+    ) {
+        if !key.is_empty() && key.iter().all(|&b| b >= b'0' && b <= b'9') {
+            let mut idx = 0usize;
+            for &b in key {
+                idx = idx * 10 + (b - b'0') as usize;
+            }
+            if idx < caps.len() {
+                if let Some((s, e)) = caps[idx] {
+                    out.extend_from_slice(&text[s..e]);
+                }
+            }
+            return;
+        }
+        if let Ok(name) = std::str::from_utf8(key) {
+            for (cname, idx) in &self.cap_names {
+                if cname == name && *idx < caps.len() {
+                    if let Some((s, e)) = caps[*idx] {
+                        out.extend_from_slice(&text[s..e]);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+pub struct NfaScratch {
+    curr: Vec<usize>,
+    next: Vec<usize>,
+    seen: Vec<u32>,
+    epoch: u32,
+    stack: Vec<usize>,
+    starts_curr: Vec<usize>,
+    starts_next: Vec<usize>,
+    pub dfa_unanchored: DfaTable,
+    pub dfa_anchored: DfaTable,
+}
+
+impl NfaScratch {
+    pub fn new(num_insts: usize) -> Self {
+        let cap = if num_insts < 16 { 16 } else { num_insts + 4 };
+        NfaScratch {
+            curr: Vec::with_capacity(cap),
+            next: Vec::with_capacity(cap),
+            seen: vec![0u32; cap],
+            epoch: 1,
+            stack: Vec::with_capacity(cap),
+            starts_curr: vec![0usize; cap],
+            starts_next: vec![0usize; cap],
+            dfa_unanchored: DfaTable::new(),
+            dfa_anchored: DfaTable::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_size(&mut self, n: usize) {
+        if self.seen.len() < n {
+            self.seen.resize(n, 0);
+            self.starts_curr.resize(n, 0);
+            self.starts_next.resize(n, 0);
+        }
+    }
+
+    #[inline]
+    fn next_gen(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for x in &mut self.seen {
+                *x = 0;
+            }
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+}
+
+#[inline(always)]
+fn check_assertion(inst: &Inst, text: &[u8], pos: usize) -> bool {
+    match inst {
+        Inst::AnchorStart => pos == 0 || text[pos - 1] == b'\n',
+        Inst::AnchorEnd => pos == text.len() || text[pos] == b'\n',
+        Inst::AnchorTextStart => pos == 0,
+        Inst::AnchorTextEnd => pos == text.len(),
+        Inst::WordBoundary => {
+            let left = pos > 0 && is_word_byte(text[pos - 1]);
+            let right = pos < text.len() && is_word_byte(text[pos]);
+            left != right
+        }
+        Inst::NotWordBoundary => {
+            let left = pos > 0 && is_word_byte(text[pos - 1]);
+            let right = pos < text.len() && is_word_byte(text[pos]);
+            left == right
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn add_state(
+    prog: &[Inst],
+    text: &[u8],
+    pos: usize,
+    pc: usize,
+    epoch: u32,
+    seen: &mut [u32],
+    list: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+) -> bool {
+    stack.clear();
+    stack.push(pc);
+    while let Some(cur) = stack.pop() {
+        if seen[cur] == epoch {
+            continue;
+        }
+        seen[cur] = epoch;
+        match &prog[cur] {
+            Inst::Match => return true,
+            Inst::Jmp(t) => stack.push(*t),
+            Inst::Split(a, b) => {
+                stack.push(*b);
+                stack.push(*a);
+            }
+            Inst::Save(_) => stack.push(cur + 1),
+            Inst::AnchorStart
+            | Inst::AnchorEnd
+            | Inst::AnchorTextStart
+            | Inst::AnchorTextEnd
+            | Inst::WordBoundary
+            | Inst::NotWordBoundary => {
+                if check_assertion(&prog[cur], text, pos) {
+                    stack.push(cur + 1);
+                }
+            }
+            _ => list.push(cur),
+        }
+    }
+    false
+}
+
+pub fn nfa_is_match(prog: &[Inst], text: &[u8], sc: &mut NfaScratch) -> bool {
+    if prog.is_empty() {
+        return false;
+    }
+    sc.ensure_size(prog.len());
+    sc.curr.clear();
+    let len = text.len();
+    let mut pos = 0usize;
+
+    loop {
+        let g = sc.next_gen();
+        sc.next.clear();
+        if add_state(prog, text, pos, 0, g, &mut sc.seen, &mut sc.curr, &mut sc.stack) {
+            return true;
+        }
+        if pos >= len {
+            return false;
+        }
+        let b = text[pos];
+        let g2 = sc.next_gen();
+        let mut idx = 0usize;
+        let clen = sc.curr.len();
+        while idx < clen {
+            let pc = sc.curr[idx];
+            let matched = match &prog[pc] {
+                Inst::Byte(c) => b == *c,
+                Inst::ByteIcase(c) => ascii_lower(b) == *c,
+                Inst::Class(cls) => cls.contains(b),
+                Inst::AnyNoNl => b != b'\n',
+                Inst::AnyByte => true,
+                _ => false,
+            };
+            if matched {
+                if add_state(prog, text, pos + 1, pc + 1, g2, &mut sc.seen, &mut sc.next, &mut sc.stack) {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+        std::mem::swap(&mut sc.curr, &mut sc.next);
+        pos += 1;
+    }
+}
+
+
+pub fn nfa_is_match_anchored_start(prog: &[Inst], text: &[u8], sc: &mut NfaScratch) -> bool {
+    if prog.is_empty() {
+        return false;
+    }
+    sc.ensure_size(prog.len());
+    sc.curr.clear();
+    let len = text.len();
+    let g0 = sc.next_gen();
+    if add_state(prog, text, 0, 0, g0, &mut sc.seen, &mut sc.curr, &mut sc.stack) {
+        return true;
+    }
+    let mut pos = 0usize;
+    while pos < len && !sc.curr.is_empty() {
+        let b = text[pos];
+        let g2 = sc.next_gen();
+        sc.next.clear();
+        let mut idx = 0usize;
+        let clen = sc.curr.len();
+        while idx < clen {
+            let pc = sc.curr[idx];
+            let matched = match &prog[pc] {
+                Inst::Byte(c) => b == *c,
+                Inst::ByteIcase(c) => ascii_lower(b) == *c,
+                Inst::Class(cls) => cls.contains(b),
+                Inst::AnyNoNl => b != b'\n',
+                Inst::AnyByte => true,
+                _ => false,
+            };
+            if matched {
+                if add_state(prog, text, pos + 1, pc + 1, g2, &mut sc.seen, &mut sc.next, &mut sc.stack) {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+        std::mem::swap(&mut sc.curr, &mut sc.next);
+        pos += 1;
+    }
+    false
+}
+
+pub fn nfa_find_from(prog: &[Inst], text: &[u8], start_at: usize, sc: &mut NfaScratch) -> Option<(usize, usize)> {
+    if prog.is_empty() || start_at > text.len() {
+        return None;
+    }
+    sc.ensure_size(prog.len());
+    sc.curr.clear();
+
+    let len = text.len();
+    let mut pos = start_at;
+    let mut best: Option<(usize, usize)> = None;
+
+    loop {
+        if best.is_none() {
+            let g = sc.next_gen();
+            for &pc in &sc.curr {
+                sc.seen[pc] = g;
+            }
+            sc.stack.clear();
+            sc.stack.push(0);
+            while let Some(cur) = sc.stack.pop() {
+                if sc.seen[cur] == g {
+                    continue;
+                }
+                sc.seen[cur] = g;
+                match &prog[cur] {
+                    Inst::Match => {
+                        best = Some((pos, pos));
+                        break;
+                    }
+                    Inst::Jmp(t) => sc.stack.push(*t),
+                    Inst::Split(a, b) => {
+                        sc.stack.push(*b);
+                        sc.stack.push(*a);
+                    }
+                    Inst::Save(_) => sc.stack.push(cur + 1),
+                    Inst::AnchorStart
+                    | Inst::AnchorEnd
+                    | Inst::AnchorTextStart
+                    | Inst::AnchorTextEnd
+                    | Inst::WordBoundary
+                    | Inst::NotWordBoundary => {
+                        if check_assertion(&prog[cur], text, pos) {
+                            sc.stack.push(cur + 1);
+                        }
+                    }
+                    _ => {
+                        sc.starts_curr[cur] = pos;
+                        sc.curr.push(cur);
+                    }
+                }
+            }
+        }
+
+        if pos >= len || (best.is_some() && sc.curr.is_empty()) {
+            return best;
+        }
+
+        let b = text[pos];
+        let g2 = sc.next_gen();
+        sc.next.clear();
+
+        let clen = sc.curr.len();
+        let mut idx = 0usize;
+        while idx < clen {
+            let pc = sc.curr[idx];
+            let st_start = sc.starts_curr[pc];
+            if let Some((bs, _)) = best {
+                if st_start > bs {
+                    idx += 1;
+                    continue;
+                }
+            }
+            let matched = match &prog[pc] {
+                Inst::Byte(c) => b == *c,
+                Inst::ByteIcase(c) => ascii_lower(b) == *c,
+                Inst::Class(cls) => cls.contains(b),
+                Inst::AnyNoNl => b != b'\n',
+                Inst::AnyByte => true,
+                _ => false,
+            };
+            if matched {
+                sc.stack.clear();
+                sc.stack.push(pc + 1);
+                while let Some(cur) = sc.stack.pop() {
+                    if sc.seen[cur] == g2 {
+                        continue;
+                    }
+                    sc.seen[cur] = g2;
+                    match &prog[cur] {
+                        Inst::Match => {
+                            let take = match best {
+                                None => true,
+                                Some((bs, be)) => st_start < bs || (st_start == bs && pos + 1 > be),
+                            };
+                            if take {
+                                best = Some((st_start, pos + 1));
+                            }
+                            break;
+                        }
+                        Inst::Jmp(t) => sc.stack.push(*t),
+                        Inst::Split(a, b) => {
+                            sc.stack.push(*b);
+                            sc.stack.push(*a);
+                        }
+                        Inst::Save(_) => sc.stack.push(cur + 1),
+                        Inst::AnchorStart
+                        | Inst::AnchorEnd
+                        | Inst::AnchorTextStart
+                        | Inst::AnchorTextEnd
+                        | Inst::WordBoundary
+                        | Inst::NotWordBoundary => {
+                            if check_assertion(&prog[cur], text, pos + 1) {
+                                sc.stack.push(cur + 1);
+                            }
+                        }
+                        _ => {
+                            sc.starts_next[cur] = st_start;
+                            sc.next.push(cur);
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        std::mem::swap(&mut sc.curr, &mut sc.next);
+        std::mem::swap(&mut sc.starts_curr, &mut sc.starts_next);
+        pos += 1;
+    }
+}
+
+fn pike_add_thread(
+    prog: &[Inst],
+    text: &[u8],
+    pos: usize,
+    pc: usize,
+    mut slots: Vec<Option<usize>>,
+    seen: &mut [u32],
+    g: u32,
+    out: &mut Vec<(usize, Vec<Option<usize>>)>,
+) -> Option<Vec<Option<usize>>> {
+    let mut stack: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+    stack.push((pc, slots));
+    while let Some((cur, mut sl)) = stack.pop() {
+        if seen[cur] == g {
+            continue;
+        }
+        seen[cur] = g;
+        match &prog[cur] {
+            Inst::Match => return Some(sl),
+            Inst::Jmp(t) => stack.push((*t, sl)),
+            Inst::Split(a, b) => {
+                stack.push((*b, sl.clone()));
+                stack.push((*a, sl));
+            }
+            Inst::Save(s) => {
+                if *s < sl.len() {
+                    sl[*s] = Some(pos);
+                }
+                stack.push((cur + 1, sl));
+            }
+            Inst::AnchorStart
+            | Inst::AnchorEnd
+            | Inst::AnchorTextStart
+            | Inst::AnchorTextEnd
+            | Inst::WordBoundary
+            | Inst::NotWordBoundary => {
+                if check_assertion(&prog[cur], text, pos) {
+                    stack.push((cur + 1, sl));
+                }
+            }
+            _ => out.push((cur, sl)),
+        }
+    }
+    None
+}
+
+pub fn pike_find_captures(
+    prog: &[Inst],
+    num_caps: usize,
+    text: &[u8],
+    start_at: usize,
+) -> Option<Vec<Option<(usize, usize)>>> {
+    if prog.is_empty() || start_at > text.len() {
+        return None;
+    }
+    let nslots = num_caps * 2;
+    let mut seen = vec![0u32; prog.len()];
+    let mut g = 1u32;
+    let mut curr: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+    let mut next: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+    let mut best: Option<Vec<Option<usize>>> = None;
+
+    let len = text.len();
+    let mut pos = start_at;
+    loop {
+        if best.is_none() {
+            g = g.wrapping_add(1);
+            if g == 0 {
+                for x in &mut seen { *x = 0; }
+                g = 1;
+            }
+            for &(pc, _) in &curr {
+                seen[pc] = g;
+            }
+            if let Some(m) = pike_add_thread(prog, text, pos, 0, vec![None; nslots], &mut seen, g, &mut curr) {
+                best = Some(m);
+            }
+        }
+        if pos >= len || (best.is_some() && curr.is_empty()) {
+            break;
+        }
+        let b = text[pos];
+        g = g.wrapping_add(1);
+        if g == 0 {
+            for x in &mut seen { *x = 0; }
+            g = 1;
+        }
+        next.clear();
+        for (pc, sl) in curr.drain(..) {
+            let matched = match &prog[pc] {
+                Inst::Byte(c) => b == *c,
+                Inst::ByteIcase(c) => ascii_lower(b) == *c,
+                Inst::Class(cls) => cls.contains(b),
+                Inst::AnyNoNl => b != b'\n',
+                Inst::AnyByte => true,
+                _ => false,
+            };
+            if matched {
+                if let Some(m) = pike_add_thread(prog, text, pos + 1, pc + 1, sl, &mut seen, g, &mut next) {
+                    best = Some(m);
+                    break;
+                }
+            }
+        }
+        std::mem::swap(&mut curr, &mut next);
+        pos += 1;
+    }
+
+    best.map(|sl| {
+        let mut caps = Vec::with_capacity(num_caps);
+        let mut i = 0usize;
+        while i < num_caps {
+            let s = sl.get(2 * i).and_then(|x| *x);
+            let e = sl.get(2 * i + 1).and_then(|x| *x);
+            caps.push(match (s, e) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            });
+            i += 1;
+        }
+        caps
+    })
+}
+
+// ============================================================================
+// Lazy DFA Engine (Byte-Equivalence-Class Compressed, Bounded Cache)
+// ============================================================================
+
+const DFA_UNKNOWN: u16 = 0;
+const DFA_DEAD: u16 = 1;
+const DFA_MATCH_BIT: u16 = 0x8000;
+const DFA_EOI_BIT: u16 = 0x4000;
+const DFA_IDX_MASK: u16 = 0x3FFF;
+const DFA_MAX_STATES: usize = 512;
+
+fn peel_outer_assertions(ast: &Ast) -> Option<(Ast, bool, bool, bool)> {
+    match ast {
+        Ast::Concat(items) if !items.is_empty() => {
+            let mut s = 0usize;
+            let mut e = items.len();
+            let mut anch_start = false;
+            let mut lead_wb = false;
+            let mut trail_wb = false;
+
+            if matches!(items[s], Ast::AnchorStart) {
+                anch_start = true;
+                s += 1;
+            } else if matches!(items[s], Ast::WordBoundary) {
+                lead_wb = true;
+                s += 1;
+            }
+            if e > s && matches!(items[e - 1], Ast::WordBoundary) {
+                trail_wb = true;
+                e -= 1;
+            }
+            if (!anch_start && !lead_wb && !trail_wb) || s >= e {
+                return None;
+            }
+            let inner = if e - s == 1 {
+                items[s].clone()
+            } else {
+                Ast::Concat(items[s..e].to_vec())
+            };
+            Some((inner, anch_start, lead_wb, trail_wb))
+        }
+        _ => None,
+    }
+}
+
+impl DfaCompiled {
+    pub fn build(
+        prog: Vec<Inst>,
+        start_anchored: bool,
+        lead_wb: bool,
+        trail_wb: bool,
+        start_byte: Option<u8>,
+        start_range: Option<(u8, u8)>,
+        start_range_extra: Option<(u8, u8, u8)>,
+        prefix_lit: Vec<u8>,
+    ) -> Option<Self> {
+        if prog.is_empty() || prog.len() > 2048 {
+            return None;
+        }
+        for inst in &prog {
+            match inst {
+                Inst::AnchorStart
+                | Inst::AnchorTextStart
+                | Inst::AnchorTextEnd
+                | Inst::WordBoundary
+                | Inst::NotWordBoundary => return None,
+                _ => {}
+            }
+        }
+
+        // Compute byte equivalence classes: start with all 256 bytes in class 0,
+        // split by newline and every byte-matching instruction in prog.
+        let mut class_of = [0u16; 256];
+        let mut num_cls: u16 = 2;
+        class_of[b'\n' as usize] = 1;
+
+        let mut split_by = |pred: &dyn Fn(u8) -> bool| {
+            let cur_max = num_cls as usize;
+            let mut remap = [u16::MAX; 256];
+            let mut has_false = [false; 256];
+            let mut has_true = [false; 256];
+            let mut b = 0usize;
+            while b < 256 {
+                let c = class_of[b] as usize;
+                if pred(b as u8) {
+                    has_true[c] = true;
+                } else {
+                    has_false[c] = true;
+                }
+                b += 1;
+            }
+            let mut c = 0usize;
+            while c < cur_max {
+                if has_true[c] && has_false[c] {
+                    remap[c] = num_cls;
+                    num_cls += 1;
+                }
+                c += 1;
+            }
+            b = 0;
+            while b < 256 {
+                let c = class_of[b] as usize;
+                if remap[c] != u16::MAX && pred(b as u8) {
+                    class_of[b] = remap[c];
+                }
+                b += 1;
+            }
+        };
+
+        for inst in &prog {
+            match inst {
+                Inst::Byte(target) => {
+                    let t = *target;
+                    split_by(&|b| b == t);
+                }
+                Inst::ByteIcase(target) => {
+                    let t = *target;
+                    split_by(&|b| ascii_lower(b) == t);
+                }
+                Inst::Class(cls) => {
+                    let c = *cls;
+                    split_by(&|b| c.contains(b));
+                }
+                Inst::AnyNoNl => {
+                    split_by(&|b| b != b'\n');
+                }
+                _ => {}
+            }
+        }
+
+        let ncls = num_cls as usize;
+        if ncls > 256 {
+            return None;
+        }
+        let mut byte_classes = [0u8; 256];
+        let mut rep_bytes = vec![0u8; ncls];
+        let mut seen_rep = vec![false; ncls];
+        let mut b = 0usize;
+        while b < 256 {
+            let c = class_of[b] as usize;
+            byte_classes[b] = c as u8;
+            if !seen_rep[c] {
+                seen_rep[c] = true;
+                rep_bytes[c] = b as u8;
+            }
+            b += 1;
+        }
+
+        Some(DfaCompiled {
+            prog,
+            byte_classes,
+            num_classes: ncls,
+            rep_bytes,
+            start_anchored,
+            lead_wb,
+            trail_wb,
+            start_byte,
+            start_range,
+            start_range_extra,
+            prefix_lit,
+        })
+    }
+}
+
+pub struct DfaTable {
+    trans: Vec<u16>,
+    states: Vec<Vec<u32>>,
+    state_map: std::collections::HashMap<Vec<u32>, u16>,
+    start_sid: u16,
+    prefix_sid: u16,
+    prefix_skip: usize,
+    seen: Vec<u32>,
+    epoch: u32,
+    stack: Vec<usize>,
+}
+
+impl DfaTable {
+    pub fn new() -> Self {
+        DfaTable {
+            trans: Vec::new(),
+            states: Vec::new(),
+            state_map: std::collections::HashMap::new(),
+            start_sid: 0,
+            prefix_sid: 0,
+            prefix_skip: 0,
+            seen: Vec::new(),
+            epoch: 1,
+            stack: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn next_epoch(&mut self, n: usize) -> u32 {
+        if self.seen.len() < n {
+            self.seen.resize(n, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for x in &mut self.seen {
+                *x = 0;
+            }
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+
+    fn reset(&mut self, dfa: &DfaCompiled) {
+        let ncls = dfa.num_classes;
+        self.trans.clear();
+        self.states.clear();
+        self.state_map.clear();
+        self.states.push(Vec::new());
+        self.states.push(Vec::new());
+        self.trans.resize(2 * ncls, DFA_UNKNOWN);
+        let mut c = 0usize;
+        while c < ncls {
+            self.trans[ncls + c] = DFA_DEAD;
+            c += 1;
+        }
+        let seeds = [0usize];
+        self.start_sid = self.intern_closure(dfa, &seeds);
+        self.prefix_sid = 0;
+        self.prefix_skip = 0;
+        if !dfa.prefix_lit.is_empty() && (self.start_sid & DFA_MATCH_BIT) == 0 {
+            let mut s = self.start_sid;
+            let mut ok = true;
+            let ncls = dfa.num_classes;
+            for &b in &dfa.prefix_lit {
+                let cls = dfa.byte_classes[b as usize] as usize;
+                let idx = (s & DFA_IDX_MASK) as usize;
+                let mut nx = self.trans[idx * ncls + cls];
+                if nx == DFA_UNKNOWN {
+                    nx = self.compute_transition(dfa, s, cls, false);
+                }
+                if nx == DFA_UNKNOWN || nx == DFA_DEAD || (nx & DFA_MATCH_BIT) != 0 {
+                    ok = false;
+                    break;
+                }
+                s = nx;
+            }
+            if ok {
+                self.prefix_sid = s;
+                self.prefix_skip = dfa.prefix_lit.len();
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self, dfa: &DfaCompiled) -> u16 {
+        if self.start_sid == 0 {
+            self.reset(dfa);
+        }
+        self.start_sid
+    }
+
+    fn intern_closure(&mut self, dfa: &DfaCompiled, seeds: &[usize]) -> u16 {
+        let prog = &dfa.prog;
+        let plen = prog.len();
+        let ep = self.next_epoch(plen);
+        self.stack.clear();
+        let mut pcs: Vec<u32> = Vec::new();
+        let mut is_match = false;
+        let mut eoi_seeds: Vec<usize> = Vec::new();
+
+        for &s in seeds {
+            self.stack.push(s);
+        }
+        while let Some(cur) = self.stack.pop() {
+            if cur >= plen || self.seen[cur] == ep {
+                continue;
+            }
+            self.seen[cur] = ep;
+            match &prog[cur] {
+                Inst::Match => {
+                    is_match = true;
+                }
+                Inst::Jmp(t) => self.stack.push(*t),
+                Inst::Split(a, b) => {
+                    self.stack.push(*b);
+                    self.stack.push(*a);
+                }
+                Inst::Save(_) => self.stack.push(cur + 1),
+                Inst::AnchorEnd => {
+                    eoi_seeds.push(cur + 1);
+                }
+                _ => pcs.push(cur as u32),
+            }
+        }
+
+        let mut is_eoi = is_match;
+        if !is_eoi && !eoi_seeds.is_empty() {
+            let ep2 = self.next_epoch(plen);
+            self.stack.clear();
+            for &s in &eoi_seeds {
+                self.stack.push(s);
+            }
+            while let Some(cur) = self.stack.pop() {
+                if cur >= plen || self.seen[cur] == ep2 {
+                    continue;
+                }
+                self.seen[cur] = ep2;
+                match &prog[cur] {
+                    Inst::Match => {
+                        is_eoi = true;
+                        break;
+                    }
+                    Inst::Jmp(t) => self.stack.push(*t),
+                    Inst::Split(a, b) => {
+                        self.stack.push(*b);
+                        self.stack.push(*a);
+                    }
+                    Inst::Save(_) | Inst::AnchorEnd => self.stack.push(cur + 1),
+                    _ => {}
+                }
+            }
+        }
+
+        if pcs.is_empty() && !is_match && !is_eoi {
+            return DFA_DEAD;
+        }
+        pcs.sort_unstable();
+
+        let flag_bits: u16 = (if is_match { DFA_MATCH_BIT } else { 0 })
+            | (if is_eoi { DFA_EOI_BIT } else { 0 });
+
+        let mut key = pcs.clone();
+        key.push(0xFFFF_0000 | (flag_bits as u32));
+        if let Some(&existing) = self.state_map.get(&key) {
+            return existing;
+        }
+
+        let idx = self.states.len();
+        if idx >= DFA_MAX_STATES {
+            return DFA_UNKNOWN;
+        }
+        let sid = (idx as u16) | flag_bits;
+        self.states.push(pcs);
+        let ncls = dfa.num_classes;
+        self.trans.resize((idx + 1) * ncls, DFA_UNKNOWN);
+        self.state_map.insert(key, sid);
+        sid
+    }
+
+    #[inline(never)]
+    fn compute_transition(&mut self, dfa: &DfaCompiled, sid: u16, cls: usize, unanchored: bool) -> u16 {
+        let idx = (sid & DFA_IDX_MASK) as usize;
+        let b = dfa.rep_bytes[cls];
+        let prog = &dfa.prog;
+        let mut seeds: Vec<usize> = Vec::with_capacity(self.states[idx].len() + 1);
+        if unanchored {
+            seeds.push(0);
+        }
+        let mut k = 0usize;
+        let slen = self.states[idx].len();
+        while k < slen {
+            let pc = self.states[idx][k] as usize;
+            let matched = match &prog[pc] {
+                Inst::Byte(c) => b == *c,
+                Inst::ByteIcase(c) => ascii_lower(b) == *c,
+                Inst::Class(c) => c.contains(b),
+                Inst::AnyNoNl => b != b'\n',
+                Inst::AnyByte => true,
+                _ => false,
+            };
+            if matched {
+                seeds.push(pc + 1);
+            }
+            k += 1;
+        }
+        let next = self.intern_closure(dfa, &seeds);
+        if next == DFA_UNKNOWN {
+            self.reset(dfa);
+            return DFA_UNKNOWN;
+        }
+        let ncls = dfa.num_classes;
+        self.trans[idx * ncls + cls] = next;
+        next
+    }
+}
+
+#[inline]
+fn dfa_is_match_anchored_start(dfa: &DfaCompiled, text: &[u8], cache: &mut DfaTable) -> bool {
+    let mut sid = cache.ensure_init(dfa);
+    if !dfa.trail_wb && (sid & DFA_MATCH_BIT) != 0 {
+        return true;
+    }
+    let ncls = dfa.num_classes;
+    let bc = &dfa.byte_classes;
+    let len = text.len();
+    let mut pos = 0usize;
+    if cache.prefix_skip > 0 && len >= cache.prefix_skip && &text[..cache.prefix_skip] == &dfa.prefix_lit[..] {
+        sid = cache.prefix_sid;
+        pos = cache.prefix_skip;
+    }
+
+    while pos < len {
+        let cls = bc[text[pos] as usize] as usize;
+        let idx = (sid & DFA_IDX_MASK) as usize;
+        let mut next = cache.trans[idx * ncls + cls];
+        if next == DFA_UNKNOWN {
+            next = cache.compute_transition(dfa, sid, cls, false);
+            if next == DFA_UNKNOWN {
+                let mut tmp = NfaScratch::new(dfa.prog.len());
+                return nfa_is_match_anchored_start(&dfa.prog, text, &mut tmp);
+            }
+        }
+        pos += 1;
+        if next == DFA_DEAD {
+            return false;
+        }
+        if (next & DFA_MATCH_BIT) != 0 {
+            if !dfa.trail_wb {
+                return true;
+            }
+            let prev_w = is_word_byte(text[pos - 1]);
+            let next_w = pos < len && is_word_byte(text[pos]);
+            if prev_w != next_w {
+                return true;
+            }
+        }
+        sid = next;
+    }
+    if (sid & DFA_EOI_BIT) != 0 {
+        if !dfa.trail_wb {
+            return true;
+        }
+        if len > 0 && is_word_byte(text[len - 1]) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn dfa_is_match_unanchored(dfa: &DfaCompiled, text: &[u8], cache: &mut DfaTable) -> bool {
+    let start_sid = cache.ensure_init(dfa);
+    if (start_sid & DFA_MATCH_BIT) != 0 {
+        return true;
+    }
+    let ncls = dfa.num_classes;
+    let bc = &dfa.byte_classes;
+    let len = text.len();
+    let mut sid = start_sid;
+    let mut pos = 0usize;
+
+    while pos < len {
+        if sid == start_sid && (start_sid & DFA_EOI_BIT) == 0 {
+            if let Some(sb) = dfa.start_byte {
+                match memchr_byte(&text[pos..], sb) {
+                    None => return false,
+                    Some(rel) => pos += rel,
+                }
+            } else if let Some((lo, hi)) = dfa.start_range {
+                match scan_byte_range_u8(&text[pos..], lo, hi) {
+                    None => return false,
+                    Some(rel) => pos += rel,
+                }
+            }
+        }
+        let cls = bc[text[pos] as usize] as usize;
+        let idx = (sid & DFA_IDX_MASK) as usize;
+        let mut next = cache.trans[idx * ncls + cls];
+        if next == DFA_UNKNOWN {
+            next = cache.compute_transition(dfa, sid, cls, true);
+            if next == DFA_UNKNOWN {
+                let mut tmp = NfaScratch::new(dfa.prog.len());
+                return nfa_is_match(&dfa.prog, text, &mut tmp);
+            }
+        }
+        if (next & DFA_MATCH_BIT) != 0 {
+            return true;
+        }
+        sid = next;
+        pos += 1;
+    }
+    (sid & DFA_EOI_BIT) != 0
+}
+
+#[inline]
+fn dfa_count_lines_unanchored(dfa: &DfaCompiled, chunk: &[u8], cache: &mut DfaTable) -> Option<usize> {
+    let start_sid = cache.ensure_init(dfa);
+    if (start_sid & DFA_MATCH_BIT) != 0 {
+        return None;
+    }
+    let can_skip_range = (start_sid & DFA_EOI_BIT) == 0;
+    let start_range = if can_skip_range { dfa.start_range } else { None };
+    let start_range_extra = if can_skip_range { dfa.start_range_extra } else { None };
+    let ncls = dfa.num_classes;
+    let bc = &dfa.byte_classes;
+    let len = chunk.len();
+    let mut sid = start_sid;
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    let mut line_has_bytes = false;
+
+    while pos < len {
+        if sid == start_sid {
+            if let Some((lo, hi)) = start_range {
+                match scan_byte_range_u8(&chunk[pos..], lo, hi) {
+                    None => return Some(count),
+                    Some(rel) => {
+                        pos += rel;
+                        line_has_bytes = true;
+                    }
+                }
+            } else if let Some((lo, hi, extra)) = start_range_extra {
+                match scan_byte_range_plus1_u8(&chunk[pos..], lo, hi, extra) {
+                    None => return Some(count),
+                    Some(rel) => {
+                        pos += rel;
+                        line_has_bytes = true;
+                    }
+                }
+            }
+        }
+        let b = chunk[pos];
+        if b == b'\n' {
+            if (sid & DFA_EOI_BIT) != 0 {
+                count += 1;
+            }
+            sid = start_sid;
+            line_has_bytes = false;
+            pos += 1;
+            continue;
+        }
+        line_has_bytes = true;
+        let cls = bc[b as usize] as usize;
+        let idx = (sid & DFA_IDX_MASK) as usize;
+        let mut next = cache.trans[idx * ncls + cls];
+        if next == DFA_UNKNOWN {
+            next = cache.compute_transition(dfa, sid, cls, true);
+            if next == DFA_UNKNOWN {
+                return None;
+            }
+        }
+        if (next & DFA_MATCH_BIT) != 0 {
+            count += 1;
+            let le = find_line_end(chunk, pos);
+            pos = if le < len { le + 1 } else { len };
+            sid = start_sid;
+            line_has_bytes = false;
+            continue;
+        }
+        sid = next;
+        pos += 1;
+    }
+    if line_has_bytes && (sid & DFA_EOI_BIT) != 0 {
+        count += 1;
+    }
+    Some(count)
+}
+
+#[inline]
+#[inline]
+fn dfa_count_lines_wb_range(dfa: &DfaCompiled, chunk: &[u8], cache: &mut DfaTable) -> usize {
+    let len = chunk.len();
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < len {
+        let rel = if let Some((lo, hi)) = dfa.start_range {
+            scan_byte_range_u8(&chunk[pos..], lo, hi)
+        } else if let Some((lo, hi, extra)) = dfa.start_range_extra {
+            scan_byte_range_plus1_u8(&chunk[pos..], lo, hi, extra)
+        } else {
+            None
+        };
+        let r = match rel {
+            None => break,
+            Some(r) => r,
+        };
+        let hit = pos + r;
+        if dfa.lead_wb {
+            let prev_w = hit > 0 && chunk[hit - 1] != b'\n' && is_word_byte(chunk[hit - 1]);
+            if is_word_byte(chunk[hit]) == prev_w {
+                pos = hit + 1;
+                continue;
+            }
+        }
+        let le = find_line_end(chunk, hit);
+        let mut end = le;
+        if end > hit && chunk[end - 1] == b'\r' {
+            end -= 1;
+        }
+        if dfa_is_match_anchored_start(dfa, &chunk[hit..end], cache) {
+            count += 1;
+            pos = if le < len { le + 1 } else { len };
+        } else {
+            pos = hit + 1;
+        }
+    }
+    count
+}
+
+fn dfa_count_lines_anchored(dfa: &DfaCompiled, chunk: &[u8], cache: &mut DfaTable) -> usize {
+    let mut count = 0usize;
+    let len = chunk.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let le = find_line_end(chunk, pos);
+        if dfa_is_match_anchored_start(dfa, &chunk[pos..le], cache) {
+            count += 1;
+        }
+        pos = if le < len { le + 1 } else { len };
+    }
+    count
+}

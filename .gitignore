@@ -1,0 +1,13 @@
+# compiled binaries
+/fang
+/bench/measure
+/kernel/*.bin
+*.bin
+
+# temp / editor files
+*.tmp
+*.swp
+*~
+__pycache__/
+*.pyc
+/tmp/

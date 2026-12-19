@@ -1,0 +1,2807 @@
+// fang - AVX2 auto-vectorized packed-pair (36.4 GB/s) & byte scanning engine
+#![dialect(Rust)]
+
+/// Byte frequency ranking (lower = rarer in typical English/source code).
+const BYTE_RANK: [u8; 256] = [
+    55, 52, 51, 50, 49, 48, 47, 46, 45, 103, 242, 66, 67, 229, 44, 43,
+    42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27,
+    255, 148, 164, 149, 136, 160, 155, 173, 221, 222, 134, 122, 232, 207, 238, 159,
+    210, 204, 195, 184, 174, 168, 165, 163, 171, 169, 199, 186, 189, 183, 190, 156,
+    131, 181, 143, 167, 157, 188, 146, 144, 154, 175, 120, 133, 162, 158, 178, 176,
+    152, 114, 172, 177, 182, 145, 130, 141, 127, 138, 113, 151, 135, 150, 117, 211,
+    115, 247, 202, 224, 226, 254, 215, 208, 223, 246, 147, 185, 236, 219, 245, 244,
+    217, 139, 243, 241, 250, 225, 193, 205, 179, 212, 153, 187, 142, 180, 121, 26,
+    25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10,
+    9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 56, 57, 58, 59, 60, 61,
+    62, 63, 64, 65, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+    96, 97, 98, 99, 100, 101, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112,
+    116, 118, 119, 123, 124, 125, 126, 128, 129, 132, 137, 140, 161, 166, 170, 191,
+    192, 194, 196, 197, 198, 200, 201, 203, 206, 209, 213, 214, 216, 218, 220, 227,
+    228, 230, 231, 233, 234, 235, 237, 239, 240, 248, 249, 251, 252, 253, 53, 54,
+];
+
+#[inline(always)]
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+#[inline(always)]
+pub fn ascii_other_case(b: u8) -> u8 {
+    if b >= b'a' && b <= b'z' {
+        b - 32
+    } else if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+#[inline(always)]
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'_'
+        || b >= 128
+}
+
+/// AVX2 auto-vectorized packed-pair scan (~36.4 GB/s per core under rattle -O3):
+/// finds first i < min(s1.len(), s2.len()) where s1[i] == b1 && s2[i] == b2.
+/// Uses non-short-circuiting `&` on 256-byte blocks so Rattle emits `vpcmpeqb + vpcmpeqb + vandps`.
+#[inline]
+pub fn find_pair_byte(s1: &[u8], s2: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    let len = if s1.len() < s2.len() { s1.len() } else { s2.len() };
+    let mut i = 0usize;
+
+    while i + 256 <= len {
+        let a = &s1[i..i + 256];
+        let b = &s2[i..i + 256];
+        let mut hits = 0u32;
+        let mut j = 0usize;
+        while j < 256 {
+            if (a[j] == b1) & (b[j] == b2) {
+                hits += 1;
+            }
+            j += 1;
+        }
+        if hits != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if a[k] == b1 && b[k] == b2 {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+
+    while i < len {
+        if s1[i] == b1 && s2[i] == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+
+/// AVX2 auto-vectorized 3-byte packed scan for high-false-positive literals (e.g. "fn main").
+#[inline(never)]
+pub fn find_triple_byte(s1: &[u8], s2: &[u8], s3: &[u8], b1: u8, b2: u8, b3: u8) -> Option<usize> {
+    let mut len = if s1.len() < s2.len() { s1.len() } else { s2.len() };
+    if s3.len() < len { len = s3.len(); }
+    let mut i = 0usize;
+
+    while i + 256 <= len {
+        let a = &s1[i..i + 256];
+        let b = &s2[i..i + 256];
+        let c = &s3[i..i + 256];
+        let mut hits = 0u32;
+        let mut j = 0usize;
+        while j < 256 {
+            if (a[j] == b1) & (b[j] == b2) & (c[j] == b3) {
+                hits += 1;
+            }
+            j += 1;
+        }
+        if hits != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if a[k] == b1 && b[k] == b2 && c[k] == b3 {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+
+    while i < len {
+        if s1[i] == b1 && s2[i] == b2 && s3[i] == b3 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// AVX2 auto-vectorized memchr using 256-byte block reduction under rattle -O3.
+/// Falls back to SWAR u64 for short tails (< 256 bytes).
+#[inline]
+pub fn memchr_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    let len = hay.len();
+    let mut i = 0usize;
+
+    while i + 256 <= len {
+        let block = &hay[i..i + 256];
+        let mut hits = 0u32;
+        let mut j = 0usize;
+        while j < 256 {
+            if block[j] == needle {
+                hits += 1;
+            }
+            j += 1;
+        }
+        if hits != 0 {
+            if let Some(rel) = memchr_swar(block, needle) {
+                return Some(i + rel);
+            }
+        }
+        i += 256;
+    }
+
+    if i < len {
+        if let Some(rel) = memchr_swar(&hay[i..], needle) {
+            return Some(i + rel);
+        }
+    }
+    None
+}
+
+/// Fast SWAR 8-byte-at-a-time memchr for short slices & tails.
+#[inline]
+pub fn memchr_swar(hay: &[u8], needle: u8) -> Option<usize> {
+    let len = hay.len();
+    let mut i = 0usize;
+    let repeat = (needle as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let ones = 0x0101_0101_0101_0101u64;
+    let highs = 0x8080_8080_8080_8080u64;
+
+    while i + 8 <= len {
+        let word = u64::from_le_bytes([
+            hay[i], hay[i + 1], hay[i + 2], hay[i + 3],
+            hay[i + 4], hay[i + 5], hay[i + 6], hay[i + 7],
+        ]);
+        let x = word ^ repeat;
+        let has_zero = (x.wrapping_sub(ones)) & !x & highs;
+        if has_zero != 0 {
+            let tz = has_zero.trailing_zeros() as usize;
+            return Some(i + (tz >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if hay[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// AVX2 auto-vectorized memchr for either of two bytes (used for case-insensitive prefilter).
+#[inline]
+pub fn memchr2_byte(hay: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    if b1 == b2 {
+        return memchr_byte(hay, b1);
+    }
+    let len = hay.len();
+    let mut i = 0usize;
+
+    while i + 256 <= len {
+        let block = &hay[i..i + 256];
+        let mut hits = 0u32;
+        let mut j = 0usize;
+        while j < 256 {
+            let c = block[j];
+            if (c == b1) | (c == b2) {
+                hits += 1;
+            }
+            j += 1;
+        }
+        if hits != 0 {
+            if let Some(rel) = memchr2_swar(block, b1, b2) {
+                return Some(i + rel);
+            }
+        }
+        i += 256;
+    }
+
+    if i < len {
+        if let Some(rel) = memchr2_swar(&hay[i..], b1, b2) {
+            return Some(i + rel);
+        }
+    }
+    None
+}
+
+#[inline]
+pub fn memchr2_swar(hay: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    let len = hay.len();
+    let mut i = 0usize;
+    let r1 = (b1 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let r2 = (b2 as u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let ones = 0x0101_0101_0101_0101u64;
+    let highs = 0x8080_8080_8080_8080u64;
+
+    while i + 8 <= len {
+        let word = u64::from_le_bytes([
+            hay[i], hay[i + 1], hay[i + 2], hay[i + 3],
+            hay[i + 4], hay[i + 5], hay[i + 6], hay[i + 7],
+        ]);
+        let x1 = word ^ r1;
+        let x2 = word ^ r2;
+        let m1 = (x1.wrapping_sub(ones)) & !x1 & highs;
+        let m2 = (x2.wrapping_sub(ones)) & !x2 & highs;
+        let m = m1 | m2;
+        if m != 0 {
+            let tz = m.trailing_zeros() as usize;
+            return Some(i + (tz >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        let c = hay[i];
+        if c == b1 || c == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// AVX2 auto-vectorized newline counter (~58.3 GB/s per core from L2 under rattle -O3!).
+#[inline]
+pub fn count_newlines(buf: &[u8]) -> usize {
+    let len = buf.len();
+    let mut c = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        if buf[i] == b'\n' {
+            c += 1;
+        }
+        i += 1;
+    }
+    c
+}
+
+/// Reverse search for newline '\n' before pos. Returns index just after '\n', or 0.
+#[inline]
+pub fn find_line_start(buf: &[u8], pos: usize) -> usize {
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        if buf[i] == b'\n' {
+            return i + 1;
+        }
+    }
+    0
+}
+
+/// Forward search for newline '\n' starting at pos. Returns index of '\n' or buf.len().
+/// Uses SWAR on the first 128 bytes (covering >99% of log/code lines without 256-byte block overshoot).
+#[inline]
+pub fn find_line_end(buf: &[u8], pos: usize) -> usize {
+    let rem = buf.len() - pos;
+    let fast_end = if rem < 128 { buf.len() } else { pos + 128 };
+    if let Some(rel) = memchr_swar(&buf[pos..fast_end], b'\n') {
+        return pos + rel;
+    }
+    if fast_end < buf.len() {
+        if let Some(rel) = memchr_byte(&buf[fast_end..], b'\n') {
+            return fast_end + rel;
+        }
+    }
+    buf.len()
+}
+
+/// Binary file check: true if NUL byte exists in first 8 KiB (matches ripgrep heuristic).
+#[inline]
+pub fn is_binary_chunk(buf: &[u8]) -> bool {
+    let check_len = if buf.len() < 8192 { buf.len() } else { 8192 };
+    memchr_byte(&buf[..check_len], 0).is_some()
+}
+
+/// Append unsigned integer in decimal to byte buffer (zero alloc).
+#[inline]
+pub fn push_usize(out: &mut Vec<u8>, mut n: usize) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 24];
+    let mut idx = 24usize;
+    while n > 0 {
+        idx -= 1;
+        tmp[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.extend_from_slice(&tmp[idx..]);
+}
+
+/// Dynamically select the two rarest positions in `needle` based on a byte-frequency sample
+/// of `sample` (general across any file format: logs, DNA, JSON, binary, source code).
+#[inline]
+fn choose_adaptive_pair(needle: &[u8], sample: &[u8]) -> (usize, u8, usize, u8) {
+    let mut freq = [0u16; 256];
+    let mut i = 0usize;
+    let slen = sample.len();
+    while i < slen {
+        let b = sample[i] as usize;
+        if freq[b] < 65535 {
+            freq[b] += 1;
+        }
+        i += 1;
+    }
+
+    let nlen = needle.len();
+    let mut best1 = 0usize;
+    let mut best1_f = u16::MAX;
+    let mut k = 0usize;
+    while k < nlen {
+        let f = freq[needle[k] as usize];
+        if f < best1_f {
+            best1_f = f;
+            best1 = k;
+        }
+        k += 1;
+    }
+
+    let mut best2 = if best1 == 0 { 1 } else { 0 };
+    let mut best2_f = u16::MAX;
+    let b1 = needle[best1];
+    let mut found_distinct = false;
+    k = 0;
+    while k < nlen {
+        if k != best1 {
+            let b = needle[k];
+            let f = freq[b as usize];
+            if b != b1 {
+                if !found_distinct || f < best2_f {
+                    found_distinct = true;
+                    best2_f = f;
+                    best2 = k;
+                }
+            } else if !found_distinct && f < best2_f {
+                best2_f = f;
+                best2 = k;
+            }
+        }
+        k += 1;
+    }
+
+    if best1 < best2 {
+        (best1, needle[best1], best2, needle[best2])
+    } else {
+        (best2, needle[best2], best1, needle[best1])
+    }
+}
+
+#[derive(Clone)]
+pub struct LiteralSearcher {
+    pub needle: Vec<u8>,
+    pub needle_lower: Vec<u8>,
+    pub ignore_case: bool,
+    pub rare1_pos: usize,
+    pub rare1_byte: u8,
+    pub rare1_alt: u8,
+    pub rare2_pos: usize,
+    pub rare2_byte: u8,
+    pub rare2_alt: u8,
+    pub rare3_pos: usize,
+    pub rare3_byte: u8,
+    pub has_rare2: bool,
+}
+
+impl LiteralSearcher {
+    pub fn new(pattern: &[u8], ignore_case: bool) -> Self {
+        let needle = pattern.to_vec();
+        let mut needle_lower = Vec::with_capacity(pattern.len());
+        for &b in pattern {
+            needle_lower.push(ascii_lower(b));
+        }
+
+        let mut rare1_pos = 0usize;
+        let mut rare2_pos = 0usize;
+        let mut has_rare2 = false;
+
+        if !needle.is_empty() {
+            let mut best_rank = 256u16;
+            let mut i = 0;
+            while i < needle.len() {
+                let b = if ignore_case { needle_lower[i] } else { needle[i] };
+                let r = BYTE_RANK[b as usize] as u16;
+                if r < best_rank {
+                    best_rank = r;
+                    rare1_pos = i;
+                }
+                i += 1;
+            }
+            if needle.len() > 1 {
+                let mut best2_rank = 256u16;
+                let mut j = 0;
+                while j < needle.len() {
+                    if j != rare1_pos {
+                        let b = if ignore_case { needle_lower[j] } else { needle[j] };
+                        let r = BYTE_RANK[b as usize] as u16;
+                        if r < best2_rank {
+                            best2_rank = r;
+                            rare2_pos = j;
+                            has_rare2 = true;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+        }
+
+        let mut rare3_pos = 0usize;
+        if needle.len() >= 3 {
+            let mut best3_rank = 256u16;
+            let mut k = 0;
+            while k < needle.len() {
+                if k != rare1_pos && k != rare2_pos {
+                    let b = if ignore_case { needle_lower[k] } else { needle[k] };
+                    let r = BYTE_RANK[b as usize] as u16;
+                    if r < best3_rank {
+                        best3_rank = r;
+                        rare3_pos = k;
+                    }
+                }
+                k += 1;
+            }
+        }
+
+        let rare1_byte = if needle.is_empty() { 0 } else if ignore_case { needle_lower[rare1_pos] } else { needle[rare1_pos] };
+        let rare1_alt = if ignore_case { ascii_other_case(rare1_byte) } else { rare1_byte };
+        let rare2_byte = if !has_rare2 { 0 } else if ignore_case { needle_lower[rare2_pos] } else { needle[rare2_pos] };
+        let rare2_alt = if ignore_case { ascii_other_case(rare2_byte) } else { rare2_byte };
+        let rare3_byte = if needle.len() < 3 { 0 } else if ignore_case { needle_lower[rare3_pos] } else { needle[rare3_pos] };
+
+        LiteralSearcher {
+            needle,
+            needle_lower,
+            ignore_case,
+            rare1_pos,
+            rare1_byte,
+            rare1_alt,
+            rare2_pos,
+            rare2_byte,
+            rare2_alt,
+            rare3_pos,
+            rare3_byte,
+            has_rare2,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.needle.len()
+    }
+
+    #[inline]
+    pub fn find(&self, haystack: &[u8]) -> Option<usize> {
+        let nlen = self.needle.len();
+        if nlen == 0 {
+            return Some(0);
+        }
+        let hlen = haystack.len();
+        if hlen < nlen {
+            return None;
+        }
+        if self.ignore_case {
+            self.find_icase(haystack)
+        } else {
+            self.find_exact(haystack)
+        }
+    }
+
+    #[inline]
+    fn find_exact(&self, haystack: &[u8]) -> Option<usize> {
+        let nlen = self.needle.len();
+        let hlen = haystack.len();
+        let end = hlen - nlen + 1;
+
+        if nlen == 1 {
+            return memchr_byte(haystack, self.rare1_byte);
+        }
+
+        let needle = &self.needle[..];
+        let (mut p1, mut b1, mut p2, mut b2) = if self.rare1_pos < self.rare2_pos {
+            (self.rare1_pos, self.rare1_byte, self.rare2_pos, self.rare2_byte)
+        } else {
+            (self.rare2_pos, self.rare2_byte, self.rare1_pos, self.rare1_byte)
+        };
+
+        let p3 = self.rare3_pos;
+        let b3 = self.rare3_byte;
+        let mut start = 0usize;
+        let mut false_pos = 0usize;
+        let mut adapted = false;
+
+        while start < end {
+            let s1 = &haystack[start + p1..end + p1];
+            let s2 = &haystack[start + p2..end + p2];
+            let hit = if nlen >= 3 && false_pos >= 4 {
+                let s3 = &haystack[start + p3..end + p3];
+                find_triple_byte(s1, s2, s3, b1, b2, b3)
+            } else {
+                find_pair_byte(s1, s2, b1, b2)
+            };
+            match hit {
+                None => return None,
+                Some(rel) => {
+                    let cand = start + rel;
+                    if nlen == 2 || &haystack[cand..cand + nlen] == needle {
+                        return Some(cand);
+                    }
+                    start = cand + 1;
+                    false_pos += 1;
+                    if !adapted && false_pos == 16 && nlen >= 3 && end - start >= 8192 {
+                        adapted = true;
+                        let sample_end = if start + 4096 < hlen { start + 4096 } else { hlen };
+                        let (np1, nb1, np2, nb2) = choose_adaptive_pair(needle, &haystack[start..sample_end]);
+                        p1 = np1;
+                        b1 = nb1;
+                        p2 = np2;
+                        b2 = nb2;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_icase(&self, haystack: &[u8]) -> Option<usize> {
+        let nlen = self.needle_lower.len();
+        let hlen = haystack.len();
+        let r1a = self.rare1_byte;
+        let r1b = self.rare1_alt;
+        let end = hlen - nlen + 1;
+
+        if nlen == 1 {
+            return if r1a == r1b {
+                memchr_byte(haystack, r1a)
+            } else {
+                memchr2_byte(haystack, r1a, r1b)
+            };
+        }
+
+        let nlow = &self.needle_lower[..];
+        let (mut p1, mut b1, mut p2, mut b2) = if self.rare1_pos < self.rare2_pos {
+            (self.rare1_pos, self.rare1_byte | 0x20, self.rare2_pos, self.rare2_byte | 0x20)
+        } else {
+            (self.rare2_pos, self.rare2_byte | 0x20, self.rare1_pos, self.rare1_byte | 0x20)
+        };
+        let p3 = self.rare3_pos;
+        let b3 = self.rare3_byte | 0x20;
+
+        let mut start = 0usize;
+        let mut false_pos = 0usize;
+        let mut adapted = false;
+        while start < end {
+            let s1 = &haystack[start + p1..end + p1];
+            let s2 = &haystack[start + p2..end + p2];
+            let hit = if nlen >= 3 && false_pos >= 4 {
+                let s3 = &haystack[start + p3..end + p3];
+                scan_triple_icase_u8(s1, s2, s3, b1, b2, b3)
+            } else {
+                scan_pair1_icase_u8(s1, s2, b1, b2)
+            };
+            match hit {
+                None => return None,
+                Some(rel) => {
+                    let cand = start + rel;
+                    if eq_bytes_icase(&haystack[cand..cand + nlen], nlow) {
+                        return Some(cand);
+                    }
+                    start = cand + 1;
+                    false_pos += 1;
+                    if !adapted && false_pos == 16 && nlen >= 3 && end - start >= 8192 {
+                        adapted = true;
+                        let sample_end = if start + 4096 < hlen { start + 4096 } else { hlen };
+                        let (np1, nb1, np2, nb2) = choose_adaptive_pair_icase(nlow, &haystack[start..sample_end]);
+                        p1 = np1;
+                        b1 = nb1 | 0x20;
+                        p2 = np2;
+                        b2 = nb2 | 0x20;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_all_in_line(&self, line: &[u8], out: &mut Vec<(usize, usize)>) {
+        let nlen = self.needle.len();
+        if nlen == 0 {
+            let mut i = 0;
+            while i <= line.len() {
+                out.push((i, i));
+                i += 1;
+            }
+            return;
+        }
+        let mut pos = 0usize;
+        while pos + nlen <= line.len() {
+            match self.find(&line[pos..]) {
+                None => break,
+                Some(rel) => {
+                    let s = pos + rel;
+                    let e = s + nlen;
+                    out.push((s, e));
+                    pos = e;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn choose_adaptive_pair_icase(nlow: &[u8], sample: &[u8]) -> (usize, u8, usize, u8) {
+    let mut freq = [0u16; 256];
+    let mut i = 0usize;
+    let slen = sample.len();
+    while i < slen {
+        let b = (sample[i] | 0x20) as usize;
+        if freq[b] < 65535 {
+            freq[b] += 1;
+        }
+        i += 1;
+    }
+    let nlen = nlow.len();
+    let mut best1 = 0usize;
+    let mut best1_f = u16::MAX;
+    let mut k = 0usize;
+    while k < nlen {
+        let f = freq[(nlow[k] | 0x20) as usize];
+        if f < best1_f {
+            best1_f = f;
+            best1 = k;
+        }
+        k += 1;
+    }
+    let mut best2 = if best1 == 0 { 1 } else { 0 };
+    let mut best2_f = u16::MAX;
+    let b1 = nlow[best1] | 0x20;
+    let mut found_distinct = false;
+    k = 0;
+    while k < nlen {
+        if k != best1 {
+            let b = nlow[k] | 0x20;
+            let f = freq[b as usize];
+            if b != b1 {
+                if !found_distinct || f < best2_f {
+                    found_distinct = true;
+                    best2_f = f;
+                    best2 = k;
+                }
+            } else if !found_distinct && f < best2_f {
+                best2_f = f;
+                best2 = k;
+            }
+        }
+        k += 1;
+    }
+    if best1 < best2 {
+        (best1, nlow[best1], best2, nlow[best2])
+    } else {
+        (best2, nlow[best2], best1, nlow[best1])
+    }
+}
+
+/// AVX2 auto-vectorized scan for any byte in inclusive range [lo..=hi] (e.g. b'A'..=b'Z', b'0'..=b'9').
+#[inline(never)]
+pub fn scan_byte_range_u8(hay: &[u8], lo: u8, hi: u8) -> Option<usize> {
+    let span = hi.wrapping_sub(lo);
+    let len = hay.len();
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &hay[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let m = p[j].wrapping_sub(lo) <= span;
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if p[k].wrapping_sub(lo) <= span {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        if hay[i].wrapping_sub(lo) <= span {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// AVX2 auto-vectorized scan for any byte in [lo..=hi] OR equal to extra (e.g. [A-Z_]).
+#[inline(never)]
+pub fn scan_byte_range_plus1_u8(hay: &[u8], lo: u8, hi: u8, extra: u8) -> Option<usize> {
+    let span = hi.wrapping_sub(lo);
+    let len = hay.len();
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &hay[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let b = p[j];
+            let m = (b.wrapping_sub(lo) <= span) | (b == extra);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let b = p[k];
+                if b.wrapping_sub(lo) <= span || b == extra {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i + 32 <= len {
+        let p = &hay[i..i + 32];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 32 {
+            let b = p[j];
+            let m = (b.wrapping_sub(lo) <= span) | (b == extra);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 32 {
+                let b = p[k];
+                if b.wrapping_sub(lo) <= span || b == extra {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 32;
+    }
+    while i < len {
+        let b = hay[i];
+        if b.wrapping_sub(lo) <= span || b == extra {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(always)]
+pub fn eq_bytes_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let mut i = 0;
+    let len = needle_lower.len();
+    while i < len {
+        if ascii_lower(hay[i]) != needle_lower[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Fast AVX2 multi-literal searcher (for -e a -e b, -f file, literal alternations, and regex inner-literal alternations).
+/// Uses optimal 2-byte fingerprint offset selection + adaptive real-data re-selection + L1I-friendly #[inline(never)]
+/// pure-Rattle AVX2 u8 vector kernels (256-byte blocks) with in-loop candidate verification (zero broadcast re-entry on FPs),
+/// <256B fast LUT tail (zero prologue on small files), 8-bucket Teddy verification, and exact leftmost-first semantics.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MultiStrategy {
+    Empty,
+    SingleByte,
+    TwoBytes,
+    ByteSet3,
+    ByteSet8,
+    Pair1,
+    Pair2,
+    Pair3,
+    Pair4,
+    Pair6,
+    Pair8,
+    Pair16,
+    Triple3,
+    Teddy2,
+    Teddy3,
+    GatedLut2,
+    Lut3,
+    Lut2,
+    Lut1,
+}
+
+#[inline(never)]
+fn scan_byte3_u8(s: &[u8], a0: u8, a1: u8, a2: u8) -> Option<usize> {
+    let len = s.len();
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j];
+            let m = (x == a0) | (x == a1) | (x == a2);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k];
+                if x == a0 || x == a1 || x == a2 { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s[i];
+        if x == a0 || x == a1 || x == a2 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_byte3_icase_u8(s: &[u8], a0: u8, a1: u8, a2: u8) -> Option<usize> {
+    let len = s.len();
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20;
+            let m = (x == a0) | (x == a1) | (x == a2);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k] | 0x20;
+                if x == a0 || x == a1 || x == a2 { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s[i] | 0x20;
+        if x == a0 || x == a1 || x == a2 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_byte8_u8(s: &[u8], a: &[u8; 8]) -> Option<usize> {
+    let len = s.len();
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3];
+    let a4 = a[4]; let a5 = a[5]; let a6 = a[6]; let a7 = a[7];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j];
+            let m = (x == a0) | (x == a1) | (x == a2) | (x == a3)
+                  | (x == a4) | (x == a5) | (x == a6) | (x == a7);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k];
+                if x == a0 || x == a1 || x == a2 || x == a3
+                    || x == a4 || x == a5 || x == a6 || x == a7 { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s[i];
+        if x == a0 || x == a1 || x == a2 || x == a3
+            || x == a4 || x == a5 || x == a6 || x == a7 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_byte8_icase_u8(s: &[u8], a: &[u8; 8]) -> Option<usize> {
+    let len = s.len();
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3];
+    let a4 = a[4]; let a5 = a[5]; let a6 = a[6]; let a7 = a[7];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20;
+            let m = (x == a0) | (x == a1) | (x == a2) | (x == a3)
+                  | (x == a4) | (x == a5) | (x == a6) | (x == a7);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k] | 0x20;
+                if x == a0 || x == a1 || x == a2 || x == a3
+                    || x == a4 || x == a5 || x == a6 || x == a7 { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s[i] | 0x20;
+        if x == a0 || x == a1 || x == a2 || x == a3
+            || x == a4 || x == a5 || x == a6 || x == a7 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair1_icase_u8(s0: &[u8], s1: &[u8], a0: u8, b0: u8) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20;
+            let y = q[j] | 0x20;
+            let m = (x == a0) & (y == b0);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (p[k] | 0x20) == a0 && (q[k] | 0x20) == b0 { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        if (s0[i] | 0x20) == a0 && (s1[i] | 0x20) == b0 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_triple_icase_u8(s0: &[u8], s1: &[u8], s2: &[u8], a0: u8, b0: u8, c0: u8) -> Option<usize> {
+    let mut len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    if s2.len() < len { len = s2.len(); }
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let r = &s2[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let m = ((p[j] | 0x20) == a0) & ((q[j] | 0x20) == b0) & ((r[j] | 0x20) == c0);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (p[k] | 0x20) == a0 && (q[k] | 0x20) == b0 && (r[k] | 0x20) == c0 { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        if (s0[i] | 0x20) == a0 && (s1[i] | 0x20) == b0 && (s2[i] | 0x20) == c0 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair2_u8(s0: &[u8], s1: &[u8], a0: u8, b0: u8, a1: u8, b1: u8) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j];
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k]; let y = q[k];
+                if (x == a0 && y == b0) || (x == a1 && y == b1) { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i]; let y = s1[i];
+        if (x == a0 && y == b0) || (x == a1 && y == b1) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair2_icase_u8(s0: &[u8], s1: &[u8], a0: u8, b0: u8, a1: u8, b1: u8) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20;
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k] | 0x20; let y = q[k] | 0x20;
+                if (x == a0 && y == b0) || (x == a1 && y == b1) { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i] | 0x20; let y = s1[i] | 0x20;
+        if (x == a0 && y == b0) || (x == a1 && y == b1) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair3_u8(s0: &[u8], s1: &[u8], a: &[u8; 16], b: &[u8; 16]) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let a0 = a[0]; let b0 = b[0];
+    let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j];
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1)) | ((x == a2) & (y == b2));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k]; let y = q[k];
+                if (x == a0 && y == b0) || (x == a1 && y == b1) || (x == a2 && y == b2) { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i]; let y = s1[i];
+        if (x == a0 && y == b0) || (x == a1 && y == b1) || (x == a2 && y == b2) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair3_icase_u8(s0: &[u8], s1: &[u8], a: &[u8; 16], b: &[u8; 16]) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let a0 = a[0]; let b0 = b[0];
+    let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20;
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1)) | ((x == a2) & (y == b2));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k] | 0x20; let y = q[k] | 0x20;
+                if (x == a0 && y == b0) || (x == a1 && y == b1) || (x == a2 && y == b2) { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i] | 0x20; let y = s1[i] | 0x20;
+        if (x == a0 && y == b0) || (x == a1 && y == b1) || (x == a2 && y == b2) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair4_u8(s0: &[u8], s1: &[u8], a: &[u8; 16], b: &[u8; 16]) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j];
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                  | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k]; let y = q[k];
+                if (x == a0 && y == b0) || (x == a1 && y == b1)
+                    || (x == a2 && y == b2) || (x == a3 && y == b3) { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i]; let y = s1[i];
+        if (x == a0 && y == b0) || (x == a1 && y == b1)
+            || (x == a2 && y == b2) || (x == a3 && y == b3) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_pair4_icase_u8(s0: &[u8], s1: &[u8], a: &[u8; 16], b: &[u8; 16]) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20;
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                  | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k] | 0x20; let y = q[k] | 0x20;
+                if (x == a0 && y == b0) || (x == a1 && y == b1)
+                    || (x == a2 && y == b2) || (x == a3 && y == b3) { return Some(i + k); }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i] | 0x20; let y = s1[i] | 0x20;
+        if (x == a0 && y == b0) || (x == a1 && y == b1)
+            || (x == a2 && y == b2) || (x == a3 && y == b3) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-spill 3-pattern x 3-byte AVX2 triple scanner (9 ymm constants, 50x fewer FPs than 2-byte pairs).
+#[inline(never)]
+fn scan_triple3_u8(
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    a: &[u8; 16],
+    b: &[u8; 16],
+    c: &[u8; 16],
+) -> Option<usize> {
+    let mut len = s0.len();
+    if s1.len() < len { len = s1.len(); }
+    if s2.len() < len { len = s2.len(); }
+    let a0 = a[0]; let b0 = b[0]; let c0 = c[0];
+    let a1 = a[1]; let b1 = b[1]; let c1 = c[1];
+    let a2 = a[2]; let b2 = b[2]; let c2 = c[2];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let r = &s2[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j]; let z = r[j];
+            let m = ((x == a0) & (y == b0) & (z == c0))
+                | ((x == a1) & (y == b1) & (z == c1))
+                | ((x == a2) & (y == b2) & (z == c2));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k]; let y = q[k]; let z = r[k];
+                if (x == a0 && y == b0 && z == c0)
+                    || (x == a1 && y == b1 && z == c1)
+                    || (x == a2 && y == b2 && z == c2)
+                {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i]; let y = s1[i]; let z = s2[i];
+        if (x == a0 && y == b0 && z == c0)
+            || (x == a1 && y == b1 && z == c1)
+            || (x == a2 && y == b2 && z == c2)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_triple3_icase_u8(
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    a: &[u8; 16],
+    b: &[u8; 16],
+    c: &[u8; 16],
+) -> Option<usize> {
+    let mut len = s0.len();
+    if s1.len() < len { len = s1.len(); }
+    if s2.len() < len { len = s2.len(); }
+    let a0 = a[0]; let b0 = b[0]; let c0 = c[0];
+    let a1 = a[1]; let b1 = b[1]; let c1 = c[1];
+    let a2 = a[2]; let b2 = b[2]; let c2 = c[2];
+    let mut i = 0usize;
+    while i + 256 <= len {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let r = &s2[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20; let z = r[j] | 0x20;
+            let m = ((x == a0) & (y == b0) & (z == c0))
+                | ((x == a1) & (y == b1) & (z == c1))
+                | ((x == a2) & (y == b2) & (z == c2));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                let x = p[k] | 0x20; let y = q[k] | 0x20; let z = r[k] | 0x20;
+                if (x == a0 && y == b0 && z == c0)
+                    || (x == a1 && y == b1 && z == c1)
+                    || (x == a2 && y == b2 && z == c2)
+                {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < len {
+        let x = s0[i] | 0x20; let y = s1[i] | 0x20; let z = s2[i] | 0x20;
+        if (x == a0 && y == b0 && z == c0)
+            || (x == a1 && y == b1 && z == c1)
+            || (x == a2 && y == b2 && z == c2)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Leaf AVX2 8-pair scanner with in-block 3rd-byte LUT verification (no call inside loop, zero FP re-entry).
+#[inline(never)]
+fn scan_pair8_lut3_u8(
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    a: &[u8; 16],
+    b: &[u8; 16],
+    lut0: &[u8; 256],
+    lut1: &[u8; 256],
+    lut2: &[u8; 256],
+) -> Option<usize> {
+    let mut len = s0.len();
+    if s1.len() < len { len = s1.len(); }
+    if s2.len() < len { len = s2.len(); }
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let a6 = a[6]; let b6 = b[6]; let a7 = a[7]; let b7 = b[7];
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let p = &s0[i..i + 64];
+        let q = &s1[i..i + 64];
+        let r = &s2[i..i + 64];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 64 {
+            let x = p[j]; let y = q[j];
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5))
+                | ((x == a6) & (y == b6)) | ((x == a7) & (y == b7));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 64 {
+                let m = lut0[p[k] as usize] & lut1[q[k] as usize];
+                if m != 0 && (m & lut2[r[k] as usize]) != 0 {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 64;
+    }
+    while i < len {
+        let m = lut0[s0[i] as usize] & lut1[s1[i] as usize];
+        if m != 0 && (m & lut2[s2[i] as usize]) != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 8x unrolled 2-byte LUT filter with lazy 3rd-byte verification (cuts L1 loads 33%, eliminates 99% of FPs in-loop).
+#[inline(never)]
+fn scan_lut3_4x(
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    lut0: &[u8; 256],
+    lut1: &[u8; 256],
+    lut2: &[u8; 256],
+) -> Option<usize> {
+    let mut len = s0.len();
+    if s1.len() < len { len = s1.len(); }
+    if s2.len() < len { len = s2.len(); }
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let m0 = lut0[s0[i] as usize] & lut1[s1[i] as usize];
+        let m1 = lut0[s0[i + 1] as usize] & lut1[s1[i + 1] as usize];
+        let m2 = lut0[s0[i + 2] as usize] & lut1[s1[i + 2] as usize];
+        let m3 = lut0[s0[i + 3] as usize] & lut1[s1[i + 3] as usize];
+        let m4 = lut0[s0[i + 4] as usize] & lut1[s1[i + 4] as usize];
+        let m5 = lut0[s0[i + 5] as usize] & lut1[s1[i + 5] as usize];
+        let m6 = lut0[s0[i + 6] as usize] & lut1[s1[i + 6] as usize];
+        let m7 = lut0[s0[i + 7] as usize] & lut1[s1[i + 7] as usize];
+        if (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) != 0 {
+            if (m0 & lut2[s2[i] as usize]) != 0 { return Some(i); }
+            if (m1 & lut2[s2[i + 1] as usize]) != 0 { return Some(i + 1); }
+            if (m2 & lut2[s2[i + 2] as usize]) != 0 { return Some(i + 2); }
+            if (m3 & lut2[s2[i + 3] as usize]) != 0 { return Some(i + 3); }
+            if (m4 & lut2[s2[i + 4] as usize]) != 0 { return Some(i + 4); }
+            if (m5 & lut2[s2[i + 5] as usize]) != 0 { return Some(i + 5); }
+            if (m6 & lut2[s2[i + 6] as usize]) != 0 { return Some(i + 6); }
+            if (m7 & lut2[s2[i + 7] as usize]) != 0 { return Some(i + 7); }
+        }
+        i += 8;
+    }
+    while i < len {
+        let m = lut0[s0[i] as usize] & lut1[s1[i] as usize];
+        if m != 0 && (m & lut2[s2[i] as usize]) != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 6-pair AVX2 kernel with in-loop verification (fits in 16 ymm regs, zero spills, zero re-entry on FPs).
+#[inline(never)]
+fn find_pair6_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+    off0: usize,
+    off1: usize,
+    a: &[u8; 16],
+    b: &[u8; 16],
+) -> Option<(usize, usize)> {
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let mut i = 0usize;
+    while i + 256 <= limit {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j];
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                  | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                  | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (searcher.lut0[p[k] as usize] & searcher.lut1[q[k] as usize]) != 0 {
+                    if let Some(end) = searcher.match_at(hay, i + k) {
+                        return Some((i + k, end));
+                    }
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < limit {
+        let x = s0[i]; let y = s1[i];
+        if (x == a0 && y == b0) || (x == a1 && y == b1)
+            || (x == a2 && y == b2) || (x == a3 && y == b3)
+            || (x == a4 && y == b4) || (x == a5 && y == b5)
+        {
+            if let Some(end) = searcher.match_at(hay, i) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn find_pair6_icase_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+    off0: usize,
+    off1: usize,
+    a: &[u8; 16],
+    b: &[u8; 16],
+) -> Option<(usize, usize)> {
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let mut i = 0usize;
+    while i + 256 <= limit {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20;
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                  | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                  | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (searcher.lut0[p[k] as usize] & searcher.lut1[q[k] as usize]) != 0 {
+                    if let Some(end) = searcher.match_at(hay, i + k) {
+                        return Some((i + k, end));
+                    }
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < limit {
+        let x = s0[i] | 0x20; let y = s1[i] | 0x20;
+        if (x == a0 && y == b0) || (x == a1 && y == b1)
+            || (x == a2 && y == b2) || (x == a3 && y == b3)
+            || (x == a4 && y == b4) || (x == a5 && y == b5)
+        {
+            if let Some(end) = searcher.match_at(hay, i) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 8-pair AVX2 kernel with in-loop verification (zero broadcast re-entry on FPs).
+#[inline(never)]
+fn find_pair8_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+    off0: usize,
+    off1: usize,
+    a: &[u8; 16],
+    b: &[u8; 16],
+) -> Option<(usize, usize)> {
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let a6 = a[6]; let b6 = b[6]; let a7 = a[7]; let b7 = b[7];
+    let mut i = 0usize;
+    while i + 256 <= limit {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j];
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                  | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                  | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5))
+                  | ((x == a6) & (y == b6)) | ((x == a7) & (y == b7));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (searcher.lut0[p[k] as usize] & searcher.lut1[q[k] as usize]) != 0 {
+                    if let Some(end) = searcher.match_at(hay, i + k) {
+                        return Some((i + k, end));
+                    }
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < limit {
+        if (searcher.lut0[s0[i] as usize] & searcher.lut1[s1[i] as usize]) != 0 {
+            if let Some(end) = searcher.match_at(hay, i) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn find_pair8_icase_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+    off0: usize,
+    off1: usize,
+    a: &[u8; 16],
+    b: &[u8; 16],
+) -> Option<(usize, usize)> {
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let a6 = a[6]; let b6 = b[6]; let a7 = a[7]; let b7 = b[7];
+    let mut i = 0usize;
+    while i + 256 <= limit {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20;
+            let m = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                  | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                  | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5))
+                  | ((x == a6) & (y == b6)) | ((x == a7) & (y == b7));
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (searcher.lut0[p[k] as usize] & searcher.lut1[q[k] as usize]) != 0 {
+                    if let Some(end) = searcher.match_at(hay, i + k) {
+                        return Some((i + k, end));
+                    }
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < limit {
+        let x = s0[i] | 0x20; let y = s1[i] | 0x20;
+        if (x == a0 && y == b0) || (x == a1 && y == b1)
+            || (x == a2 && y == b2) || (x == a3 && y == b3)
+            || (x == a4 && y == b4) || (x == a5 && y == b5)
+            || (x == a6 && y == b6) || (x == a7 && y == b7)
+        {
+            if let Some(end) = searcher.match_at(hay, i) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 16-pair AVX2 kernel with in-loop verification (zero broadcast re-entry on FPs).
+#[inline(never)]
+fn find_pair16_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+    off0: usize,
+    off1: usize,
+    a: &[u8; 16],
+    b: &[u8; 16],
+) -> Option<(usize, usize)> {
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let a6 = a[6]; let b6 = b[6]; let a7 = a[7]; let b7 = b[7];
+    let a8 = a[8]; let b8 = b[8]; let a9 = a[9]; let b9 = b[9];
+    let a10 = a[10]; let b10 = b[10]; let a11 = a[11]; let b11 = b[11];
+    let a12 = a[12]; let b12 = b[12]; let a13 = a[13]; let b13 = b[13];
+    let a14 = a[14]; let b14 = b[14]; let a15 = a[15]; let b15 = b[15];
+    let mut i = 0usize;
+    while i + 256 <= limit {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j]; let y = q[j];
+            let m1 = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                   | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                   | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5))
+                   | ((x == a6) & (y == b6)) | ((x == a7) & (y == b7));
+            let m2 = ((x == a8) & (y == b8)) | ((x == a9) & (y == b9))
+                   | ((x == a10) & (y == b10)) | ((x == a11) & (y == b11))
+                   | ((x == a12) & (y == b12)) | ((x == a13) & (y == b13))
+                   | ((x == a14) & (y == b14)) | ((x == a15) & (y == b15));
+            any |= (m1 | m2) as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (searcher.lut0[p[k] as usize] & searcher.lut1[q[k] as usize]) != 0 {
+                    if let Some(end) = searcher.match_at(hay, i + k) {
+                        return Some((i + k, end));
+                    }
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < limit {
+        if (searcher.lut0[s0[i] as usize] & searcher.lut1[s1[i] as usize]) != 0 {
+            if let Some(end) = searcher.match_at(hay, i) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn find_pair16_icase_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+    off0: usize,
+    off1: usize,
+    a: &[u8; 16],
+    b: &[u8; 16],
+) -> Option<(usize, usize)> {
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let a0 = a[0]; let b0 = b[0]; let a1 = a[1]; let b1 = b[1];
+    let a2 = a[2]; let b2 = b[2]; let a3 = a[3]; let b3 = b[3];
+    let a4 = a[4]; let b4 = b[4]; let a5 = a[5]; let b5 = b[5];
+    let a6 = a[6]; let b6 = b[6]; let a7 = a[7]; let b7 = b[7];
+    let a8 = a[8]; let b8 = b[8]; let a9 = a[9]; let b9 = b[9];
+    let a10 = a[10]; let b10 = b[10]; let a11 = a[11]; let b11 = b[11];
+    let a12 = a[12]; let b12 = b[12]; let a13 = a[13]; let b13 = b[13];
+    let a14 = a[14]; let b14 = b[14]; let a15 = a[15]; let b15 = b[15];
+    let mut i = 0usize;
+    while i + 256 <= limit {
+        let p = &s0[i..i + 256];
+        let q = &s1[i..i + 256];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 256 {
+            let x = p[j] | 0x20; let y = q[j] | 0x20;
+            let m1 = ((x == a0) & (y == b0)) | ((x == a1) & (y == b1))
+                   | ((x == a2) & (y == b2)) | ((x == a3) & (y == b3))
+                   | ((x == a4) & (y == b4)) | ((x == a5) & (y == b5))
+                   | ((x == a6) & (y == b6)) | ((x == a7) & (y == b7));
+            let m2 = ((x == a8) & (y == b8)) | ((x == a9) & (y == b9))
+                   | ((x == a10) & (y == b10)) | ((x == a11) & (y == b11))
+                   | ((x == a12) & (y == b12)) | ((x == a13) & (y == b13))
+                   | ((x == a14) & (y == b14)) | ((x == a15) & (y == b15));
+            any |= (m1 | m2) as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 256 {
+                if (searcher.lut0[p[k] as usize] & searcher.lut1[q[k] as usize]) != 0 {
+                    if let Some(end) = searcher.match_at(hay, i + k) {
+                        return Some((i + k, end));
+                    }
+                }
+                k += 1;
+            }
+        }
+        i += 256;
+    }
+    while i < limit {
+        if (searcher.lut0[s0[i] as usize] & searcher.lut1[s1[i] as usize]) != 0 {
+            if let Some(end) = searcher.match_at(hay, i) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_gated_lut2(
+    s0: &[u8], s1: &[u8],
+    fmask0: u8, fval0: u8,
+    fmask1: u8, fval1: u8,
+    lut0: &[u8; 256], lut1: &[u8; 256],
+) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let p = &s0[i..i + 64];
+        let q = &s1[i..i + 64];
+        let mut any = 0u8;
+        let mut j = 0usize;
+        while j < 64 {
+            let m = ((p[j] & fmask0) == fval0) & ((q[j] & fmask1) == fval1);
+            any |= m as u8;
+            j += 1;
+        }
+        if any != 0 {
+            let mut k = 0usize;
+            while k < 64 {
+                if (lut0[p[k] as usize] & lut1[q[k] as usize]) != 0 {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 64;
+    }
+    while i < len {
+        if (lut0[s0[i] as usize] & lut1[s1[i] as usize]) != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_lut2_4x(s0: &[u8], s1: &[u8], lut0: &[u8; 256], lut1: &[u8; 256]) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let m0 = lut0[s0[i] as usize] & lut1[s1[i] as usize];
+        let m1 = lut0[s0[i + 1] as usize] & lut1[s1[i + 1] as usize];
+        let m2 = lut0[s0[i + 2] as usize] & lut1[s1[i + 2] as usize];
+        let m3 = lut0[s0[i + 3] as usize] & lut1[s1[i + 3] as usize];
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i); }
+            if m1 != 0 { return Some(i + 1); }
+            if m2 != 0 { return Some(i + 2); }
+            return Some(i + 3);
+        }
+        i += 4;
+    }
+    while i < len {
+        if (lut0[s0[i] as usize] & lut1[s1[i] as usize]) != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn scan_lut1_4x(s0: &[u8], lut0: &[u8; 256]) -> Option<usize> {
+    let len = s0.len();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let m0 = lut0[s0[i] as usize];
+        let m1 = lut0[s0[i + 1] as usize];
+        let m2 = lut0[s0[i + 2] as usize];
+        let m3 = lut0[s0[i + 3] as usize];
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i); }
+            if m1 != 0 { return Some(i + 1); }
+            if m2 != 0 { return Some(i + 2); }
+            return Some(i + 3);
+        }
+        i += 4;
+    }
+    while i < len {
+        if lut0[s0[i] as usize] != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn byte_freq_score(b: u8, ignore_case: bool) -> u64 {
+    if ignore_case {
+        let lo = ascii_lower(b);
+        let alt = ascii_other_case(lo);
+        if alt != lo {
+            (BYTE_RANK[lo as usize] as u64) + (BYTE_RANK[alt as usize] as u64)
+        } else {
+            BYTE_RANK[lo as usize] as u64
+        }
+    } else {
+        BYTE_RANK[b as usize] as u64
+    }
+}
+
+#[inline(never)]
+fn choose_adaptive_multi_pairs(
+    needles: &[Vec<u8>],
+    needles_lower: &[Vec<u8>],
+    ignore_case: bool,
+    min_len: usize,
+    sample: &[u8],
+) -> (usize, usize, usize, [u8; 16], [u8; 16]) {
+    let mut freq = [0u64; 256];
+    let slen = sample.len();
+    let mut i = 0usize;
+    while i < slen {
+        let b = if ignore_case { sample[i] | 0x20 } else { sample[i] };
+        freq[b as usize] += 1;
+        i += 1;
+    }
+
+    let max_off = if min_len < 32 { min_len } else { 32 };
+    let mut best_score = u64::MAX;
+    let mut best_o0 = 0usize;
+    let mut best_o1 = 1usize;
+    let mut best_k = 0usize;
+    let mut best_a = [0u8; 16];
+    let mut best_b = [0u8; 16];
+
+    let mut o0 = 0usize;
+    while o0 < max_off {
+        let mut o1 = o0 + 1;
+        while o1 < max_off {
+            let mut ua = [0u8; 16];
+            let mut ub = [0u8; 16];
+            let mut k = 0usize;
+            let mut overflow = false;
+            let mut fp_cost = 0u64;
+            let mut idx = 0usize;
+            while idx < needles.len() {
+                let fa = if ignore_case { needles_lower[idx][o0] | 0x20 } else { needles[idx][o0] };
+                let fb = if ignore_case { needles_lower[idx][o1] | 0x20 } else { needles[idx][o1] };
+                let mut seen = false;
+                let mut p = 0usize;
+                while p < k {
+                    if ua[p] == fa && ub[p] == fb {
+                        seen = true;
+                        break;
+                    }
+                    p += 1;
+                }
+                if !seen {
+                    if k >= 16 {
+                        overflow = true;
+                        break;
+                    }
+                    ua[k] = fa;
+                    ub[k] = fb;
+                    k += 1;
+                    fp_cost += (freq[fa as usize] + 1) * (freq[fb as usize] + 1);
+                }
+                idx += 1;
+            }
+            if !overflow && k > 0 {
+                let tier_mult: u64 = if k <= 4 { 1 } else if k <= 6 { 2 } else if k <= 8 { 3 } else { 6 };
+                let score = fp_cost.saturating_mul(tier_mult);
+                if score < best_score {
+                    best_score = score;
+                    best_o0 = o0;
+                    best_o1 = o1;
+                    best_k = k;
+                    let mut p = 0usize;
+                    while p < 16 {
+                        best_a[p] = if p < k { ua[p] } else { ua[k - 1] };
+                        best_b[p] = if p < k { ub[p] } else { ub[k - 1] };
+                        p += 1;
+                    }
+                }
+            }
+            o1 += 1;
+        }
+        o0 += 1;
+    }
+    (best_o0, best_o1, best_k, best_a, best_b)
+}
+
+use std::simd::prelude::*;
+use std::simd::num::SimdUint;
+
+#[inline(always)]
+fn teddy_dup16(t: &[u8; 16]) -> Simd<u8, 16> {
+    Simd::<u8, 16>::from_array(*t)
+}
+
+/// 2-byte Slim Teddy, 16-byte SSE vpshufb blocks (two blocks per 32 bytes).
+#[inline(never)]
+fn scan_teddy2(
+    s0: &[u8],
+    s1: &[u8],
+    lo0: &[u8; 16],
+    hi0: &[u8; 16],
+    lo1: &[u8; 16],
+    hi1: &[u8; 16],
+) -> Option<usize> {
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let vlo0 = teddy_dup16(lo0);
+    let vhi0 = teddy_dup16(hi0);
+    let vlo1 = teddy_dup16(lo1);
+    let vhi1 = teddy_dup16(hi1);
+    let lowmask = Simd::<u8, 16>::splat(0x0f);
+    let zero = Simd::<u8, 16>::splat(0);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let x = Simd::<u8, 16>::from_slice(&s0[i..i + 16]);
+        let y = Simd::<u8, 16>::from_slice(&s1[i..i + 16]);
+        let m = vlo0.swizzle_dyn(x & lowmask)
+            & vhi0.swizzle_dyn((x >> 4) & lowmask)
+            & vlo1.swizzle_dyn(y & lowmask)
+            & vhi1.swizzle_dyn((y >> 4) & lowmask);
+        if m != zero {
+            let arr = m.to_array();
+            let mut k = 0usize;
+            while k < 16 {
+                if arr[k] != 0 {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 16;
+    }
+    while i < len {
+        let x = s0[i];
+        let y = s1[i];
+        let m = lo0[(x & 15) as usize] & hi0[(x >> 4) as usize] & lo1[(y & 15) as usize] & hi1[(y >> 4) as usize];
+        if m != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 3-byte Slim Teddy, 16-byte SSE vpshufb blocks.
+#[inline(never)]
+fn scan_teddy3(
+    s0: &[u8],
+    s1: &[u8],
+    s2: &[u8],
+    lo0: &[u8; 16],
+    hi0: &[u8; 16],
+    lo1: &[u8; 16],
+    hi1: &[u8; 16],
+    lo2: &[u8; 16],
+    hi2: &[u8; 16],
+) -> Option<usize> {
+    let mut len = s0.len();
+    if s1.len() < len { len = s1.len(); }
+    if s2.len() < len { len = s2.len(); }
+    let vlo0 = teddy_dup16(lo0);
+    let vhi0 = teddy_dup16(hi0);
+    let vlo1 = teddy_dup16(lo1);
+    let vhi1 = teddy_dup16(hi1);
+    let vlo2 = teddy_dup16(lo2);
+    let vhi2 = teddy_dup16(hi2);
+    let lowmask = Simd::<u8, 16>::splat(0x0f);
+    let zero = Simd::<u8, 16>::splat(0);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let x = Simd::<u8, 16>::from_slice(&s0[i..i + 16]);
+        let y = Simd::<u8, 16>::from_slice(&s1[i..i + 16]);
+        let z = Simd::<u8, 16>::from_slice(&s2[i..i + 16]);
+        let m = vlo0.swizzle_dyn(x & lowmask)
+            & vhi0.swizzle_dyn((x >> 4) & lowmask)
+            & vlo1.swizzle_dyn(y & lowmask)
+            & vhi1.swizzle_dyn((y >> 4) & lowmask)
+            & vlo2.swizzle_dyn(z & lowmask)
+            & vhi2.swizzle_dyn((z >> 4) & lowmask);
+        if m != zero {
+            let arr = m.to_array();
+            let mut k = 0usize;
+            while k < 16 {
+                if arr[k] != 0 {
+                    return Some(i + k);
+                }
+                k += 1;
+            }
+        }
+        i += 16;
+    }
+    while i < len {
+        let x = s0[i];
+        let y = s1[i];
+        let z = s2[i];
+        let m = lo0[(x & 15) as usize] & hi0[(x >> 4) as usize]
+            & lo1[(y & 15) as usize] & hi1[(y >> 4) as usize]
+            & lo2[(z & 15) as usize] & hi2[(z >> 4) as usize];
+        if m != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Clone)]
+pub struct MultiLiteralSearcher {
+    pub needles: Vec<Vec<u8>>,
+    pub needles_lower: Vec<Vec<u8>>,
+    pub ignore_case: bool,
+    pub min_len: usize,
+    pub has_empty: bool,
+    pub off0: usize,
+    pub off1: usize,
+    pub off2: usize,
+    pub strategy: MultiStrategy,
+    pub pair_a: [u8; 16],
+    pub pair_b: [u8; 16],
+    pub pair_c: [u8; 16],
+    pub byte_set: [u8; 8],
+    pub fmask0: u8,
+    pub fval0: u8,
+    pub fmask1: u8,
+    pub fval1: u8,
+    pub lut0: [u8; 256],
+    pub lut1: [u8; 256],
+    pub lut2: [u8; 256],
+    pub by_off0: Vec<Vec<usize>>,
+    /// Slim Teddy nibble LUTs (8 buckets, one bit each): [fingerprint byte 0..3][lo/hi nibble][16].
+    pub teddy_lo: [[u8; 16]; 3],
+    pub teddy_hi: [[u8; 16]; 3],
+}
+
+impl MultiLiteralSearcher {
+    pub fn new(patterns: &[Vec<u8>], ignore_case: bool) -> Self {
+        let mut needles = Vec::with_capacity(patterns.len());
+        let mut needles_lower = Vec::with_capacity(patterns.len());
+        let mut min_len = usize::MAX;
+        let mut has_empty = false;
+
+        for p in patterns {
+            needles.push(p.clone());
+            let mut low = Vec::with_capacity(p.len());
+            for &b in p {
+                low.push(ascii_lower(b));
+            }
+            if p.is_empty() {
+                has_empty = true;
+                min_len = 0;
+            } else if p.len() < min_len {
+                min_len = p.len();
+            }
+            needles_lower.push(low);
+        }
+        if min_len == usize::MAX {
+            min_len = 0;
+        }
+
+        let mut off0 = 0usize;
+        let mut off1 = 0usize;
+        let mut off2 = 0usize;
+        let mut strategy = MultiStrategy::Empty;
+        let mut pair_a = [0u8; 16];
+        let mut pair_b = [0u8; 16];
+        let mut pair_c = [0u8; 16];
+        let mut byte_set = [0u8; 8];
+        let mut fmask0 = 0u8;
+        let mut fval0 = 0u8;
+        let mut fmask1 = 0u8;
+        let mut fval1 = 0u8;
+        let mut lut0 = [0u8; 256];
+        let mut lut1 = [0u8; 256];
+        let mut lut2 = [0u8; 256];
+        let mut teddy_lo = [[0u8; 16]; 3];
+        let mut teddy_hi = [[0u8; 16]; 3];
+        let mut by_off0: Vec<Vec<usize>> = vec![Vec::new(); 256];
+
+        if !has_empty && !needles.is_empty() && min_len >= 1 {
+            if min_len >= 2 {
+                let max_off = if min_len < 32 { min_len } else { 32 };
+                let mut best_score = u64::MAX;
+                let mut best_o0 = 0usize;
+                let mut best_o1 = 1usize;
+                let mut best_pairs: Vec<(u8, u8)> = Vec::new();
+
+                let mut o0 = 0usize;
+                while o0 < max_off {
+                    let mut o1 = o0 + 1;
+                    while o1 < max_off {
+                        let mut uniq: Vec<(u8, u8)> = Vec::new();
+                        let mut fp_cost = 0u64;
+                        let mut idx = 0usize;
+                        while idx < needles.len() {
+                            let raw_a = if ignore_case { needles_lower[idx][o0] } else { needles[idx][o0] };
+                            let raw_b = if ignore_case { needles_lower[idx][o1] } else { needles[idx][o1] };
+                            let fa = if ignore_case { raw_a | 0x20 } else { raw_a };
+                            let fb = if ignore_case { raw_b | 0x20 } else { raw_b };
+                            let mut seen = false;
+                            for &(pa, pb) in &uniq {
+                                if pa == fa && pb == fb {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if !seen {
+                                uniq.push((fa, fb));
+                                fp_cost += byte_freq_score(raw_a, ignore_case) * byte_freq_score(raw_b, ignore_case);
+                            }
+                            idx += 1;
+                        }
+                        let k = uniq.len();
+                        let tier: u64 = if k == 1 {
+                            1
+                        } else if k == 2 {
+                            2
+                        } else if k == 3 {
+                            3
+                        } else if k == 4 {
+                            4
+                        } else if k <= 6 {
+                            6
+                        } else if k <= 8 {
+                            7
+                        } else if k <= 16 {
+                            16
+                        } else {
+                            40
+                        };
+                        let score = tier * 25_000 + fp_cost;
+                        if score < best_score {
+                            best_score = score;
+                            best_o0 = o0;
+                            best_o1 = o1;
+                            best_pairs = uniq;
+                        }
+                        o1 += 1;
+                    }
+                    o0 += 1;
+                }
+
+                off0 = best_o0;
+                off1 = best_o1;
+
+                let mut or0 = 0u8;
+                let mut and0 = 0xFFu8;
+                let mut or1 = 0u8;
+                let mut and1 = 0xFFu8;
+                for idx in 0..needles.len() {
+                    let bbit = 1u8 << (idx & 7);
+                    if ignore_case {
+                        let a = needles_lower[idx][off0];
+                        let a2 = ascii_other_case(a);
+                        lut0[a as usize] |= bbit;
+                        lut0[a2 as usize] |= bbit;
+                        by_off0[a as usize].push(idx);
+                        if a2 != a {
+                            by_off0[a2 as usize].push(idx);
+                        }
+                        or0 |= a | a2;
+                        and0 &= a & a2;
+
+                        let b = needles_lower[idx][off1];
+                        let b2 = ascii_other_case(b);
+                        lut1[b as usize] |= bbit;
+                        lut1[b2 as usize] |= bbit;
+                        or1 |= b | b2;
+                        and1 &= b & b2;
+                    } else {
+                        let a = needles[idx][off0];
+                        let b = needles[idx][off1];
+                        lut0[a as usize] |= bbit;
+                        lut1[b as usize] |= bbit;
+                        by_off0[a as usize].push(idx);
+                        or0 |= a;
+                        and0 &= a;
+                        or1 |= b;
+                        and1 &= b;
+                    }
+                }
+                fmask0 = (!or0) | and0;
+                fval0 = and0;
+                fmask1 = (!or1) | and1;
+                fval1 = and1;
+
+                let k = best_pairs.len();
+                if k <= 16 {
+                    let last = best_pairs[k - 1];
+                    let mut p = 0usize;
+                    while p < 16 {
+                        let (pa, pb) = if p < k { best_pairs[p] } else { last };
+                        pair_a[p] = pa;
+                        pair_b[p] = pb;
+                        p += 1;
+                    }
+                    strategy = if k == 1 {
+                        MultiStrategy::Pair1
+                    } else if k == 2 {
+                        MultiStrategy::Pair2
+                    } else if k == 3 {
+                        MultiStrategy::Pair3
+                    } else if k == 4 {
+                        MultiStrategy::Pair4
+                    } else if k <= 6 {
+                        MultiStrategy::Pair6
+                    } else if k <= 8 {
+                        MultiStrategy::Pair8
+                    } else {
+                        MultiStrategy::Pair16
+                    };
+                } else {
+                    let fixed_bits = fmask0.count_ones() + fmask1.count_ones();
+                    strategy = if fixed_bits >= 5 {
+                        MultiStrategy::GatedLut2
+                    } else {
+                        MultiStrategy::Lut2
+                    };
+                }
+            } else {
+                off0 = 0;
+                off1 = 0;
+                let mut uniq_raw: Vec<u8> = Vec::new();
+                let mut uniq_folded: Vec<u8> = Vec::new();
+                for idx in 0..needles.len() {
+                    let bbit = 1u8 << (idx & 7);
+                    if ignore_case {
+                        let a = needles_lower[idx][0];
+                        let a2 = ascii_other_case(a);
+                        lut0[a as usize] |= bbit;
+                        lut0[a2 as usize] |= bbit;
+                        by_off0[a as usize].push(idx);
+                        if a2 != a {
+                            by_off0[a2 as usize].push(idx);
+                        }
+                        let fa = a | 0x20;
+                        if !uniq_folded.contains(&fa) { uniq_folded.push(fa); }
+                        if !uniq_raw.contains(&a) { uniq_raw.push(a); }
+                        if a2 != a && !uniq_raw.contains(&a2) { uniq_raw.push(a2); }
+                    } else {
+                        let a = needles[idx][0];
+                        lut0[a as usize] |= bbit;
+                        by_off0[a as usize].push(idx);
+                        if !uniq_raw.contains(&a) { uniq_raw.push(a); }
+                        if !uniq_folded.contains(&a) { uniq_folded.push(a); }
+                    }
+                }
+                if uniq_raw.len() == 1 {
+                    byte_set[0] = uniq_raw[0];
+                    strategy = MultiStrategy::SingleByte;
+                } else if uniq_raw.len() == 2 {
+                    byte_set[0] = uniq_raw[0];
+                    byte_set[1] = uniq_raw[1];
+                    strategy = MultiStrategy::TwoBytes;
+                } else if uniq_folded.len() <= 3 {
+                    let last = uniq_folded[uniq_folded.len() - 1];
+                    let mut p = 0usize;
+                    while p < 8 {
+                        byte_set[p] = if p < uniq_folded.len() { uniq_folded[p] } else { last };
+                        p += 1;
+                    }
+                    strategy = MultiStrategy::ByteSet3;
+                } else if uniq_folded.len() <= 8 {
+                    let last = uniq_folded[uniq_folded.len() - 1];
+                    let mut p = 0usize;
+                    while p < 8 {
+                        byte_set[p] = if p < uniq_folded.len() { uniq_folded[p] } else { last };
+                        p += 1;
+                    }
+                    strategy = MultiStrategy::ByteSet8;
+                } else {
+                    strategy = MultiStrategy::Lut1;
+                }
+            }
+        }
+
+        // Upgrade Pair3 -> Triple3 (9 ymm regs, zero spills, 50x fewer FPs) and Pair6/Pair8 -> Lut3 when min_len >= 3
+        if !has_empty && min_len >= 3 && (strategy == MultiStrategy::Pair3 || strategy == MultiStrategy::Pair6 || strategy == MultiStrategy::Pair8) {
+            // Pick best 3rd offset distinct from off0 and off1 by lowest byte frequency sum
+            let max_o = if min_len < 32 { min_len } else { 32 };
+            let mut best_o2 = 0usize;
+            let mut best_o2_score = u64::MAX;
+            let mut cand_o = 0usize;
+            while cand_o < max_o {
+                if cand_o != off0 && cand_o != off1 {
+                    let mut sc = 0u64;
+                    let mut idx = 0usize;
+                    while idx < needles.len() {
+                        let b = if ignore_case { needles_lower[idx][cand_o] } else { needles[idx][cand_o] };
+                        sc += byte_freq_score(b, ignore_case);
+                        idx += 1;
+                    }
+                    if sc < best_o2_score {
+                        best_o2_score = sc;
+                        best_o2 = cand_o;
+                    }
+                }
+                cand_o += 1;
+            }
+            off2 = best_o2;
+            if strategy == MultiStrategy::Pair3 && needles.len() == 3 {
+                let mut idx = 0usize;
+                while idx < 3 {
+                    let a = if ignore_case { needles_lower[idx][off0] | 0x20 } else { needles[idx][off0] };
+                    let b = if ignore_case { needles_lower[idx][off1] | 0x20 } else { needles[idx][off1] };
+                    let c = if ignore_case { needles_lower[idx][off2] | 0x20 } else { needles[idx][off2] };
+                    pair_a[idx] = a;
+                    pair_b[idx] = b;
+                    pair_c[idx] = c;
+                    idx += 1;
+                }
+                strategy = MultiStrategy::Triple3;
+            } else if (strategy == MultiStrategy::Pair6 || strategy == MultiStrategy::Pair8) && needles.len() <= 8 {
+                let mut idx = 0usize;
+                while idx < needles.len() {
+                    let bbit = 1u8 << (idx & 7);
+                    if ignore_case {
+                        let c = needles_lower[idx][off2];
+                        let c2 = ascii_other_case(c);
+                        lut2[c as usize] |= bbit;
+                        lut2[c2 as usize] |= bbit;
+                    } else {
+                        let c = needles[idx][off2];
+                        lut2[c as usize] |= bbit;
+                    }
+                    idx += 1;
+                }
+                strategy = MultiStrategy::Lut3;
+            }
+        }
+
+        // Slim Teddy (8 buckets) for 5..=64 patterns with min_len >= 2.
+        // 3-byte fingerprint when min_len >= 3, else 2-byte. Uses the already chosen rare offsets.
+        if !has_empty && needles.len() >= 4 && needles.len() <= 64 && min_len >= 2 {
+            let use3 = min_len >= 3;
+            if use3 && off2 == off0 {
+                // off2 may be unset if we did not take the Lut3 upgrade; pick a third offset.
+                let max_o = if min_len < 32 { min_len } else { 32 };
+                let mut best_o2 = 0usize;
+                let mut best_o2_score = u64::MAX;
+                let mut cand_o = 0usize;
+                let mut found = false;
+                while cand_o < max_o {
+                    if cand_o != off0 && cand_o != off1 {
+                        let mut sc = 0u64;
+                        let mut idx = 0usize;
+                        while idx < needles.len() {
+                            let b = if ignore_case { needles_lower[idx][cand_o] } else { needles[idx][cand_o] };
+                            sc += byte_freq_score(b, ignore_case);
+                            idx += 1;
+                        }
+                        if !found || sc < best_o2_score {
+                            best_o2_score = sc;
+                            best_o2 = cand_o;
+                            found = true;
+                        }
+                    }
+                    cand_o += 1;
+                }
+                if found {
+                    off2 = best_o2;
+                }
+            }
+            let mut idx = 0usize;
+            while idx < needles.len() {
+                let bit = 1u8 << (idx & 7);
+                let offs = [off0, off1, off2];
+                let nb = if use3 { 3usize } else { 2usize };
+                let mut k = 0usize;
+                while k < nb {
+                    let o = offs[k];
+                    let b = if ignore_case { needles_lower[idx][o] } else { needles[idx][o] };
+                    teddy_lo[k][(b & 15) as usize] |= bit;
+                    teddy_hi[k][(b >> 4) as usize] |= bit;
+                    if ignore_case {
+                        let b2 = ascii_other_case(b);
+                        teddy_lo[k][(b2 & 15) as usize] |= bit;
+                        teddy_hi[k][(b2 >> 4) as usize] |= bit;
+                    }
+                    k += 1;
+                }
+                idx += 1;
+            }
+            strategy = if use3 { MultiStrategy::Teddy3 } else { MultiStrategy::Teddy2 };
+        }
+
+        MultiLiteralSearcher {
+            needles,
+            needles_lower,
+            ignore_case,
+            min_len,
+            has_empty,
+            off0,
+            off1,
+            off2,
+            strategy,
+            pair_a,
+            pair_b,
+            pair_c,
+            byte_set,
+            fmask0,
+            fval0,
+            fmask1,
+            fval1,
+            lut0,
+            lut1,
+            lut2,
+            by_off0,
+            teddy_lo,
+            teddy_hi,
+        }
+    }
+
+    #[inline]
+    pub fn find(&self, hay: &[u8]) -> Option<(usize, usize)> {
+        if self.has_empty {
+            return Some((0, 0));
+        }
+        let hlen = hay.len();
+        if hlen < self.min_len || self.strategy == MultiStrategy::Empty {
+            return None;
+        }
+        let limit = hlen - self.min_len + 1;
+        let mut off0 = self.off0;
+        let mut off1 = self.off1;
+        let mut strat = self.strategy;
+
+        // Zero-prologue fast path for short buffers (< 256 bytes) on multi-pair strategies
+        if limit < 256 && self.min_len >= 2 {
+            let s0 = &hay[off0..limit + off0];
+            let s1 = &hay[off1..limit + off1];
+            let mut i = 0usize;
+            while i < limit {
+                if (self.lut0[s0[i] as usize] & self.lut1[s1[i] as usize]) != 0 {
+                    if let Some(end) = self.match_at(hay, i) {
+                        return Some((i, end));
+                    }
+                }
+                i += 1;
+            }
+            return None;
+        }
+
+        // In-loop verified kernels for Pair6, Pair8, Pair16
+        match strat {
+            MultiStrategy::Pair6 => {
+                return if self.ignore_case {
+                    find_pair6_icase_inloop(self, hay, limit, off0, off1, &self.pair_a, &self.pair_b)
+                } else {
+                    find_pair6_inloop(self, hay, limit, off0, off1, &self.pair_a, &self.pair_b)
+                };
+            }
+            MultiStrategy::Pair8 => {
+                return if self.ignore_case {
+                    find_pair8_icase_inloop(self, hay, limit, off0, off1, &self.pair_a, &self.pair_b)
+                } else {
+                    find_pair8_inloop(self, hay, limit, off0, off1, &self.pair_a, &self.pair_b)
+                };
+            }
+            MultiStrategy::Pair16 => {
+                return if self.ignore_case {
+                    find_pair16_icase_inloop(self, hay, limit, off0, off1, &self.pair_a, &self.pair_b)
+                } else {
+                    find_pair16_inloop(self, hay, limit, off0, off1, &self.pair_a, &self.pair_b)
+                };
+            }
+            _ => {}
+        }
+
+        let mut pa = self.pair_a;
+        let mut pb = self.pair_b;
+        let mut adapted = false;
+        let mut false_pos = 0usize;
+        let mut pos = 0usize;
+
+        while pos < limit {
+            let rel = match strat {
+                MultiStrategy::Empty => return None,
+                MultiStrategy::SingleByte => memchr_byte(&hay[pos..limit], self.byte_set[0]),
+                MultiStrategy::TwoBytes => memchr2_byte(&hay[pos..limit], self.byte_set[0], self.byte_set[1]),
+                MultiStrategy::ByteSet3 => {
+                    if self.ignore_case {
+                        scan_byte3_icase_u8(&hay[pos..limit], self.byte_set[0], self.byte_set[1], self.byte_set[2])
+                    } else {
+                        scan_byte3_u8(&hay[pos..limit], self.byte_set[0], self.byte_set[1], self.byte_set[2])
+                    }
+                }
+                MultiStrategy::ByteSet8 => {
+                    if self.ignore_case {
+                        scan_byte8_icase_u8(&hay[pos..limit], &self.byte_set)
+                    } else {
+                        scan_byte8_u8(&hay[pos..limit], &self.byte_set)
+                    }
+                }
+                MultiStrategy::Pair1 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    if self.ignore_case {
+                        scan_pair1_icase_u8(s0, s1, pa[0], pb[0])
+                    } else {
+                        find_pair_byte(s0, s1, pa[0], pb[0])
+                    }
+                }
+                MultiStrategy::Pair2 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    if self.ignore_case {
+                        scan_pair2_icase_u8(s0, s1, pa[0], pb[0], pa[1], pb[1])
+                    } else {
+                        scan_pair2_u8(s0, s1, pa[0], pb[0], pa[1], pb[1])
+                    }
+                }
+                MultiStrategy::Pair3 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    if self.ignore_case {
+                        scan_pair3_icase_u8(s0, s1, &pa, &pb)
+                    } else {
+                        scan_pair3_u8(s0, s1, &pa, &pb)
+                    }
+                }
+                MultiStrategy::Pair4 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    if self.ignore_case {
+                        scan_pair4_icase_u8(s0, s1, &pa, &pb)
+                    } else {
+                        scan_pair4_u8(s0, s1, &pa, &pb)
+                    }
+                }
+                MultiStrategy::GatedLut2 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    scan_gated_lut2(s0, s1, self.fmask0, self.fval0, self.fmask1, self.fval1, &self.lut0, &self.lut1)
+                }
+                MultiStrategy::Triple3 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    let s2 = &hay[pos + self.off2..limit + self.off2];
+                    if self.ignore_case {
+                        scan_triple3_icase_u8(s0, s1, s2, &pa, &pb, &self.pair_c)
+                    } else {
+                        scan_triple3_u8(s0, s1, s2, &pa, &pb, &self.pair_c)
+                    }
+                }
+                MultiStrategy::Teddy2 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    scan_teddy2(s0, s1, &self.teddy_lo[0], &self.teddy_hi[0], &self.teddy_lo[1], &self.teddy_hi[1])
+                }
+                MultiStrategy::Teddy3 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    let s2 = &hay[pos + self.off2..limit + self.off2];
+                    scan_teddy3(
+                        s0, s1, s2,
+                        &self.teddy_lo[0], &self.teddy_hi[0],
+                        &self.teddy_lo[1], &self.teddy_hi[1],
+                        &self.teddy_lo[2], &self.teddy_hi[2],
+                    )
+                }
+                MultiStrategy::Lut3 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    let s2 = &hay[pos + self.off2..limit + self.off2];
+                    if !self.ignore_case {
+                        scan_pair8_lut3_u8(s0, s1, s2, &pa, &pb, &self.lut0, &self.lut1, &self.lut2)
+                    } else {
+                        scan_lut3_4x(s0, s1, s2, &self.lut0, &self.lut1, &self.lut2)
+                    }
+                }
+                MultiStrategy::Lut2 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    scan_lut2_4x(s0, s1, &self.lut0, &self.lut1)
+                }
+                MultiStrategy::Lut1 => {
+                    scan_lut1_4x(&hay[pos..limit], &self.lut0)
+                }
+                MultiStrategy::Pair6 | MultiStrategy::Pair8 | MultiStrategy::Pair16 => {
+                    let s0 = &hay[pos + off0..limit + off0];
+                    let s1 = &hay[pos + off1..limit + off1];
+                    scan_lut2_4x(s0, s1, &self.lut0, &self.lut1)
+                }
+            };
+            match rel {
+                None => return None,
+                Some(r) => {
+                    let cand = pos + r;
+                    if let Some(end) = self.match_at(hay, cand) {
+                        return Some((cand, end));
+                    }
+                    pos = cand + 1;
+                    false_pos += 1;
+                    if !adapted && false_pos == 16 && self.min_len >= 3 && limit - pos >= 8192 && self.needles.len() <= 16 && strat != MultiStrategy::Teddy2 && strat != MultiStrategy::Teddy3 {
+                        adapted = true;
+                        let sample_end = if pos + 4096 < hlen { pos + 4096 } else { hlen };
+                        let (no0, no1, nk, na, nb) = choose_adaptive_multi_pairs(
+                            &self.needles,
+                            &self.needles_lower,
+                            self.ignore_case,
+                            self.min_len,
+                            &hay[pos..sample_end],
+                        );
+                        if nk > 0 && nk <= 4 {
+                            off0 = no0;
+                            off1 = no1;
+                            pa = na;
+                            pb = nb;
+                            strat = if nk == 1 {
+                                MultiStrategy::Pair1
+                            } else if nk == 2 {
+                                MultiStrategy::Pair2
+                            } else if nk == 3 {
+                                MultiStrategy::Pair3
+                            } else {
+                                MultiStrategy::Pair4
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn match_at(&self, hay: &[u8], pos: usize) -> Option<usize> {
+        let hlen = hay.len();
+        let b0 = hay[pos + self.off0];
+        if self.min_len >= 2 {
+            let b1 = hay[pos + self.off1];
+            if (self.lut0[b0 as usize] & self.lut1[b1 as usize]) == 0 {
+                return None;
+            }
+        }
+        let bucket = &self.by_off0[b0 as usize];
+        for &idx in bucket {
+            let nlen = self.needles[idx].len();
+            if pos + nlen <= hlen {
+                if self.ignore_case {
+                    if eq_bytes_icase(&hay[pos..pos + nlen], &self.needles_lower[idx]) {
+                        return Some(pos + nlen);
+                    }
+                } else if &hay[pos..pos + nlen] == &self.needles[idx][..] {
+                    return Some(pos + nlen);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_all_in_line(&self, line: &[u8], out: &mut Vec<(usize, usize)>) {
+        if self.has_empty {
+            let mut i = 0;
+            while i <= line.len() {
+                out.push((i, i));
+                i += 1;
+            }
+            return;
+        }
+        let mut pos = 0usize;
+        while pos + self.min_len <= line.len() {
+            match self.find(&line[pos..]) {
+                None => break,
+                Some((rs, re)) => {
+                    out.push((pos + rs, pos + re));
+                    pos += if re > rs { re } else { rs + 1 };
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,111 @@
+#compdef fang
+# zsh completion for fang 0.1.0
+# Flags are taken from the fang 0.1.0 argument parser.
+
+_fang() {
+  _arguments -s -S \
+  '(-e --regexp)-e+[Add a pattern to search for (repeatable)]:pattern:' \
+  '(-e --regexp)--regexp=[Add a pattern to search for (repeatable)]:pattern:' \
+  '(-f --file)-f+[Read patterns from file, one per line]:file:_files' \
+  '(-f --file)--file=[Read patterns from file, one per line]:file:_files' \
+  '(-F --fixed-strings)-F[Treat patterns as literal strings]' \
+  '(-F --fixed-strings)--fixed-strings[Treat patterns as literal strings]' \
+  '--no-fixed-strings[Do not treat patterns as literal strings]' \
+  '(-i --ignore-case)-i[Case-insensitive search]' \
+  '(-i --ignore-case)--ignore-case[Case-insensitive search]' \
+  '(-s --case-sensitive)-s[Case-sensitive search]' \
+  '(-s --case-sensitive)--case-sensitive[Case-sensitive search]' \
+  '(-S --smart-case)-S[Case-insensitive if pattern is all lowercase]' \
+  '(-S --smart-case)--smart-case[Case-insensitive if pattern is all lowercase]' \
+  '(-w --word-regexp)-w[Only show matches surrounded by word boundaries]' \
+  '(-w --word-regexp)--word-regexp[Only show matches surrounded by word boundaries]' \
+  '(-x --line-regexp)-x[Only show matches that match the entire line]' \
+  '(-x --line-regexp)--line-regexp[Only show matches that match the entire line]' \
+  '(-U --multiline)-U[Enable matching across multiple lines]' \
+  '(-U --multiline)--multiline[Enable matching across multiple lines]' \
+  '--multiline-dotall[Allow '\''.'\'' to match newline in multiline mode]' \
+  '--no-multiline[Disable multiline matching]' \
+  '(-E --encoding)-E+[Set text encoding]:value:(none auto utf-8 utf8 UTF-8)' \
+  '(-E --encoding)--encoding=[Set text encoding]:value:(none auto utf-8 utf8 UTF-8)' \
+  '(-g --glob)-g+[Include/exclude files matching glob]:glob:' \
+  '(-g --glob)--glob=[Include/exclude files matching glob]:glob:' \
+  '--iglob=[Case-insensitive glob]:glob:' \
+  '(-t --type)-t+[Only search files matching TYPE]:type:(c cpp css csv docker elisp go graphql haskell html java js json kotlin log lua make md nix ocaml php proto py rattle ruby rust scala sh sql swift tf toml ts txt vim xml yaml zig)' \
+  '(-t --type)--type=[Only search files matching TYPE]:type:(c cpp css csv docker elisp go graphql haskell html java js json kotlin log lua make md nix ocaml php proto py rattle ruby rust scala sh sql swift tf toml ts txt vim xml yaml zig)' \
+  '(-T --type-not)-T+[Do not search files matching TYPE]:type:(c cpp css csv docker elisp go graphql haskell html java js json kotlin log lua make md nix ocaml php proto py rattle ruby rust scala sh sql swift tf toml ts txt vim xml yaml zig)' \
+  '(-T --type-not)--type-not=[Do not search files matching TYPE]:type:(c cpp css csv docker elisp go graphql haskell html java js json kotlin log lua make md nix ocaml php proto py rattle ruby rust scala sh sql swift tf toml ts txt vim xml yaml zig)' \
+  '--type-add=[Add custom file type NAME\:GLOB]:spec:' \
+  '--type-list[Show all built-in file types]' \
+  '--no-ignore[Do not respect ignore files]' \
+  '(-. --hidden)-.[Search hidden files and directories]' \
+  '(-. --hidden)--hidden[Search hidden files and directories]' \
+  '--no-hidden[Do not search hidden files]' \
+  '(-a --text)-a[Search binary files as text]' \
+  '(-a --text)--text[Search binary files as text]' \
+  '(-u --unrestricted)-u[Reduce filtering (-u, -uu, -uuu)]' \
+  '(-u --unrestricted)--unrestricted[Reduce filtering (-u, -uu, -uuu)]' \
+  '(-L --follow)-L[Follow symbolic links]' \
+  '(-L --follow)--follow[Follow symbolic links]' \
+  '--no-follow[Do not follow symbolic links]' \
+  '(-d --max-depth)-d+[Descend at most N directory levels]:num:' \
+  '(-d --max-depth)--max-depth=[Descend at most N directory levels]:num:' \
+  '(-c --count)-c[Show count of matching lines per file]' \
+  '(-c --count)--count[Show count of matching lines per file]' \
+  '--count-matches[Show total count of matches per file]' \
+  '(-l --files-with-matches)-l[Only print paths with at least one match]' \
+  '(-l --files-with-matches)--files-with-matches[Only print paths with at least one match]' \
+  '--files-without-match[Only print paths with no matches]' \
+  '--files[Print every file that would be searched]' \
+  '(-v --invert-match)-v[Select non-matching lines]' \
+  '(-v --invert-match)--invert-match[Select non-matching lines]' \
+  '(-o --only-matching)-o[Print only matched parts of lines]' \
+  '(-o --only-matching)--only-matching[Print only matched parts of lines]' \
+  '(-n --line-number)-n[Show line numbers]' \
+  '(-n --line-number)--line-number[Show line numbers]' \
+  '(-N --no-line-number)-N[Suppress line numbers]' \
+  '(-N --no-line-number)--no-line-number[Suppress line numbers]' \
+  '--column[Show column number of first match]' \
+  '(-b --byte-offset)-b[Show byte offset]' \
+  '(-b --byte-offset)--byte-offset[Show byte offset]' \
+  '(-H --with-filename)-H[Always print file path prefix]' \
+  '(-H --with-filename)--with-filename[Always print file path prefix]' \
+  '(-I --no-filename)-I[Never print file path prefix]' \
+  '(-I --no-filename)--no-filename[Never print file path prefix]' \
+  '(-A --after-context)-A+[Show N lines after each match]:num:' \
+  '(-A --after-context)--after-context=[Show N lines after each match]:num:' \
+  '(-B --before-context)-B+[Show N lines before each match]:num:' \
+  '(-B --before-context)--before-context=[Show N lines before each match]:num:' \
+  '(-C --context)-C+[Show N lines before and after each match]:num:' \
+  '(-C --context)--context=[Show N lines before and after each match]:num:' \
+  '(-m --max-count)-m+[Limit matching lines per file to N]:num:' \
+  '(-m --max-count)--max-count=[Limit matching lines per file to N]:num:' \
+  '(-r --replace)-r+[Replace matches with TEXT]:text:' \
+  '(-r --replace)--replace=[Replace matches with TEXT]:text:' \
+  '--vimgrep[Show results in vim-compatible format]' \
+  '--json[Print results in ripgrep-compatible NDJSON]' \
+  '--color=[Color output\: auto, always, never]:value:(auto always never)' \
+  '--heading[Print file path above matches]' \
+  '--no-heading[Print file path on each line]' \
+  '(-0 --null)-0[Print NUL byte after file paths]' \
+  '(-0 --null)--null[Print NUL byte after file paths]' \
+  '(-q --quiet)-q[Do not print anything; exit 0 on first match]' \
+  '(-q --quiet)--quiet[Do not print anything; exit 0 on first match]' \
+  '--stats[Print search statistics at the end]' \
+  '(-M --max-columns)-M+[Omit lines longer than N columns]:num:' \
+  '(-M --max-columns)--max-columns=[Omit lines longer than N columns]:num:' \
+  '--max-columns-preview[Preview long lines with --max-columns]' \
+  '--sort=[Sort results]:value:(none path modified accessed created)' \
+  '--sortr=[Sort results in reverse order]:value:(none path modified accessed created)' \
+  '(-j --threads)-j+[Number of worker threads]:num:' \
+  '(-j --threads)--threads=[Number of worker threads]:num:' \
+  '--no-config[Accepted for ripgrep compatibility (no effect)]' \
+  '--no-mmap[Accepted for ripgrep compatibility (no effect)]' \
+  '--no-messages[Accepted for ripgrep compatibility (no effect)]' \
+  '(-V --version)-V[Print version]' \
+  '(-V --version)--version[Print version]' \
+  '(-h --help)-h[Print help]' \
+  '(-h --help)--help[Print help]' \
+  '*: :_files'
+}
+
+_fang "$@"

@@ -1,0 +1,71 @@
+fang 0.1.0 vs ripgrep 16.0.0 — 7-Repo Multi-Ecosystem Gauntlet (7-run warm median)
+NOTE: original gauntlet driver script was not on disk. Cases below are reconstructed from the saved labels.
+JSON rows compared after normalizing ./ prefixes, file order, and dropping summary records.
+================================================================================================================
+Repo / Workload                            | OK   |    rg med |  fang med |   vs rg |  rg RSS | fang RSS
+----------------------------------------------------------------------------------------------------------------
+hermes-agent: --files (.gitignore)         | OK   |   18.53ms |    7.96ms |   2.33x |  14.5MB |    4.1MB
+hermes-agent: --files --no-ignore          | OK   |   11.16ms |    2.79ms |   3.99x |  13.2MB |    2.8MB
+hermes-agent: claude glob (*.py, --sort=modified) | OK   |   67.13ms |   31.00ms |   2.17x |  11.1MB |    3.4MB
+hermes-agent: claude grep --json --max-columns 500 | OK   |   50.47ms |   27.22ms |   1.85x |  18.4MB |    6.8MB
+hermes-agent: -F -c tool_call              | OK   |   47.25ms |   26.27ms |   1.80x |  18.0MB |    4.9MB
+hermes-agent: regex -c                     | OK   |   46.06ms |   25.27ms |   1.82x |  17.1MB |    4.9MB
+hermes-agent: -n -C 2 max_iterations       | OK   |   47.24ms |   26.44ms |   1.79x |  17.2MB |    8.4MB
+hermes-agent: -i -l hermes                 | OK   |   55.30ms |   23.89ms |   2.31x |  17.0MB |    5.8MB
+hermes-agent: -F -c 3x -e multi-pat        | OK   |   50.92ms |   31.92ms |   1.60x |  17.2MB |    5.3MB
+buzz: --files (.gitignore)                 | OK   |    5.57ms |    1.28ms |   4.33x |   6.4MB |    1.6MB
+buzz: --files --no-ignore                  | OK   |    5.25ms |    1.16ms |   4.54x |   5.7MB |    1.5MB
+buzz: claude glob (*.rs, --sort=modified)  | OK   |    8.63ms |    2.83ms |   3.05x |   4.8MB |    0.9MB
+buzz: claude grep --json --max-columns 500 | OK   |   10.37ms |    4.62ms |   2.24x |   7.8MB |    4.5MB
+buzz: -F -c tokio                          | OK   |    9.27ms |    3.48ms |   2.66x |   6.8MB |    2.8MB
+buzz: regex -c                             | OK   |    9.17ms |    3.40ms |   2.70x |   6.9MB |    2.6MB
+buzz: -n -C 2 async fn main                | OK   |    7.82ms |    3.30ms |   2.37x |   6.9MB |    2.8MB
+buzz: -i -l channel                        | OK   |    9.30ms |    2.83ms |   3.29x |   6.9MB |    2.6MB
+buzz: -F -c 3x -e multi-pat                | OK   |    9.82ms |    6.23ms |   1.58x |   7.0MB |    2.8MB
+berd: --files (.gitignore)                 | OK   |    6.81ms |    1.38ms |   4.93x |   6.3MB |    1.5MB
+berd: --files --no-ignore                  | OK   |    5.70ms |    1.25ms |   4.57x |   5.5MB |    1.5MB
+berd: claude glob (*.ts, --sort=modified)  | OK   |    9.61ms |    3.38ms |   2.84x |   4.8MB |    0.9MB
+berd: claude grep --json --max-columns 500 | OK   |    9.44ms |    2.94ms |   3.21x |   7.4MB |    3.3MB
+berd: -F -c export interface               | OK   |    9.25ms |    2.77ms |   3.33x |   7.1MB |    3.3MB
+berd: regex -c                             | OK   |    9.33ms |    2.87ms |   3.25x |   7.4MB |    3.3MB
+berd: -n -C 2 useEffect                    | OK   |    9.40ms |    3.87ms |   2.43x |   7.5MB |    6.4MB
+berd: -i -l model                          | OK   |    8.79ms |    2.83ms |   3.10x |   7.4MB |    3.1MB
+berd: -F -c 3x -e multi-pat                | OK   |   11.17ms |    5.02ms |   2.23x |   7.5MB |    3.3MB
+ripgrep: --files (.gitignore)              | OK   |    4.26ms |    1.04ms |   4.11x |   5.3MB |    1.4MB
+ripgrep: --files --no-ignore               | OK   |    4.15ms |    0.92ms |   4.51x |   4.7MB |    1.3MB
+ripgrep: claude glob (*.rs, --sort=modified) | OK   |    2.65ms |    0.71ms |   3.71x |   4.3MB |    0.7MB
+ripgrep: claude grep --json --max-columns 500 | OK   |    4.94ms |    1.36ms |   3.63x |   6.1MB |    2.1MB
+ripgrep: -F -c Searcher                    | OK   |    5.64ms |    1.33ms |   4.24x |   6.0MB |    2.1MB
+ripgrep: regex -c                          | OK   |    5.76ms |    1.31ms |   4.38x |   6.0MB |    2.3MB
+ripgrep: -n -C 2 BinaryDetection           | OK   |    5.59ms |    1.62ms |   3.46x |   6.0MB |    2.4MB
+ripgrep: -i -l ripgrep                     | OK   |    5.18ms |    1.26ms |   4.09x |   6.1MB |    2.0MB
+ripgrep: -F -c 3x -e multi-pat             | OK   |    5.66ms |    1.43ms |   3.96x |   6.1MB |    2.1MB
+cpython: --files (.gitignore)              | OK   |    9.39ms |    2.76ms |   3.40x |   8.3MB |    1.8MB
+cpython: --files --no-ignore               | OK   |    6.39ms |    1.55ms |   4.13x |   6.4MB |    1.6MB
+cpython: claude glob (*.c, --sort=modified) | OK   |   13.90ms |    4.16ms |   3.34x |   5.3MB |    0.9MB
+cpython: claude grep --json --max-columns 500 | OK   |   16.31ms |   11.47ms |   1.42x |  11.6MB |    4.4MB
+cpython: -F -c PyObject_GetAttr            | OK   |   15.01ms |    9.20ms |   1.63x |  11.6MB |    4.1MB
+cpython: regex -c                          | OK   |   15.11ms |    9.42ms |   1.60x |  11.6MB |    4.4MB
+cpython: -n -C 2 Py_DECREF                 | OK   |   17.29ms |   15.52ms |   1.11x |  12.9MB |    8.7MB
+cpython: -i -l guido                       | OK   |   15.84ms |   10.05ms |   1.58x |  11.9MB |    4.1MB
+cpython: -F -c 3x -e multi-pat             | OK   |   17.53ms |   11.58ms |   1.51x |  11.8MB |    4.4MB
+vscode: --files (.gitignore)               | OK   |   22.80ms |    5.79ms |   3.94x |   9.5MB |    3.5MB
+vscode: --files --no-ignore                | OK   |   21.32ms |    4.29ms |   4.98x |   7.5MB |    3.0MB
+vscode: claude glob (*.ts, --sort=modified) | OK   |  116.47ms |   42.95ms |   2.71x |  11.3MB |    3.8MB
+vscode: claude grep --json --max-columns 500 | OK   |   50.92ms |   22.21ms |   2.29x |  17.3MB |    9.9MB
+vscode: -F -c DisposableStore              | OK   |   46.92ms |   19.43ms |   2.42x |  13.8MB |    6.5MB
+vscode: regex -c                           | OK   |   48.23ms |   19.50ms |   2.47x |  14.0MB |    6.4MB
+vscode: -n -C 2 createInstance             | OK   |   48.42ms |   39.14ms |   1.24x |  16.1MB |   15.1MB
+vscode: -i -l monaco                       | OK   |   47.17ms |   20.85ms |   2.26x |  14.3MB |    6.3MB
+vscode: -F -c 3x -e multi-pat              | OK   |   54.50ms |   30.88ms |   1.76x |  14.0MB |    6.6MB
+go: --files (.gitignore)                   | OK   |   13.53ms |    3.89ms |   3.48x |   9.5MB |    2.3MB
+go: --files --no-ignore                    | OK   |   11.27ms |    2.58ms |   4.37x |   8.7MB |    2.1MB
+go: claude glob (*.go, --sort=modified)    | OK   |   56.08ms |   23.95ms |   2.34x |  10.0MB |    2.5MB
+go: claude grep --json --max-columns 500   | OK   |   29.39ms |   12.12ms |   2.42x |  11.3MB |    3.8MB
+go: -F -c sync.Mutex                       | OK   |   27.78ms |   11.25ms |   2.47x |  11.1MB |    3.6MB
+go: regex -c                               | OK   |   29.51ms |   11.03ms |   2.68x |  11.2MB |    3.6MB
+go: -n -C 2 runtime.GOMAXPROCS             | OK   |   29.12ms |   13.03ms |   2.24x |  11.3MB |    4.6MB
+go: -i -l goroutine                        | OK   |   28.37ms |   11.20ms |   2.53x |  11.2MB |    3.6MB
+go: -F -c 3x -e multi-pat                  | OK   |   30.49ms |   12.88ms |   2.37x |  11.1MB |    3.8MB
+
+OVERALL: 63/63 wins (0 losses), 63/63 parity after JSON normalization, min=1.11x, median=2.66x, max=4.98x

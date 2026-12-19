@@ -1,0 +1,59 @@
+BurntSushi ripgrep benchmark commands — fang 0.1.0 vs ripgrep 16.0.0
+=====================================================================
+Re-run after UTF-8 BOM stripping, removal of the 262,144-byte long-line cap,
+and Slim Teddy for 4 literal patterns (plus keeping Teddy instead of demoting it to Pair4).
+
+Corpora
+-------
+Single file: /tmp/fang-v1/corpus.txt, 157,306,046 bytes.
+  Built from Project Gutenberg Sherlock Holmes (607,504 bytes, starts with UTF-8 BOM)
+  followed by text files from torvalds/linux Documentation, microsoft/vscode, golang/go,
+  BurntSushi/ripgrep, and torvalds/linux source, skipping files containing NUL in the first 8 KiB.
+  The concatenation was truncated to 157,306,046 bytes. This is NOT the ~13 GB OpenSubtitles corpus.
+  Longest line in this corpus: 357,743 bytes.
+
+Linux tree: shallow clone of torvalds/linux, 2.1G on disk. Path argument is '.'.
+
+Timing: 7-run warm median + peak RSS via bench/measure.
+Parity:
+  OK      identical stdout and exit code
+  PREFIX  identical after removing a leading './' that rg prints when the search path is '.'
+  DIFF    other output difference
+
+Single-file commands
+--------------------
+tag      | benchmark | rg med | fang med | vs rg | lines rg/fang | rg RSS | fang RSS
+OK       | rg 'Sherlock Holmes' FILE | 35.53ms | 4.78ms | 7.43x | 91/91 | 154.9MB | 3.3MB
+OK       | rg -n 'Sherlock Holmes' FILE | 32.19ms | 4.46ms | 7.22x | 91/91 | 154.9MB | 3.3MB
+OK       | rg -i 'Sherlock Holmes' FILE | 36.24ms | 4.45ms | 8.14x | 93/93 | 155.1MB | 3.3MB
+OK       | rg -n -i 'Sherlock Holmes' FILE | 40.13ms | 4.51ms | 8.90x | 93/93 | 155.1MB | 3.3MB
+DIFF     | rg -n -w 'Sherlock Holmes' FILE | 29.49ms | 4.32ms | 6.82x | 91/84 | 155.0MB | 3.4MB
+OK       | rg -n 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' FILE | 40.16ms | 6.82ms | 5.89x | 103/103 | 155.0MB | 3.4MB
+OK       | rg 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' FILE | 37.01ms | 6.38ms | 5.80x | 103/103 | 155.0MB | 3.3MB
+OK       | rg -n -i 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' FILE | 79.77ms | 7.26ms | 10.99x | 105/105 | 155.4MB | 3.4MB
+DIFF     | rg -n '\w+\s+Holmes\s+\w+' FILE | 33.20ms | 4.49ms | 7.39x | 126/135 | 155.8MB | 3.3MB
+OK       | rg -n '\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}' FILE | 344.92ms | 92.85ms | 3.71x | 70/70 | 160.9MB | 3.5MB
+DIFF     | rg -w 'Sherlock [A-Z]\w+' FILE | 30.84ms | 4.18ms | 7.38x | 91/90 | 155.4MB | 3.3MB
+OK       | rg -w '[A-Z]\w+ Sherlock [A-Z]\w+' FILE | 28.82ms | 4.09ms | 7.04x | 4/4 | 155.6MB | 3.3MB
+OK       | rg '[A-Za-z]{30}' FILE | 325.00ms | 98.18ms | 3.31x | 25289/25289 | 154.9MB | 10.5MB
+OK       | rg 'the' FILE | 79.05ms | 20.39ms | 3.88x | 328153/328153 | 154.9MB | 30.9MB
+
+Linux tree commands (cwd = linux checkout, path '.')
+----------------------------------------------------
+PREFIX   | rg PM_RESUME . | 142.47ms | 84.83ms | 1.68x | 38/38 | 13.9MB | 4.7MB
+PREFIX   | rg -n PM_RESUME . | 152.25ms | 85.44ms | 1.78x | 38/38 | 14.0MB | 4.4MB
+PREFIX   | rg -n -i PM_RESUME . | 161.25ms | 91.64ms | 1.76x | 723/723 | 14.0MB | 4.5MB
+PREFIX   | rg -n '[A-Z]+_RESUME' . | 150.26ms | 85.04ms | 1.77x | 2534/2534 | 13.6MB | 4.8MB
+PREFIX   | rg -n -w PM_RESUME . | 148.11ms | 83.48ms | 1.77x | 9/9 | 13.9MB | 4.5MB
+PREFIX   | rg -n -w '[A-Z]+_SUSPEND' . | 148.86ms | 86.86ms | 1.71x | 574/574 | 14.0MB | 4.5MB
+PREFIX   | rg -uuu -tc -n -w '[A-Z]+_SUSPEND' . | 109.12ms | 70.07ms | 1.56x | 476/476 | 10.6MB | 2.9MB
+PREFIX   | rg -n 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' . | 162.55ms | 110.86ms | 1.47x | 202/202 | 13.9MB | 4.7MB
+PREFIX   | rg -n -i 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' . | 194.76ms | 127.34ms | 1.53x | 327/327 | 14.0MB | 4.5MB
+PREFIX   | rg --files . | 40.68ms | 16.38ms | 2.48x | 97292/97292 | 13.3MB | 4.8MB
+
+Summary
+-------
+Linux tree: 10/10 identical after stripping rg's leading './' prefix; 10/10 faster than rg.
+Case-insensitive 4-alt: rg 194.76 ms, fang 127.34 ms, 1.53x.
+Single file: fang faster on all 14. 11/14 exact byte parity. 3 differ on ASCII vs Unicode word/\w behavior.
+UTF-8 BOM cases now match rg. The 357,743-byte line is printed in full by both.

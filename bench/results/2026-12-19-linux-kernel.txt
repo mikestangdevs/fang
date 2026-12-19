@@ -1,0 +1,20 @@
+torvalds/linux (shallow clone, 97,399 files, 2.1 GB) — 7-run median, 1:1 verified vs ripgrep 16.0.0
+====================================================================================================
+torvalds/linux (97,399 files, 2.1 GB)            | OK |    Out |   rg med | fang med |  vs rg |  rg RSS | fang RSS
+------------------------------------------------------------------------------------------------------------------
+linux --files (respecting .gitignore)            | OK |  97292 |  45.05ms |  18.75ms |  2.40x |  13.1MB |    5.0MB
+linux --files --no-ignore                        | OK |  96821 |  32.78ms |   8.36ms |  3.92x |  10.9MB |    3.8MB
+linux claude glob --sort=modified (*.c)          | OK |  37801 | 181.33ms | 105.80ms |  1.71x |  23.7MB |    6.9MB
+linux -F -c schedule_hrtimeout_range             | OK |     13 | 151.06ms |  90.65ms |  1.67x |  14.3MB |    4.5MB
+linux -F -l EXPORT_SYMBOL_GPL                    | OK |   3682 | 151.83ms |  88.94ms |  1.71x |  14.3MB |    4.7MB
+linux -n --no-heading schedule_hrtimeout_range   | OK |     28 | 154.70ms |  93.28ms |  1.66x |  13.9MB |    4.5MB
+linux -C 2 schedule_hrtimeout_range              | OK |    134 | 167.05ms |  96.03ms |  1.74x |  14.4MB |    4.8MB
+linux claude --json -n --max-columns 500         | OK |     28 | 154.84ms |  96.48ms |  1.60x |  13.8MB |    4.7MB
+linux regex ^static inline .*spin_lock           | OK |     26 | 151.49ms |  96.58ms |  1.57x |  14.2MB |    4.9MB
+linux regex struct [a-z0-9_]+_ops \{             | OK |   1116 | 170.36ms | 139.37ms |  1.22x |  14.1MB |    4.9MB
+linux -t c -c schedule_hrtimeout_range           | OK |     11 | 122.45ms |  77.19ms |  1.59x |  12.8MB |    4.0MB
+linux -g '*.h' -g '!Documentation/**' -l         | OK |    111 |  72.42ms |  52.46ms |  1.38x |  11.3MB |    3.9MB
+linux -i -l 'linus torvalds'                     | OK |    575 | 170.70ms |  91.21ms |  1.87x |  14.3MB |    4.7MB
+linux -F -c 3x -e multi-pattern                  | OK |     82 | 172.69ms | 143.14ms |  1.21x |  14.3MB |    4.5MB
+
+ALL_OK=True

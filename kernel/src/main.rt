@@ -1,0 +1,389 @@
+// fang-kernel: formally verified panic-free search, byte-scan & line-boundary kernel
+#![total]
+
+ghost { from native.List use get_elem? };
+
+/// ASCII lowercase fold, proved total and panic-free.
+pub fn ascii_lower_verified(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Find first index of needle in hay.
+/// Proved total (terminates, zero panics) and bounds-safe:
+/// if Some(idx), then idx < hay.len() and hay[idx] == needle.
+pub fn memchr_verified(hay: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx < length hay.now × get_elem? hay.now idx ≡ Some needle
+          | None ↦ length hay.now ≡ length hay.now
+        ]
+    }
+{
+    let len = hay.len();
+    let mut i = 0;
+    while i < len {
+        if hay[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find first index of either b1 or b2 in hay (used for case-insensitive rare-byte prefilter).
+/// Proved total and bounds-safe: if Some(idx), then idx < hay.len().
+pub fn memchr2_verified(hay: &[u8], b1: u8, b2: u8) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx < length hay.now
+          | None ↦ length hay.now ≡ length hay.now
+        ]
+    }
+{
+    let len = hay.len();
+    let mut i = 0;
+    while i < len {
+        let c = hay[i];
+        if c == b1 || c == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Count newline bytes in buf. Proved total, zero overflow, and result <= buf.len().
+pub fn count_newlines_verified(buf: &[u8]) -> usize
+    ensures { result ≤ length buf.now }
+{
+    let len = buf.len();
+    let mut i = 0;
+    let mut count = 0;
+    while i < len {
+        if buf[i] == 10u8 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Binary file NUL-byte check on first 8 KiB prefix. Proved total and panic-free.
+pub fn is_binary_prefix_verified(buf: &[u8]) -> bool {
+    let limit = if buf.len() < 8192 { buf.len() } else { 8192 };
+    let mut i = 0;
+    while i < limit {
+        if buf[i] == 0u8 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Find start of line containing pos (index immediately after previous '\n', or 0).
+/// Proved total and result <= pos <= buf.len().
+pub fn find_line_start_verified(buf: &[u8], pos: usize) -> usize
+    requires { pos ≤ length buf.now }
+    ensures { result ≤ pos }
+{
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        if buf[i] == 10u8 {
+            return i + 1;
+        }
+    }
+    0
+}
+
+/// Find end of line starting at pos (index of next '\n', or buf.len()).
+/// Proved total and pos <= result <= buf.len().
+pub fn find_line_end_verified(buf: &[u8], pos: usize) -> usize
+    requires { pos ≤ length buf.now }
+    ensures { pos ≤ result × result ≤ length buf.now }
+{
+    let len = buf.len();
+    let mut i = pos;
+    while i < len {
+        if buf[i] == 10u8 {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Check if byte slice a[off..off+b.len()] equals b.
+/// Proved total and panic-free when off + b.len() <= a.len().
+pub fn slice_eq_at_verified(a: &[u8], off: usize, b: &[u8]) -> bool
+    requires { off + length b.now ≤ length a.now }
+{
+    let blen = b.len();
+    let mut i = 0;
+    while i < blen {
+        if a[off + i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Literal substring search, proved total (panic-free) and bounds-safe:
+/// if Some(idx), then idx + needle.len() <= hay.len().
+pub fn find_literal_verified(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx + length needle.now ≤ length hay.now
+          | None ↦ length hay.now ≡ length hay.now
+        ]
+    }
+{
+    let nlen = needle.len();
+    let hlen = hay.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if hlen < nlen {
+        return None;
+    }
+    let limit = hlen - nlen;
+    let first = needle[0];
+    let mut i = 0;
+    while i <= limit {
+        if hay[i] == first && slice_eq_at_verified(hay, i, needle) {
+            return Some(i);
+        }
+        if i == limit {
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Packed-pair byte scan: find first index i where s1[i] == b1 && s2[i] == b2.
+/// Proved total (terminates, zero panics) and bounds-safe:
+/// if Some(idx), then idx < s1.len(), idx < s2.len(), s1[idx] == b1, and s2[idx] == b2.
+pub fn find_pair_verified(s1: &[u8], s2: &[u8], b1: u8, b2: u8) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx < length s1.now × idx < length s2.now
+                × get_elem? s1.now idx ≡ Some b1 × get_elem? s2.now idx ≡ Some b2
+          | None ↦ length s1.now ≡ length s1.now
+        ]
+    }
+{
+    let len = if s1.len() < s2.len() { s1.len() } else { s2.len() };
+    let mut i = 0;
+    while i < len {
+        if s1[i] == b1 && s2[i] == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 2-byte Teddy multi-pattern candidate prefilter:
+/// Finds first index i < min(s0.len(), s1.len()) where (lut0[s0[i]] & lut1[s1[i]]) != 0.
+/// Proved total (terminates, zero panics) and bounds-safe:
+/// if Some(idx), then idx < s0.len() and idx < s1.len().
+pub fn teddy2_find_verified(s0: &[u8], s1: &[u8], lut0: &[u8; 256], lut1: &[u8; 256]) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx < length s0.now × idx < length s1.now
+          | None ↦ length s0.now ≡ length s0.now
+        ]
+    }
+{
+    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
+    let mut i = 0;
+    while i < len {
+        let b0 = s0[i] as usize;
+        let b1 = s1[i] as usize;
+        if (lut0[b0] & lut1[b1]) != 0u8 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strip a directory prefix followed by '/' from a relative path.
+/// Returns Some(offset) where offset == prefix.len() + 1 <= path.len(),
+/// guaranteeing &path[offset..] is always in-bounds. Proved total and panic-free.
+pub fn strip_dir_prefix_verified(path: &[u8], prefix: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+            Some off ↦ off ≤ length path.now
+          | None ↦ length path.now ≡ length path.now
+        ]
+    }
+{
+    let plen = prefix.len();
+    let tlen = path.len();
+    if tlen <= plen {
+        return None;
+    }
+    if path[plen] != 47u8 {
+        return None;
+    }
+    let mut i = 0;
+    while i < plen {
+        if path[i] != prefix[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(plen + 1)
+}
+
+/// Fast-path gitignore suffix matcher (*.ext). Proved total and panic-free.
+pub fn has_suffix_verified(name: &[u8], suffix: &[u8]) -> bool {
+    let nlen = name.len();
+    let slen = suffix.len();
+    if nlen < slen {
+        return false;
+    }
+    let start = nlen - slen;
+    let mut i = 0;
+    while i < slen {
+        if name[start + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Find start offset of basename in a path (index after last '/', or 0).
+/// Proved total, panic-free, and result <= path.len().
+pub fn basename_start_verified(path: &[u8]) -> usize
+    ensures { result ≤ length path.now }
+{
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == 47u8 {
+            return i + 1;
+        }
+    }
+    0
+}
+
+
+/// Verified 3-byte packed scan kernel (matches find_triple_byte in search.rt).
+/// Proved total, panic-free, and every returned index is in-bounds of all three slices.
+pub fn find_triple_verified(s1: &[u8], s2: &[u8], s3: &[u8], b1: u8, b2: u8, b3: u8) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx < length s1.now × idx < length s2.now × idx < length s3.now
+          | None ↦ length s1.now ≡ length s1.now
+        ]
+    }
+{
+    let mut len = if s1.len() < s2.len() { s1.len() } else { s2.len() };
+    if s3.len() < len {
+        len = s3.len();
+    }
+    let mut i = 0;
+    while i < len {
+        if s1[i] == b1 && s2[i] == b2 && s3[i] == b3 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Verified bounded NUL-terminator scan for getdents64 entry names.
+/// Proved total, panic-free, and result is bounded by [start, max_end].
+pub fn dirent_name_end_verified(buf: &[u8], start: usize, max_end: usize) -> usize
+    requires { start ≤ max_end × max_end ≤ length buf.now }
+    ensures { start ≤ result × result ≤ max_end }
+{
+    let mut i = start;
+    while i < max_end {
+        if buf[i] == 0u8 {
+            return i;
+        }
+        i += 1;
+    }
+    max_end
+}
+
+
+/// Verified byte-range scanner [lo..=hi] (matches scan_byte_range_u8 in search.rt).
+/// Proved total, panic-free, and every returned index is strictly in-bounds.
+pub fn scan_byte_range_verified(hay: &[u8], lo: u8, hi: u8) -> Option<usize>
+    ensures {
+        elim result [
+            Some idx ↦ idx < length hay.now
+          | None ↦ length hay.now ≡ length hay.now
+        ]
+    }
+{
+    let len = hay.len();
+    let mut i = 0;
+    while i < len {
+        let b = hay[i];
+        if b >= lo && b <= hi {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Verified Lazy DFA transition step over a flattened byte-class table.
+/// Proved total, panic-free, and bounds-safe for all (state_idx, ncls, cls).
+pub fn dfa_step_verified(trans: &[u16], ncls: usize, state_idx: usize, cls: usize) -> Option<u16>
+    requires { cls < ncls × ncls ≤ 256 × state_idx ≤ 512 }
+    ensures {
+        elim result [
+            Some _ ↦ length trans.now ≡ length trans.now
+          | None ↦ length trans.now ≡ length trans.now
+        ]
+    }
+{
+    let off = state_idx * ncls + cls;
+    if off < trans.len() {
+        Some(trans[off])
+    } else {
+        None
+    }
+}
+
+/// Verified parallel invert-match (-v -c) chunk line count identity.
+/// Proved total, panic-free, and free of underflow whenever matched <= total.
+pub fn invert_line_count_verified(total_lines: usize, matched_lines: usize) -> usize
+    requires { matched_lines ≤ total_lines }
+    ensures { result ≤ total_lines }
+{
+    total_lines - matched_lines
+}
+
+fn main() -> u8 {
+    let text = b"alpha\nbeta fang gamma\ndelta\n";
+    let nls = count_newlines_verified(text);
+    let bin = is_binary_prefix_verified(text);
+    let hit = find_literal_verified(text, b"fang");
+    let m2 = memchr2_verified(text, 70u8, 102u8);
+    let lo = ascii_lower_verified(70u8);
+    let pr = find_pair_verified(&text[..25], &text[3..28], 102u8, 103u8);
+    match (hit, m2) {
+        (Some(pos), Some(_)) => {
+            let ls = find_line_start_verified(text, pos);
+            let le = find_line_end_verified(text, pos);
+            let pr_ok = match pr { Some(p) => p == 11, None => false };
+            if ls == 6 && le == 21 && nls == 3 && !bin && lo == 102u8 && pr_ok { 0 } else { 1 }
+        }
+        _ => 2,
+    }
+}

@@ -1,0 +1,2 @@
+-- fang-kernel formal verification tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

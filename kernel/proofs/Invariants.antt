@@ -1,0 +1,117 @@
+-- fang-kernel loop invariants and termination measures
+from RattleGenerated.Prelude use ThisTarget, ◌≤◌, ◌-◌, length
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kernel.crate.given use
+  memchr_verified-given,
+  memchr2_verified-given,
+  count_newlines_verified-given,
+  is_binary_prefix_verified-given,
+  find_line_start_verified-given,
+  find_line_end_verified-given,
+  slice_eq_at_verified-given,
+  find_literal_verified-given,
+  find_pair_verified-given,
+  teddy2_find_verified-given,
+  strip_dir_prefix_verified-given,
+  has_suffix_verified-given,
+  basename_start_verified-given,
+  find_triple_verified-given,
+  dirent_name_end_verified-given,
+  scan_byte_range_verified-given
+
+abbrev pub memchr_verified {𝓁} : memchr_verified-given {𝓁, _}
+memchr_verified = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub memchr2_verified {𝓁} : memchr2_verified-given {𝓁, _}
+memchr2_verified = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub count_newlines_verified {𝓁} : count_newlines_verified-given {𝓁, _}
+count_newlines_verified = record {
+  loop-i = λ now. now.i ≤ now.len × now.count ≤ now.i;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub is_binary_prefix_verified {𝓁} : is_binary_prefix_verified-given {𝓁, _}
+is_binary_prefix_verified = record {
+  loop-i = λ now. now.i ≤ now.limit;
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub find_line_start_verified {𝓁} : find_line_start_verified-given {𝓁, _}
+find_line_start_verified = record {
+  loop-i = λ now. now.i ≤ now.args.pos;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub find_line_end_verified {𝓁} : find_line_end_verified-given {𝓁, _}
+find_line_end_verified = record {
+  loop-i = λ now. now.args.pos ≤ now.i × now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub slice_eq_at_verified {𝓁} : slice_eq_at_verified-given {𝓁, _}
+slice_eq_at_verified = record {
+  loop-i = λ now. now.i ≤ now.blen;
+  loop-i-measure = λ now. now.blen - now.i;
+}
+
+abbrev pub find_literal_verified {𝓁} : find_literal_verified-given {𝓁, _}
+find_literal_verified = record {
+  loop-i = λ now. now.i ≤ now.limit;
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub find_pair_verified {𝓁} : find_pair_verified-given {𝓁, _}
+find_pair_verified = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub teddy2_find_verified {𝓁} : teddy2_find_verified-given {𝓁, _}
+teddy2_find_verified = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub strip_dir_prefix_verified {𝓁} : strip_dir_prefix_verified-given {𝓁, _}
+strip_dir_prefix_verified = record {
+  loop-i = λ now. now.i ≤ now.plen;
+  loop-i-measure = λ now. now.plen - now.i;
+}
+
+abbrev pub has_suffix_verified {𝓁} : has_suffix_verified-given {𝓁, _}
+has_suffix_verified = record {
+  loop-i = λ now. now.i ≤ now.slen;
+  loop-i-measure = λ now. now.slen - now.i;
+}
+
+abbrev pub basename_start_verified {𝓁} : basename_start_verified-given {𝓁, _}
+basename_start_verified = record {
+  loop-i = λ now. now.i ≤ length now.args.path.now;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub find_triple_verified {𝓁} : find_triple_verified-given {𝓁, _}
+find_triple_verified = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub dirent_name_end_verified {𝓁} : dirent_name_end_verified-given {𝓁, _}
+dirent_name_end_verified = record {
+  loop-i = λ now. now.args.start ≤ now.i × now.i ≤ now.args.max_end;
+  loop-i-measure = λ now. now.args.max_end - now.i;
+}
+
+abbrev pub scan_byte_range_verified {𝓁} : scan_byte_range_verified-given {𝓁, _}
+scan_byte_range_verified = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}

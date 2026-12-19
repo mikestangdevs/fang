@@ -1,0 +1,88 @@
+name: update-homebrew-tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to the tap (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update-tap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_TAG}}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid release tag: '$TAG'"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch SHA256SUMS.txt and extract tarball checksum
+        id: sums
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSET="fang-${TAG}-x86_64-unknown-linux-static.tar.gz"
+          curl -fsSL "https://github.com/mikestangdevs/fang/releases/download/${TAG}/SHA256SUMS.txt" -o SHA256SUMS.txt
+          SHA="$(awk -v f="$ASSET" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print $1; exit } }' SHA256SUMS.txt)"
+          if [[ ! "$SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::no valid sha256 for $ASSET in SHA256SUMS.txt"
+            exit 1
+          fi
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "$ASSET $SHA"
+
+      - name: Check out homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: mikestangdevs/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update Formula/fang.rb
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          SHA: ${{ steps.sums.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test -f Formula/fang.rb
+          sed -i -E "s|^([[:space:]]*version )\"[^\"]*\"|\1\"${VERSION}\"|" Formula/fang.rb
+          sed -i -E "s|^([[:space:]]*url )\"[^\"]*\"|\1\"https://github.com/mikestangdevs/fang/releases/download/${TAG}/fang-${TAG}-x86_64-unknown-linux-static.tar.gz\"|" Formula/fang.rb
+          sed -i -E "s|^([[:space:]]*sha256 )\"[0-9a-f]*\"|\1\"${SHA}\"|" Formula/fang.rb
+          grep -q "version \"${VERSION}\"" Formula/fang.rb
+          grep -q "fang-${TAG}-x86_64-unknown-linux-static.tar.gz" Formula/fang.rb
+          grep -q "sha256 \"${SHA}\"" Formula/fang.rb
+          ruby -c Formula/fang.rb
+          git diff -- Formula/fang.rb
+
+      - name: Commit and push
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Formula/fang.rb; then
+            echo "Formula/fang.rb already up to date for $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/fang.rb
+          git commit -m "fang ${TAG}"
+          git push origin HEAD:main

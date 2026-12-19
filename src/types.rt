@@ -1,0 +1,172 @@
+// fang - built-in file type definitions (-t/--type, -T/--type-not, --type-list, --type-add)
+#![dialect(Rust)]
+
+use crate::ignore::glob_match;
+
+#[derive(Clone)]
+pub struct FileTypeDef {
+    pub name: String,
+    pub globs: Vec<Vec<u8>>,
+}
+
+#[derive(Clone)]
+pub struct TypeMatcher {
+    pub defs: Vec<FileTypeDef>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl TypeMatcher {
+    pub fn new() -> Self {
+        let builtin: &[(&str, &[&str])] = &[
+            ("c", &["*.c", "*.h"]),
+            ("cpp", &["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"]),
+            ("css", &["*.css", "*.scss", "*.sass", "*.less"]),
+            ("csv", &["*.csv", "*.tsv"]),
+            ("docker", &["Dockerfile", "Dockerfile.*", "*.dockerfile"]),
+            ("elisp", &["*.el"]),
+            ("go", &["*.go"]),
+            ("graphql", &["*.graphql", "*.gql"]),
+            ("haskell", &["*.hs", "*.lhs"]),
+            ("html", &["*.html", "*.htm", "*.xhtml"]),
+            ("java", &["*.java"]),
+            ("js", &["*.js", "*.jsx", "*.mjs", "*.cjs"]),
+            ("json", &["*.json", "*.jsonl", "*.ndjson"]),
+            ("kotlin", &["*.kt", "*.kts"]),
+            ("log", &["*.log"]),
+            ("lua", &["*.lua"]),
+            ("make", &["Makefile", "makefile", "GNUmakefile", "*.mk", "*.mak"]),
+            ("md", &["*.md", "*.markdown", "*.mdx"]),
+            ("nix", &["*.nix"]),
+            ("ocaml", &["*.ml", "*.mli"]),
+            ("php", &["*.php"]),
+            ("proto", &["*.proto"]),
+            ("py", &["*.py", "*.pyi", "*.pyw"]),
+            ("rattle", &["*.rt", "*.antt"]),
+            ("ruby", &["*.rb", "*.rake", "Rakefile", "Gemfile"]),
+            ("rust", &["*.rs"]),
+            ("scala", &["*.scala", "*.sc"]),
+            ("sh", &["*.sh", "*.bash", "*.zsh", "*.ksh"]),
+            ("sql", &["*.sql"]),
+            ("swift", &["*.swift"]),
+            ("tf", &["*.tf", "*.tfvars"]),
+            ("toml", &["*.toml"]),
+            ("ts", &["*.ts", "*.tsx", "*.mts", "*.cts"]),
+            ("txt", &["*.txt"]),
+            ("vim", &["*.vim", ".vimrc"]),
+            ("xml", &["*.xml", "*.xsd", "*.xsl", "*.svg"]),
+            ("yaml", &["*.yaml", "*.yml"]),
+            ("zig", &["*.zig"]),
+        ];
+        let mut defs = Vec::with_capacity(builtin.len());
+        for &(name, pats) in builtin {
+            let mut globs = Vec::with_capacity(pats.len());
+            for &p in pats {
+                globs.push(p.as_bytes().to_vec());
+            }
+            defs.push(FileTypeDef {
+                name: name.to_string(),
+                globs,
+            });
+        }
+        TypeMatcher {
+            defs,
+            include: Vec::new(),
+            exclude: Vec::new(),
+        }
+    }
+
+    pub fn add_type_spec(&mut self, spec: &str) -> Result<(), String> {
+        let bytes = spec.as_bytes();
+        let mut colon = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b':' {
+                colon = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let cpos = match colon {
+            Some(p) if p > 0 && p + 1 < bytes.len() => p,
+            _ => return Err(format!("invalid --type-add spec '{}': expected name:glob", spec)),
+        };
+        let name = &spec[..cpos];
+        let glob = spec[cpos + 1..].as_bytes().to_vec();
+        for d in &mut self.defs {
+            if d.name == name {
+                d.globs.push(glob);
+                return Ok(());
+            }
+        }
+        self.defs.push(FileTypeDef {
+            name: name.to_string(),
+            globs: vec![glob],
+        });
+        Ok(())
+    }
+
+    pub fn has_type(&self, name: &str) -> bool {
+        for d in &self.defs {
+            if d.name == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.include.is_empty() || !self.exclude.is_empty()
+    }
+
+    fn matches_type(&self, type_name: &str, file_name: &[u8]) -> bool {
+        for d in &self.defs {
+            if d.name == type_name {
+                for g in &d.globs {
+                    if glob_match(g, file_name, false) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    pub fn allows_file(&self, file_name: &[u8]) -> bool {
+        if !self.exclude.is_empty() {
+            for t in &self.exclude {
+                if self.matches_type(t, file_name) {
+                    return false;
+                }
+            }
+        }
+        if !self.include.is_empty() {
+            for t in &self.include {
+                if self.matches_type(t, file_name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn format_type_list(&self) -> String {
+        let mut s = String::new();
+        for d in &self.defs {
+            s.push_str(&d.name);
+            s.push_str(": ");
+            for (idx, g) in d.globs.iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                if let Ok(gs) = std::str::from_utf8(g) {
+                    s.push_str(gs);
+                }
+            }
+            s.push('\n');
+        }
+        s
+    }
+}

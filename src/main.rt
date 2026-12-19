@@ -1,0 +1,721 @@
+// fang 0.1.0 - high-speed parallel regex & literal search CLI written in Rattle
+#![dialect(Rust)]
+
+mod ignore;
+mod output;
+mod regex;
+mod search;
+mod types;
+mod walk;
+
+use std::env;
+use std::io::{self, IsTerminal, Write};
+use std::os::linux;
+use std::process::ExitCode;
+use std::thread;
+
+use ignore::GlobFilter;
+use output::OutputOpts;
+use regex::{Matcher, RegexOptions};
+use types::TypeMatcher;
+use walk::{Config, run_search};
+
+const VERSION: &str = "fang 0.1.0 (rattle)\n";
+
+const HELP: &str = "fang 0.1.0 - fast parallel regex & literal search written in Rattle
+
+USAGE:
+    fang [OPTIONS] <PATTERN> [PATH...]
+    fang [OPTIONS] -e <PATTERN>... [PATH...]
+    fang [OPTIONS] -f <FILE>... [PATH...]
+    fang [OPTIONS] --files [PATH...]
+
+PATTERN OPTIONS:
+    -e, --regexp <PATTERN>    Add a pattern to search for (repeatable)
+    -f, --file <FILE>         Read patterns from file, one per line
+    -F, --fixed-strings       Treat patterns as literal strings
+    -i, --ignore-case         Case-insensitive search
+    -s, --case-sensitive      Case-sensitive search (overrides -i/-S)
+    -S, --smart-case          Case-insensitive if pattern is all lowercase
+    -w, --word-regexp         Only show matches surrounded by word boundaries
+    -x, --line-regexp         Only show matches that match the entire line
+    -U, --multiline           Enable matching across multiple lines
+        --multiline-dotall    Allow '.' to match '\\n' in multiline mode
+
+FILTERING OPTIONS:
+    -g, --glob <GLOB>         Include/exclude files matching glob (prefix '!' to exclude)
+        --iglob <GLOB>        Case-insensitive --glob
+    -t, --type <TYPE>         Only search files matching TYPE
+    -T, --type-not <TYPE>     Do not search files matching TYPE
+        --type-add <SPEC>     Add custom file type (e.g. 'web:*.{html,css}')
+        --type-list           Show all built-in file types
+        --no-ignore           Do not respect .gitignore / .ignore / .rgignore / .fgignore
+        --hidden, -.          Search hidden files and directories
+    -a, --text                Search binary files as if they were text
+    -u, --unrestricted        -u: no-ignore, -uu: +hidden, -uuu: +binary
+    -L, --follow              Follow symbolic links (with cycle detection)
+        --no-follow           Do not follow symbolic links (default)
+    -d, --max-depth <N>       Descend at most N directory levels
+
+OUTPUT OPTIONS:
+    -c, --count               Show count of matching lines per file
+        --count-matches       Show total count of matches per file
+    -l, --files-with-matches  Only print paths with at least one match
+        --files-without-match Only print paths with no matches
+        --files               Print every file that would be searched
+    -v, --invert-match        Invert matching (select non-matching lines)
+    -o, --only-matching       Print only matched parts of matching lines
+    -n, --line-number         Show 1-based line numbers
+    -N, --no-line-number      Suppress line numbers
+        --column              Show 1-based column number of first match
+    -b, --byte-offset         Show 0-based byte offset of each match/line
+    -H, --with-filename       Always print file path prefix
+    -I, --no-filename         Never print file path prefix
+    -A, --after-context <N>   Show N lines after each match
+    -B, --before-context <N>  Show N lines before each match
+    -C, --context <N>         Show N lines before and after each match
+    -m, --max-count <N>       Limit matching lines per file to N
+    -r, --replace <TEXT>      Replace matches with TEXT ($0, $1, $name)
+        --vimgrep             Show results in vim-compatible path:line:col:text format
+        --json                Print results in ripgrep-compatible NDJSON format
+        --color <WHEN>        Color output: auto, always, never
+        --heading             Print file path above matches
+        --no-heading          Print file path on each line
+    -0, --null                Print NUL byte after file paths
+    -q, --quiet               Do not print anything; exit 0 on first match
+        --stats               Print search statistics at the end
+        --sort <MODE>         Sort results (supports 'path')
+    -j, --threads <N>         Number of worker threads (default: CPU count)
+    -V, --version             Print version
+    -h, --help                Print help
+";
+
+fn parse_usize(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut n = 0usize;
+    for b in s.bytes() {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(n)
+}
+
+fn is_single_regular_file(p: &[u8]) -> bool {
+    if p == b"-" {
+        return true;
+    }
+    let mut cpath = Vec::with_capacity(p.len() + 1);
+    cpath.extend_from_slice(p);
+    cpath.push(0);
+    let mut st = [0u8; 144];
+    if linux::stat(&cpath, &mut st) < 0 {
+        return false;
+    }
+    let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+    (mode & 0o170000) == 0o100000
+}
+
+fn read_patterns_from_file(path: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let mut cpath = path.as_bytes().to_vec();
+    cpath.push(0);
+    let fd = linux::openat(0xffffff9cu32, &cpath, 0 | 0x80000, 0);
+    if fd < 0 {
+        return Err(format!("could not open pattern file '{}'", path));
+    }
+    let mut data = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = linux::read(fd as u32, &mut tmp);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&tmp[..n as usize]);
+    }
+    unsafe { linux::close(fd as u32); }
+    let mut start = 0usize;
+    let len = data.len();
+    while start < len {
+        let mut end = start;
+        while end < len && data[end] != b'\n' {
+            end += 1;
+        }
+        let mut line = &data[start..end];
+        if !line.is_empty() && line[line.len() - 1] == b'\r' {
+            line = &line[..line.len() - 1];
+        }
+        out.push(String::from_utf8_lossy(line).to_string());
+        start = if end < len { end + 1 } else { len };
+    }
+    Ok(())
+}
+
+fn has_uppercase(patterns: &[String]) -> bool {
+    for p in patterns {
+        for b in p.bytes() {
+            if b >= b'A' && b <= b'Z' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn fail(msg: &str) -> ExitCode {
+    let mut buf = b"fang: ".to_vec();
+    buf.extend_from_slice(msg.as_bytes());
+    buf.push(b'\n');
+    let _ = io::stderr().write_all(&buf);
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let stdout_is_tty = io::stdout().is_terminal();
+    let stdin_is_tty = io::stdin().is_terminal();
+
+    let mut patterns: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut fixed_strings = false;
+    let mut ignore_case = false;
+    let mut smart_case = false;
+    let mut word_regexp = false;
+    let mut line_regexp = false;
+    let mut multiline = false;
+    let mut dotall = false;
+
+    let mut count_only = false;
+    let mut count_matches = false;
+    let mut files_with_matches = false;
+    let mut files_without_match = false;
+    let mut files_list_only = false;
+    let mut invert_match = false;
+    let mut only_matching = false;
+    let mut vimgrep = false;
+    let mut json = false;
+    let mut quiet = false;
+    let mut stats = false;
+    let mut column = false;
+    let mut byte_offset = false;
+    let mut null_sep = false;
+    let mut replace: Option<Vec<u8>> = None;
+
+    let mut force_line_number: Option<bool> = None;
+    let mut force_with_filename: Option<bool> = None;
+    let mut force_heading: Option<bool> = None;
+    let mut color_mode = 0u8; // 0=auto, 1=always, 2=never
+
+    let mut before_context = 0usize;
+    let mut after_context = 0usize;
+    let mut max_count: Option<usize> = None;
+    let mut unrestricted = 0usize;
+    let mut no_ignore = false;
+    let mut hidden = false;
+    let mut search_binary = false;
+    let mut follow_symlinks = false;
+    let mut max_depth: Option<usize> = None;
+    let mut sort_mode: u8 = 0; // 0=none, 1=path, 2=modified, 3=accessed, 4=created
+    let mut sort_reverse = false;
+    let mut max_columns: Option<usize> = None;
+    let mut max_columns_preview = false;
+    let mut threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+
+    let mut globs = GlobFilter::new();
+    let mut types = TypeMatcher::new();
+    let mut show_type_list = false;
+
+    let mut i = 1usize;
+    let mut after_dashdash = false;
+
+    while i < args.len() {
+        let a = &args[i];
+        if after_dashdash {
+            positional.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if a == "-h" || a == "--help" {
+            let _ = io::stdout().write_all(HELP.as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        if a == "-V" || a == "--version" {
+            let _ = io::stdout().write_all(VERSION.as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        if a == "--type-list" {
+            show_type_list = true;
+            i += 1;
+            continue;
+        }
+        if a == "--fixed-strings" { fixed_strings = true; i += 1; continue; }
+        if a == "--ignore-case" { ignore_case = true; smart_case = false; i += 1; continue; }
+        if a == "--case-sensitive" { ignore_case = false; smart_case = false; i += 1; continue; }
+        if a == "--smart-case" { smart_case = true; ignore_case = false; i += 1; continue; }
+        if a == "--word-regexp" { word_regexp = true; i += 1; continue; }
+        if a == "--line-regexp" { line_regexp = true; i += 1; continue; }
+        if a == "--multiline" { multiline = true; i += 1; continue; }
+        if a == "--multiline-dotall" { multiline = true; dotall = true; i += 1; continue; }
+        if a == "--count" { count_only = true; i += 1; continue; }
+        if a == "--count-matches" { count_matches = true; i += 1; continue; }
+        if a == "--files-with-matches" { files_with_matches = true; i += 1; continue; }
+        if a == "--files-without-match" { files_without_match = true; i += 1; continue; }
+        if a == "--files" { files_list_only = true; i += 1; continue; }
+        if a == "--invert-match" { invert_match = true; i += 1; continue; }
+        if a == "--only-matching" { only_matching = true; i += 1; continue; }
+        if a == "--vimgrep" { vimgrep = true; i += 1; continue; }
+        if a == "--json" { json = true; i += 1; continue; }
+        if a == "--quiet" { quiet = true; i += 1; continue; }
+        if a == "--stats" { stats = true; i += 1; continue; }
+        if a == "--column" { column = true; i += 1; continue; }
+        if a == "--byte-offset" { byte_offset = true; i += 1; continue; }
+        if a == "--null" { null_sep = true; i += 1; continue; }
+        if a == "--line-number" { force_line_number = Some(true); i += 1; continue; }
+        if a == "--no-line-number" { force_line_number = Some(false); i += 1; continue; }
+        if a == "--with-filename" { force_with_filename = Some(true); i += 1; continue; }
+        if a == "--no-filename" { force_with_filename = Some(false); i += 1; continue; }
+        if a == "--heading" { force_heading = Some(true); i += 1; continue; }
+        if a == "--no-heading" { force_heading = Some(false); i += 1; continue; }
+        if a == "--no-ignore" { no_ignore = true; i += 1; continue; }
+        if a == "--hidden" { hidden = true; i += 1; continue; }
+        if a == "--text" || a == "-a" { search_binary = true; i += 1; continue; }
+        if a == "--follow" { follow_symlinks = true; i += 1; continue; }
+        if a == "--no-follow" { follow_symlinks = false; i += 1; continue; }
+        if a == "--no-hidden" { hidden = false; i += 1; continue; }
+        if a == "--no-multiline" { multiline = false; i += 1; continue; }
+        if a == "--no-fixed-strings" { fixed_strings = false; i += 1; continue; }
+        if a == "--no-config" || a == "--no-mmap" || a == "--no-messages" { i += 1; continue; }
+        if a == "--max-columns-preview" { max_columns_preview = true; i += 1; continue; }
+        if a == "--unrestricted" { unrestricted += 1; i += 1; continue; }
+
+        // Long options with values (--opt val or --opt=val)
+        if a == "-e" || a == "--regexp" {
+            if i + 1 >= args.len() { return fail("--regexp requires a pattern"); }
+            patterns.push(args[i + 1].clone());
+            i += 2; continue;
+        }
+        if a.starts_with("--regexp=") {
+            patterns.push(a[9..].to_string());
+            i += 1; continue;
+        }
+        if a == "-f" || a == "--file" {
+            if i + 1 >= args.len() { return fail("--file requires a path"); }
+            if let Err(e) = read_patterns_from_file(&args[i + 1], &mut patterns) { return fail(&e); }
+            i += 2; continue;
+        }
+        if a.starts_with("--file=") {
+            if let Err(e) = read_patterns_from_file(&a[7..], &mut patterns) { return fail(&e); }
+            i += 1; continue;
+        }
+        if a == "-g" || a == "--glob" {
+            if i + 1 >= args.len() { return fail("--glob requires a pattern"); }
+            globs.add_glob(&args[i + 1], false);
+            i += 2; continue;
+        }
+        if a.starts_with("--glob=") {
+            globs.add_glob(&a[7..], false);
+            i += 1; continue;
+        }
+        if a == "--iglob" {
+            if i + 1 >= args.len() { return fail("--iglob requires a pattern"); }
+            globs.add_glob(&args[i + 1], true);
+            i += 2; continue;
+        }
+        if a.starts_with("--iglob=") {
+            globs.add_glob(&a[8..], true);
+            i += 1; continue;
+        }
+        if a == "-t" || a == "--type" {
+            if i + 1 >= args.len() { return fail("--type requires a type name"); }
+            if !types.has_type(&args[i + 1]) { return fail(&format!("unrecognized file type: {}", args[i + 1])); }
+            types.include.push(args[i + 1].clone());
+            i += 2; continue;
+        }
+        if a.starts_with("--type=") {
+            let t = &a[7..];
+            if !types.has_type(t) { return fail(&format!("unrecognized file type: {}", t)); }
+            types.include.push(t.to_string());
+            i += 1; continue;
+        }
+        if a == "-T" || a == "--type-not" {
+            if i + 1 >= args.len() { return fail("--type-not requires a type name"); }
+            if !types.has_type(&args[i + 1]) { return fail(&format!("unrecognized file type: {}", args[i + 1])); }
+            types.exclude.push(args[i + 1].clone());
+            i += 2; continue;
+        }
+        if a.starts_with("--type-not=") {
+            let t = &a[11..];
+            if !types.has_type(t) { return fail(&format!("unrecognized file type: {}", t)); }
+            types.exclude.push(t.to_string());
+            i += 1; continue;
+        }
+        if a == "--type-add" {
+            if i + 1 >= args.len() { return fail("--type-add requires a spec"); }
+            if let Err(e) = types.add_type_spec(&args[i + 1]) { return fail(&e); }
+            i += 2; continue;
+        }
+        if a.starts_with("--type-add=") {
+            if let Err(e) = types.add_type_spec(&a[11..]) { return fail(&e); }
+            i += 1; continue;
+        }
+        if a == "-r" || a == "--replace" {
+            if i + 1 >= args.len() { return fail("--replace requires a template"); }
+            replace = Some(args[i + 1].as_bytes().to_vec());
+            i += 2; continue;
+        }
+        if a.starts_with("--replace=") {
+            replace = Some(a[10..].as_bytes().to_vec());
+            i += 1; continue;
+        }
+        if a == "--color" {
+            if i + 1 >= args.len() { return fail("--color requires auto|always|never"); }
+            match args[i + 1].as_str() {
+                "auto" => color_mode = 0,
+                "always" | "ansi" => color_mode = 1,
+                "never" => color_mode = 2,
+                _ => return fail("invalid --color value (expected auto, always, never)"),
+            }
+            i += 2; continue;
+        }
+        if a.starts_with("--color=") {
+            match &a[8..] {
+                "auto" => color_mode = 0,
+                "always" | "ansi" => color_mode = 1,
+                "never" => color_mode = 2,
+                _ => return fail("invalid --color value (expected auto, always, never)"),
+            }
+            i += 1; continue;
+        }
+        if a == "--sort" || a == "--sortr" {
+            if i + 1 >= args.len() { return fail("--sort requires a mode"); }
+            sort_reverse = a == "--sortr";
+            match args[i + 1].as_str() {
+                "none" => sort_mode = 0,
+                "path" => sort_mode = 1,
+                "modified" => sort_mode = 2,
+                "accessed" => sort_mode = 3,
+                "created" => sort_mode = 4,
+                _ => return fail("unsupported --sort mode (supported: path, modified, accessed, created, none)"),
+            }
+            i += 2; continue;
+        }
+        if a.starts_with("--sort=") || a.starts_with("--sortr=") {
+            let (rev, val) = if a.starts_with("--sortr=") { (true, &a[8..]) } else { (false, &a[7..]) };
+            sort_reverse = rev;
+            match val {
+                "none" => sort_mode = 0,
+                "path" => sort_mode = 1,
+                "modified" => sort_mode = 2,
+                "accessed" => sort_mode = 3,
+                "created" => sort_mode = 4,
+                _ => return fail("unsupported --sort mode (supported: path, modified, accessed, created, none)"),
+            }
+            i += 1; continue;
+        }
+        if a == "--max-columns" || a == "-M" {
+            if i + 1 >= args.len() { return fail("--max-columns requires a number"); }
+            match parse_usize(&args[i + 1]) {
+                Some(0) => max_columns = None,
+                Some(n) => max_columns = Some(n),
+                None => return fail("invalid --max-columns value"),
+            }
+            i += 2; continue;
+        }
+        if a.starts_with("--max-columns=") {
+            match parse_usize(&a[14..]) {
+                Some(0) => max_columns = None,
+                Some(n) => max_columns = Some(n),
+                None => return fail("invalid --max-columns value"),
+            }
+            i += 1; continue;
+        }
+        if a == "-E" || a == "--encoding" {
+            if i + 1 >= args.len() { return fail("--encoding requires a value"); }
+            match args[i + 1].as_str() {
+                "none" | "auto" | "utf-8" | "utf8" | "UTF-8" => {}
+                _ => return fail("unsupported --encoding (supported: none, auto, utf-8)"),
+            }
+            i += 2; continue;
+        }
+        if a.starts_with("--encoding=") {
+            match &a[11..] {
+                "none" | "auto" | "utf-8" | "utf8" | "UTF-8" => {}
+                _ => return fail("unsupported --encoding (supported: none, auto, utf-8)"),
+            }
+            i += 1; continue;
+        }
+        if a == "-A" || a == "--after-context" {
+            if i + 1 >= args.len() { return fail("-A requires a number"); }
+            match parse_usize(&args[i + 1]) { Some(n) => after_context = n, None => return fail("invalid -A value") }
+            i += 2; continue;
+        }
+        if a.starts_with("--after-context=") {
+            match parse_usize(&a[16..]) { Some(n) => after_context = n, None => return fail("invalid --after-context value") }
+            i += 1; continue;
+        }
+        if a == "-B" || a == "--before-context" {
+            if i + 1 >= args.len() { return fail("-B requires a number"); }
+            match parse_usize(&args[i + 1]) { Some(n) => before_context = n, None => return fail("invalid -B value") }
+            i += 2; continue;
+        }
+        if a.starts_with("--before-context=") {
+            match parse_usize(&a[17..]) { Some(n) => before_context = n, None => return fail("invalid --before-context value") }
+            i += 1; continue;
+        }
+        if a == "-C" || a == "--context" {
+            if i + 1 >= args.len() { return fail("-C requires a number"); }
+            match parse_usize(&args[i + 1]) { Some(n) => { before_context = n; after_context = n; } None => return fail("invalid -C value") }
+            i += 2; continue;
+        }
+        if a.starts_with("--context=") {
+            match parse_usize(&a[10..]) { Some(n) => { before_context = n; after_context = n; } None => return fail("invalid --context value") }
+            i += 1; continue;
+        }
+        if a == "-m" || a == "--max-count" {
+            if i + 1 >= args.len() { return fail("-m requires a number"); }
+            match parse_usize(&args[i + 1]) { Some(n) => max_count = Some(n), None => return fail("invalid -m value") }
+            i += 2; continue;
+        }
+        if a.starts_with("--max-count=") {
+            match parse_usize(&a[12..]) { Some(n) => max_count = Some(n), None => return fail("invalid --max-count value") }
+            i += 1; continue;
+        }
+        if a == "-d" || a == "--max-depth" {
+            if i + 1 >= args.len() { return fail("-d requires a number"); }
+            match parse_usize(&args[i + 1]) { Some(n) => max_depth = Some(n), None => return fail("invalid --max-depth value") }
+            i += 2; continue;
+        }
+        if a.starts_with("--max-depth=") {
+            match parse_usize(&a[12..]) { Some(n) => max_depth = Some(n), None => return fail("invalid --max-depth value") }
+            i += 1; continue;
+        }
+        if a == "-j" || a == "--threads" {
+            if i + 1 >= args.len() { return fail("--threads requires a number"); }
+            match parse_usize(&args[i + 1]) { Some(n) if n >= 1 => threads = n, _ => return fail("invalid thread count") }
+            i += 2; continue;
+        }
+        if a.starts_with("--threads=") {
+            match parse_usize(&a[10..]) { Some(n) if n >= 1 => threads = n, _ => return fail("invalid thread count") }
+            i += 1; continue;
+        }
+
+        // Short bundled flags (-ic, -uu, -j4, -A2, etc.)
+        if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            let bytes = a.as_bytes();
+            let mut k = 1usize;
+            while k < bytes.len() {
+                match bytes[k] {
+                    b'F' => fixed_strings = true,
+                    b'i' => { ignore_case = true; smart_case = false; }
+                    b's' => { ignore_case = false; smart_case = false; }
+                    b'S' => { smart_case = true; ignore_case = false; }
+                    b'w' => word_regexp = true,
+                    b'x' => line_regexp = true,
+                    b'U' => multiline = true,
+                    b'c' => count_only = true,
+                    b'l' => files_with_matches = true,
+                    b'v' => invert_match = true,
+                    b'o' => only_matching = true,
+                    b'n' => force_line_number = Some(true),
+                    b'N' => force_line_number = Some(false),
+                    b'H' => force_with_filename = Some(true),
+                    b'I' => force_with_filename = Some(false),
+                    b'b' => byte_offset = true,
+                    b'0' => null_sep = true,
+                    b'q' => quiet = true,
+                    b'L' => follow_symlinks = true,
+                    b'.' => hidden = true,
+                    b'u' => unrestricted += 1,
+                    b'a' => search_binary = true,
+                    b'j' | b'A' | b'B' | b'C' | b'm' | b'd' | b'e' | b'g' | b't' | b'T' | b'r' | b'f' => {
+                        let flag = bytes[k];
+                        let rest = &a[k + 1..];
+                        let val = if !rest.is_empty() {
+                            rest.to_string()
+                        } else if i + 1 < args.len() {
+                            i += 1;
+                            args[i].clone()
+                        } else {
+                            return fail(&format!("-{} requires a value", flag as char));
+                        };
+                        match flag {
+                            b'j' => match parse_usize(&val) { Some(n) if n >= 1 => threads = n, _ => return fail("invalid -j value") },
+                            b'A' => match parse_usize(&val) { Some(n) => after_context = n, None => return fail("invalid -A value") },
+                            b'B' => match parse_usize(&val) { Some(n) => before_context = n, None => return fail("invalid -B value") },
+                            b'C' => match parse_usize(&val) { Some(n) => { before_context = n; after_context = n; } None => return fail("invalid -C value") },
+                            b'm' => match parse_usize(&val) { Some(n) => max_count = Some(n), None => return fail("invalid -m value") },
+                            b'd' => match parse_usize(&val) { Some(n) => max_depth = Some(n), None => return fail("invalid -d value") },
+                            b'e' => patterns.push(val),
+                            b'g' => globs.add_glob(&val, false),
+                            b't' => {
+                                if !types.has_type(&val) { return fail(&format!("unrecognized file type: {}", val)); }
+                                types.include.push(val);
+                            }
+                            b'T' => {
+                                if !types.has_type(&val) { return fail(&format!("unrecognized file type: {}", val)); }
+                                types.exclude.push(val);
+                            }
+                            b'r' => replace = Some(val.into_bytes()),
+                            b'f' => if let Err(e) = read_patterns_from_file(&val, &mut patterns) { return fail(&e); },
+                            _ => {}
+                        }
+                        break;
+                    }
+                    other => return fail(&format!("unknown option '-{}'", other as char)),
+                }
+                k += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if a.starts_with("--") {
+            return fail(&format!("unknown option '{}'", a));
+        }
+
+        positional.push(a.clone());
+        i += 1;
+    }
+
+    if show_type_list {
+        let s = types.format_type_list();
+        let _ = io::stdout().write_all(s.as_bytes());
+        return ExitCode::SUCCESS;
+    }
+
+    // Apply -u / -uu / -uuu unrestricted semantics
+    if unrestricted >= 1 { no_ignore = true; }
+    if unrestricted >= 2 { hidden = true; }
+    if unrestricted >= 3 { search_binary = true; }
+
+    // Separate pattern from paths if no -e / -f / --files was given
+    let raw_paths: Vec<String> = if files_list_only {
+        positional
+    } else if patterns.is_empty() {
+        if positional.is_empty() {
+            return fail("missing pattern (try --help)");
+        }
+        patterns.push(positional[0].clone());
+        positional[1..].to_vec()
+    } else {
+        positional
+    };
+
+    let paths: Vec<Vec<u8>> = if raw_paths.is_empty() {
+        if !files_list_only && !stdin_is_tty {
+            vec![b"-".to_vec()]
+        } else {
+            vec![b".".to_vec()]
+        }
+    } else {
+        raw_paths.iter().map(|s| s.as_bytes().to_vec()).collect()
+    };
+
+    let effective_icase = if smart_case {
+        !has_uppercase(&patterns)
+    } else {
+        ignore_case
+    };
+
+    let matcher = if files_list_only {
+        Matcher::compile(&[String::new()], &RegexOptions {
+            fixed_strings: true,
+            ignore_case: false,
+            word_regexp: false,
+            line_regexp: false,
+            multiline: false,
+            dotall: false,
+        }).unwrap()
+    } else {
+        match Matcher::compile(
+            &patterns,
+            &RegexOptions {
+                fixed_strings,
+                ignore_case: effective_icase,
+                word_regexp,
+                line_regexp,
+                multiline,
+                dotall,
+            },
+        ) {
+            Ok(m) => m,
+            Err(e) => return fail(&format!("regex parse error: {}", e)),
+        }
+    };
+
+    let single_file = paths.len() == 1 && is_single_regular_file(&paths[0]);
+    let with_filename = match force_with_filename {
+        Some(v) => v,
+        None => !single_file || vimgrep,
+    };
+    let line_number = match force_line_number {
+        Some(v) => v,
+        None => stdout_is_tty || vimgrep || column,
+    };
+    let color = match color_mode {
+        1 => true,
+        2 => false,
+        _ => stdout_is_tty && !json && !vimgrep,
+    };
+    let heading = match force_heading {
+        Some(v) => v,
+        None => stdout_is_tty && !json && !vimgrep,
+    };
+
+    let cfg = Config {
+        matcher,
+        out: OutputOpts {
+            with_filename,
+            line_number,
+            column: column || vimgrep,
+            byte_offset,
+            only_matching,
+            vimgrep,
+            json,
+            color,
+            heading,
+            null_sep,
+            replace,
+            max_columns,
+            max_columns_preview,
+        },
+        count_only,
+        count_matches,
+        files_with_matches,
+        files_without_match,
+        files_list_only,
+        invert_match,
+        quiet,
+        stats,
+        max_count,
+        before_context,
+        after_context,
+        no_ignore,
+        hidden,
+        search_binary,
+        follow_symlinks,
+        max_depth,
+        sort_mode,
+        sort_reverse,
+        threads,
+        globs,
+        types,
+    };
+
+    let (found, had_err) = run_search(&paths, &cfg);
+    if had_err {
+        ExitCode::from(2)
+    } else if found {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}

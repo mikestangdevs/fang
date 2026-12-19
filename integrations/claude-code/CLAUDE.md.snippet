@@ -1,0 +1,8 @@
+## Code search: use fang
+
+- Prefer `fang` over `grep -r` / `rg` for code search (same flags as rg, faster). Check with `fang --version`; fall back to `rg` if missing.
+- Useful: `fang -n PATTERN`, `fang -l PATTERN`, `fang --files`, `fang -t <type> PATTERN`, `fang -g '*.ext' PATTERN`, `fang --json PATTERN`, `fang -F 'literal'`, `fang -i PATTERN`, `fang -C 2 PATTERN`.
+- Exit codes: 0 = match, 1 = no match (not an error), 2 = error.
+- Not supported: `-P` (PCRE2) and `-z` (compressed files). Use `rg` for those.
+- `\w`, `\b`, `\d`, `\s` and `-i` are ASCII-focused; use `rg` if you need Unicode word boundaries.
+- Paths printed for search root `.` have no leading `./` (rg prints `./file`).

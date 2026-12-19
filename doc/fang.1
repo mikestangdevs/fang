@@ -1,0 +1,486 @@
+.TH FANG 1 "2026-12-19" "fang 0.1.0" "User Commands"
+.SH NAME
+fang \- fast parallel regex and literal search written in Rattle
+.SH SYNOPSIS
+.B fang
+[\fIOPTIONS\fR] \fIPATTERN\fR [\fIPATH\fR...]
+.br
+.B fang
+[\fIOPTIONS\fR] \fB\-e\fR \fIPATTERN\fR... [\fIPATH\fR...]
+.br
+.B fang
+[\fIOPTIONS\fR] \fB\-f\fR \fIFILE\fR... [\fIPATH\fR...]
+.br
+.B fang
+[\fIOPTIONS\fR] \fB\-\-files\fR [\fIPATH\fR...]
+.SH DESCRIPTION
+.B fang
+searches files, directories or standard input for lines matching a regular
+expression or a literal string, and prints the matching lines.
+It is designed as a drop\-in replacement for the common options of
+.BR rg (1)
+(ripgrep), including ripgrep\-compatible
+.B \-\-json
+output.
+.PP
+If no
+.I PATH
+is given,
+.B fang
+searches the current directory, or standard input when standard input is a pipe.
+A
+.I PATH
+of
+.B \-
+reads standard input.
+.PP
+By default
+.B fang
+skips hidden files and directories, respects
+.IR .gitignore ,
+.IR .ignore ,
+.IR .rgignore ,
+.IR .fgignore ,
+.I .git/info/exclude
+and the global git ignore, and does not search binary files.
+Ignore precedence, lowest to highest, within each directory is
+.IR .gitignore ,
+.IR .ignore ,
+.IR .rgignore ,
+.IR .fgignore .
+.I .gitignore
+rules apply only inside a git repository.
+.PP
+.B fang
+0.1.0 runs on Linux x86\-64 processors with AVX2 only.
+.SH PATTERN OPTIONS
+.TP
+.BR \-e ", " \-\-regexp =\fIPATTERN\fR
+Add a pattern to search for. May be repeated.
+.TP
+.BR \-f ", " \-\-file =\fIFILE\fR
+Read patterns from
+.IR FILE ,
+one per line.
+.TP
+.BR \-F ", " \-\-fixed\-strings
+Treat patterns as literal strings.
+.TP
+.B \-\-no\-fixed\-strings
+Turn off
+.BR \-\-fixed\-strings .
+.TP
+.BR \-i ", " \-\-ignore\-case
+Case\-insensitive search (ASCII case folding).
+.TP
+.BR \-s ", " \-\-case\-sensitive
+Case\-sensitive search. Overrides
+.B \-i
+and
+.BR \-S .
+.TP
+.BR \-S ", " \-\-smart\-case
+Case\-insensitive search if the pattern is all lowercase.
+.TP
+.BR \-w ", " \-\-word\-regexp
+Only show matches surrounded by word boundaries.
+.TP
+.BR \-x ", " \-\-line\-regexp
+Only show matches that match the entire line.
+.TP
+.BR \-U ", " \-\-multiline
+Enable matching across multiple lines.
+.TP
+.B \-\-multiline\-dotall
+Allow
+.B .
+to match a newline in multiline mode. Implies
+.BR \-\-multiline .
+.TP
+.B \-\-no\-multiline
+Turn off multiline matching.
+.TP
+.BR \-E ", " \-\-encoding =\fIENCODING\fR
+Set the text encoding. Accepted values are
+.BR none ,
+.BR auto ,
+.B utf\-8
+(also
+.B utf8
+and
+.BR UTF\-8 ).
+Other encodings are rejected. Not listed in
+.BR \-\-help .
+.SH FILTERING OPTIONS
+.TP
+.BR \-g ", " \-\-glob =\fIGLOB\fR
+Include or exclude files matching
+.IR GLOB .
+Prefix the glob with
+.B !
+to exclude.
+.TP
+.BR \-\-iglob =\fIGLOB\fR
+Case\-insensitive
+.BR \-\-glob .
+.TP
+.BR \-t ", " \-\-type =\fITYPE\fR
+Only search files matching
+.IR TYPE .
+See
+.BR "FILE TYPES" .
+.TP
+.BR \-T ", " \-\-type\-not =\fITYPE\fR
+Do not search files matching
+.IR TYPE .
+.TP
+.BR \-\-type\-add =\fINAME\fR:\fIGLOB\fR
+Add a custom file type, for example
+.BR web:*.html .
+If
+.I NAME
+already exists, the glob is added to it.
+.TP
+.B \-\-type\-list
+Show all built\-in file types and exit.
+.TP
+.B \-\-no\-ignore
+Do not respect
+.IR .gitignore ,
+.IR .ignore ,
+.I .rgignore
+or
+.IR .fgignore .
+.TP
+.BR \-\-hidden ", " \-.
+Search hidden files and directories.
+.TP
+.B \-\-no\-hidden
+Do not search hidden files and directories. Not listed in
+.BR \-\-help .
+.TP
+.BR \-a ", " \-\-text
+Search binary files as if they were text.
+.TP
+.BR \-u ", " \-\-unrestricted
+Reduce filtering.
+.B \-u
+disables ignore rules,
+.B \-uu
+also searches hidden files, and
+.B \-uuu
+also searches binary files.
+.TP
+.BR \-L ", " \-\-follow
+Follow symbolic links, with cycle detection.
+.TP
+.B \-\-no\-follow
+Do not follow symbolic links (the default).
+.TP
+.BR \-d ", " \-\-max\-depth =\fIN\fR
+Descend at most
+.I N
+directory levels.
+.SH OUTPUT OPTIONS
+.TP
+.BR \-c ", " \-\-count
+Show the count of matching lines per file.
+.TP
+.B \-\-count\-matches
+Show the total count of matches per file.
+.TP
+.BR \-l ", " \-\-files\-with\-matches
+Only print paths with at least one match.
+.TP
+.B \-\-files\-without\-match
+Only print paths with no matches.
+.TP
+.B \-\-files
+Print every file that would be searched, without searching.
+.TP
+.BR \-v ", " \-\-invert\-match
+Invert matching: select non\-matching lines.
+.TP
+.BR \-o ", " \-\-only\-matching
+Print only the matched parts of matching lines.
+.TP
+.BR \-n ", " \-\-line\-number
+Show 1\-based line numbers.
+.TP
+.BR \-N ", " \-\-no\-line\-number
+Suppress line numbers.
+.TP
+.B \-\-column
+Show the 1\-based column number of the first match.
+.TP
+.BR \-b ", " \-\-byte\-offset
+Show the 0\-based byte offset of each match or line.
+.TP
+.BR \-H ", " \-\-with\-filename
+Always print the file path prefix.
+.TP
+.BR \-I ", " \-\-no\-filename
+Never print the file path prefix.
+.TP
+.BR \-A ", " \-\-after\-context =\fIN\fR
+Show
+.I N
+lines after each match.
+.TP
+.BR \-B ", " \-\-before\-context =\fIN\fR
+Show
+.I N
+lines before each match.
+.TP
+.BR \-C ", " \-\-context =\fIN\fR
+Show
+.I N
+lines before and after each match.
+.TP
+.BR \-m ", " \-\-max\-count =\fIN\fR
+Limit matching lines per file to
+.IR N .
+.TP
+.BR \-r ", " \-\-replace =\fITEXT\fR
+Replace matches with
+.IR TEXT .
+Supports
+.BR $0 ,
+.BR $1 .. $9 ,
+named captures,
+and \f(CW$$\fR .
+.TP
+.B \-\-vimgrep
+Show results in vim\-compatible
+.I path:line:col:text
+format.
+.TP
+.B \-\-json
+Print results in ripgrep\-compatible NDJSON format.
+.TP
+.BR \-\-color =\fIWHEN\fR
+Color output:
+.BR auto ,
+.B always
+or
+.BR never .
+.TP
+.B \-\-heading
+Print the file path above matches.
+.TP
+.B \-\-no\-heading
+Print the file path on each line.
+.TP
+.BR \-0 ", " \-\-null
+Print a NUL byte after file paths.
+.TP
+.BR \-q ", " \-\-quiet
+Do not print anything; exit 0 on the first match.
+.TP
+.B \-\-stats
+Print search statistics at the end.
+.TP
+.BR \-M ", " \-\-max\-columns =\fIN\fR
+Omit lines longer than
+.I N
+columns and print a placeholder instead. A value of 0 disables the limit.
+The value must be a separate argument
+.RB ( "\-M 80" )
+or given as
+.BR \-\-max\-columns=80 .
+Not listed in
+.BR \-\-help .
+.TP
+.B \-\-max\-columns\-preview
+With
+.BR \-\-max\-columns ,
+show a preview of long lines instead of omitting them. Not listed in
+.BR \-\-help .
+.TP
+.BR \-\-sort =\fIMODE\fR
+Sort results by
+.BR path ,
+.BR modified ,
+.B accessed
+or
+.BR created .
+.B none
+disables sorting.
+.TP
+.BR \-\-sortr =\fIMODE\fR
+Like
+.BR \-\-sort ,
+but in reverse order. Not listed in
+.BR \-\-help .
+.TP
+.BR \-j ", " \-\-threads =\fIN\fR
+Number of worker threads (default: CPU count).
+.SH OTHER OPTIONS
+.TP
+.B \-\-no\-config
+Accepted for ripgrep compatibility; has no effect, because
+.B fang
+does not read a configuration file. Not listed in
+.BR \-\-help .
+.TP
+.B \-\-no\-mmap
+Accepted for ripgrep compatibility; has no effect. Not listed in
+.BR \-\-help .
+.TP
+.B \-\-no\-messages
+Accepted for ripgrep compatibility; has no effect. Not listed in
+.BR \-\-help .
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.TP
+.B \-\-
+Treat all following arguments as positional arguments.
+.SH FILE TYPES
+Built\-in types, as printed by
+.BR "fang \-\-type\-list" :
+.PP
+.nf
+c: *.c, *.h
+cpp: *.cpp, *.cc, *.cxx, *.hpp, *.hh, *.hxx, *.h
+css: *.css, *.scss, *.sass, *.less
+csv: *.csv, *.tsv
+docker: Dockerfile, Dockerfile.*, *.dockerfile
+elisp: *.el
+go: *.go
+graphql: *.graphql, *.gql
+haskell: *.hs, *.lhs
+html: *.html, *.htm, *.xhtml
+java: *.java
+js: *.js, *.jsx, *.mjs, *.cjs
+json: *.json, *.jsonl, *.ndjson
+kotlin: *.kt, *.kts
+log: *.log
+lua: *.lua
+make: Makefile, makefile, GNUmakefile, *.mk, *.mak
+md: *.md, *.markdown, *.mdx
+nix: *.nix
+ocaml: *.ml, *.mli
+php: *.php
+proto: *.proto
+py: *.py, *.pyi, *.pyw
+rattle: *.rt, *.antt
+ruby: *.rb, *.rake, Rakefile, Gemfile
+rust: *.rs
+scala: *.scala, *.sc
+sh: *.sh, *.bash, *.zsh, *.ksh
+sql: *.sql
+swift: *.swift
+tf: *.tf, *.tfvars
+toml: *.toml
+ts: *.ts, *.tsx, *.mts, *.cts
+txt: *.txt
+vim: *.vim, .vimrc
+xml: *.xml, *.xsd, *.xsl, *.svg
+yaml: *.yaml, *.yml
+zig: *.zig
+.fi
+.PP
+A
+.B \-t
+include searches matching hidden files, but not hidden directories, and does not override ignore rules.
+.SH EXAMPLES
+.TP
+Search the current directory for a pattern:
+.B fang needle
+.TP
+Search for a literal string, ignoring case:
+.B fang \-F \-i \(aqliteral text\(aq
+.TP
+Show line numbers and search for either of two patterns:
+.B fang \-n \-e alpha \-e beta
+.TP
+Show two lines of context around each match:
+.B fang \-C 2 needle src/
+.TP
+Search only TypeScript files, excluding tests:
+.B fang \-t ts \-g \(aq!*test*\(aq needle
+.TP
+List the files that would be searched, sorted by path:
+.B fang \-\-files \-\-sort=path
+.TP
+Print ripgrep\-compatible JSON:
+.B fang \-\-json needle
+.TP
+Search standard input:
+.B dmesg | fang \-i error
+.SH EXIT STATUS
+.TP
+.B 0
+At least one match was found, or with
+.B \-\-files
+at least one file was listed, or
+.B \-\-help
+or
+.B \-\-version
+was printed.
+.TP
+.B 1
+No match was found, or with
+.B \-\-files
+no file was listed.
+.TP
+.B 2
+An error occurred, such as an unknown option, an invalid option value or a file that could not be read. An error takes precedence over a match.
+.SH DIFFERENCES FROM RIPGREP
+.IP \(bu 3
+No PCRE2 engine
+.RB ( \-P ):
+no lookaround or backreferences.
+.IP \(bu 3
+No compressed\-file search
+.RB ( \-z ).
+.IP \(bu 3
+.BR \ew ,
+.BR \eb ,
+.BR \ed ,
+.B \es
+and
+.B \-i
+are ASCII\-focused. Bytes >= 128 are treated as word bytes, so
+.B \-w
+can differ from ripgrep next to Unicode punctuation.
+.IP \(bu 3
+No UTF\-16 BOM auto\-transcoding. A leading UTF\-8 BOM is stripped, as ripgrep does.
+.IP \(bu 3
+Binary detection checks the first 8 KiB for NUL bytes; ripgrep checks every read buffer.
+.IP \(bu 3
+When the search path is
+.BR . ,
+ripgrep prints
+.I ./file
+and
+.B fang
+prints
+.IR file .
+.IP \(bu 3
+.B fang
+reads its own
+.I .fgignore
+file, which has the highest ignore precedence.
+.IP \(bu 3
+Options such as
+.BR \-\-trim ,
+.BR \-\-pre ,
+.B \-\-crlf
+and
+.B \-\-ignore\-file
+are not supported and are rejected as unknown options.
+.PP
+See
+.I PARITY.md
+in the source distribution for the full comparison.
+.SH AUTHOR
+Michael Stang.
+.SH LICENSE
+MIT. See the
+.I LICENSE
+file in the source distribution.

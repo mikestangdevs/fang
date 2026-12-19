@@ -1,0 +1,3746 @@
+// fang - parallel Linux openat+getdents64 walker, pread64 large-file splitter, and full search executor
+#![dialect(Rust)]
+
+use std::collections::HashSet;
+use std::env;
+use std::os::linux;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Instant;
+
+use crate::ignore::{GlobFilter, IgnoreStack};
+use crate::output::{
+    OutputOpts, emit_heading, emit_json_begin, emit_json_begin_preescaped, emit_json_end,
+    emit_json_end_preescaped, emit_json_match, emit_json_match_preescaped, emit_json_summary,
+    emit_line_with_color, emit_prefix, push_json_bytes,
+};
+use crate::regex::{Matcher, NfaScratch};
+use crate::search::{
+    is_word_byte,
+    count_newlines, find_line_end, find_line_start, is_binary_chunk, memchr_byte, push_usize,
+};
+use crate::types::TypeMatcher;
+
+const AT_FDCWD: u32 = 0xffffff9cu32;
+const O_RDONLY: u32 = 0;
+const O_DIRECTORY: u32 = 0x10000;
+const O_NOATIME: u32 = 0x40000;
+const O_CLOEXEC: u32 = 0x80000;
+const CLONE_FS: u64 = 0x200;
+const CLONE_FILES: u64 = 0x400;
+const DT_UNKNOWN: u8 = 0;
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const POSIX_FADV_SEQUENTIAL: u32 = 2;
+
+const READ_BUF_SIZE: usize = 512 * 1024;
+const WALK_READ_BUF_SIZE: usize = 128 * 1024;
+const HUGE_FILE_THRESHOLD: usize = 4 * 1024 * 1024;
+const OUT_FLUSH_THRESHOLD: usize = 256 * 1024;
+
+
+
+/// Returns true if cpath lives on a verified local filesystem (ext2/3/4, tmpfs, xfs,
+/// btrfs, overlayfs, f2fs) where VFS filemap_read never returns short before EOF on
+/// regular files and getdents64 packs entries greedily until EOF.
+fn is_local_regular_fs_path(cpath: &[u8]) -> bool {
+    let mut fsbuf = [0u8; 128];
+    if linux::statfs(cpath, &mut fsbuf) < 0 {
+        return false;
+    }
+    let f_type = u64::from_le_bytes([
+        fsbuf[0], fsbuf[1], fsbuf[2], fsbuf[3],
+        fsbuf[4], fsbuf[5], fsbuf[6], fsbuf[7],
+    ]);
+    f_type == 0xEF53
+        || f_type == 0x0102_1994
+        || f_type == 0x5846_5342
+        || f_type == 0x9123_683E
+        || f_type == 0x794C_7630
+        || f_type == 0xF2F5_2010
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub matcher: Matcher,
+    pub out: OutputOpts,
+    pub count_only: bool,
+    pub count_matches: bool,
+    pub files_with_matches: bool,
+    pub files_without_match: bool,
+    pub files_list_only: bool,
+    pub invert_match: bool,
+    pub quiet: bool,
+    pub stats: bool,
+    pub max_count: Option<usize>,
+    pub before_context: usize,
+    pub after_context: usize,
+    pub no_ignore: bool,
+    pub hidden: bool,
+    pub search_binary: bool,
+    pub follow_symlinks: bool,
+    pub max_depth: Option<usize>,
+    pub sort_mode: u8,
+    pub sort_reverse: bool,
+    pub threads: usize,
+    pub globs: GlobFilter,
+    pub types: TypeMatcher,
+}
+
+pub struct RunStats {
+    pub files_searched: AtomicUsize,
+    pub printed_context_file: AtomicBool,
+    pub files_with_match: AtomicUsize,
+    pub matched_lines: AtomicUsize,
+    pub total_matches: AtomicUsize,
+    pub bytes_searched: AtomicUsize,
+}
+
+impl RunStats {
+    fn new() -> Self {
+        RunStats {
+            files_searched: AtomicUsize::new(0),
+            printed_context_file: AtomicBool::new(false),
+            files_with_match: AtomicUsize::new(0),
+            matched_lines: AtomicUsize::new(0),
+            total_matches: AtomicUsize::new(0),
+            bytes_searched: AtomicUsize::new(0),
+        }
+    }
+}
+
+const IGN_GIT: u8 = 1;
+const IGN_GITIGNORE: u8 = 2;
+const IGN_IGNORE: u8 = 4;
+const IGN_RGIGNORE: u8 = 8;
+const IGN_FGIGNORE: u8 = 16;
+
+struct DirTask {
+    display_path: Vec<u8>,
+    cpath: Vec<u8>,
+    rel_prefix: Vec<u8>,
+    ignores: Arc<IgnoreStack>,
+    in_git_repo: bool,
+    local_fs: bool,
+    depth: usize,
+}
+
+struct WorkQueue {
+    dirs: Vec<DirTask>,
+    active_workers: usize,
+    waiting_workers: usize,
+}
+
+pub fn write_all_stdout(buf: &[u8]) {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let n = linux::write(1, &buf[off..]);
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+}
+
+fn make_cstr(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend_from_slice(s);
+    v.push(0);
+    v
+}
+
+/// Component-wise path comparison matching Rust Path::cmp / ripgrep --sort=path
+/// (e.g. "a/b/c.rs" < "a/b.rs" because component "b" < "b.rs").
+#[inline]
+fn cmp_path_components(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    let alen = a.len();
+    let blen = b.len();
+    while ai < alen && bi < blen {
+        while ai < alen && a[ai] == b'/' { ai += 1; }
+        while bi < blen && b[bi] == b'/' { bi += 1; }
+        let mut ae = ai;
+        while ae < alen && a[ae] != b'/' { ae += 1; }
+        let mut be = bi;
+        while be < blen && b[be] != b'/' { be += 1; }
+        let ord = a[ai..ae].cmp(&b[bi..be]);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        ai = ae;
+        bi = be;
+    }
+    alen.cmp(&blen)
+}
+
+/// Returns (sec, nsec) for sort_mode: 2=modified (mtime), 3=accessed (atime), 4=created (ctime).
+fn stat_timestamp(cpath: &[u8], sort_mode: u8) -> (i64, i64) {
+    let mut st = [0u8; 144];
+    if linux::stat(cpath, &mut st) < 0 {
+        return (0, 0);
+    }
+    let off = match sort_mode {
+        3 => 72usize,  // st_atim
+        4 => 104usize, // st_ctim
+        _ => 88usize,  // st_mtim
+    };
+    let sec = i64::from_le_bytes([
+        st[off], st[off + 1], st[off + 2], st[off + 3],
+        st[off + 4], st[off + 5], st[off + 6], st[off + 7],
+    ]);
+    let nsec = i64::from_le_bytes([
+        st[off + 8], st[off + 9], st[off + 10], st[off + 11],
+        st[off + 12], st[off + 13], st[off + 14], st[off + 15],
+    ]);
+    (sec, nsec)
+}
+
+/// Returns (st_dev, st_ino, st_mode, st_size)
+fn stat_full(cpath: &[u8]) -> Option<(u64, u64, u32, usize)> {
+    let mut st = [0u8; 144];
+    let rc = linux::stat(cpath, &mut st);
+    if rc < 0 {
+        return None;
+    }
+    let dev = u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
+    let ino = u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]]);
+    let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+    let size = i64::from_le_bytes([
+        st[48], st[49], st[50], st[51], st[52], st[53], st[54], st[55],
+    ]);
+    Some((dev, ino, mode, if size > 0 { size as usize } else { 0 }))
+}
+
+fn read_small_file_cstr(cpath: &[u8]) -> Option<Vec<u8>> {
+    let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+    if fd < 0 {
+        return None;
+    }
+    let ufd = fd as u32;
+    let mut data = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = linux::read(ufd, &mut tmp);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&tmp[..n as usize]);
+        if data.len() > 2 * 1024 * 1024 {
+            break;
+        }
+    }
+    unsafe { linux::close(ufd); }
+    Some(data)
+}
+
+fn read_small_file_at(dfd: u32, name_cstr: &[u8], scratch: &mut [u8]) -> Option<Vec<u8>> {
+    let fd = linux::openat(dfd, name_cstr, O_RDONLY | O_CLOEXEC, 0);
+    if fd < 0 {
+        return None;
+    }
+    let ufd = fd as u32;
+    let mut data = Vec::new();
+    let cap = if scratch.len() > 16384 { 16384 } else { scratch.len() };
+    loop {
+        let n = linux::read(ufd, &mut scratch[..cap]);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&scratch[..n as usize]);
+        if data.len() > 2 * 1024 * 1024 {
+            break;
+        }
+    }
+    unsafe { linux::close(ufd); }
+    Some(data)
+}
+
+fn path_exists_cstr(cpath: &[u8]) -> bool {
+    let mut st = [0u8; 144];
+    linux::stat(cpath, &mut st) >= 0
+}
+
+fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(dir.len() + 1 + name.len());
+    p.extend_from_slice(dir);
+    if !(dir.len() == 1 && dir[0] == b'/') {
+        p.push(b'/');
+    }
+    p.extend_from_slice(name);
+    p
+}
+
+/// Absolute, lexically normalized path (resolves '.', '..', duplicate '/').
+fn absolute_normalized(p: &[u8]) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    if !p.is_empty() && p[0] == b'/' {
+        raw.extend_from_slice(p);
+    } else {
+        let mut cwd = vec![0u8; 4096];
+        let n = linux::getcwd(&mut cwd);
+        if n > 0 {
+            let mut end = n as usize;
+            while end > 0 && cwd[end - 1] == 0 {
+                end -= 1;
+            }
+            raw.extend_from_slice(&cwd[..end]);
+        }
+        raw.push(b'/');
+        raw.extend_from_slice(p);
+    }
+    let mut comps: Vec<&[u8]> = Vec::new();
+    for part in raw.split(|&b| b == b'/') {
+        if part.is_empty() || part == b"." {
+            continue;
+        }
+        if part == b".." {
+            comps.pop();
+            continue;
+        }
+        comps.push(part);
+    }
+    let mut out = Vec::new();
+    for c in comps {
+        out.push(b'/');
+        out.extend_from_slice(c);
+    }
+    if out.is_empty() {
+        out.push(b'/');
+    }
+    out
+}
+
+fn dir_has_git(dir: &[u8]) -> bool {
+    path_exists_cstr(&make_cstr(&join_path(dir, b".git")))
+}
+
+fn load_ignore_file_above(stack: &mut IgnoreStack, dir: &[u8], name: &[u8], above: &[u8], git_rule: bool) {
+    let cpath = make_cstr(&join_path(dir, name));
+    if let Some(data) = read_small_file_cstr(&cpath) {
+        if !data.is_empty() {
+            stack.parse_ignore_bytes_above(&data, b"", above, git_rule);
+        }
+    }
+}
+
+/// Load ignore rules that apply to a search root directory:
+/// - global git ignore ($XDG_CONFIG_HOME/git/ignore, else ~/.config/git/ignore), only inside a git repo
+/// - ancestor directories ABOVE the search root, outermost first (outer-to-inner precedence):
+///   .gitignore + .git/info/exclude (only from the enclosing git repo root downward),
+///   then .ignore, .rgignore, .fgignore (always, all the way up to the filesystem root)
+/// The search root's own ignore files are loaded later by load_dir_ignores.
+/// Returns (stack, in_git_repo).
+fn load_base_ignores(root_path: &[u8]) -> (IgnoreStack, bool) {
+    let mut stack = IgnoreStack::new();
+    let abs = absolute_normalized(root_path);
+
+    // Ancestors of the search root, nearest first (not including the root itself).
+    let mut ancestors: Vec<Vec<u8>> = Vec::new();
+    let mut cur = abs.clone();
+    loop {
+        if cur.len() <= 1 {
+            break;
+        }
+        let mut i = cur.len();
+        while i > 0 && cur[i - 1] != b'/' {
+            i -= 1;
+        }
+        let parent = if i <= 1 { b"/".to_vec() } else { cur[..i - 1].to_vec() };
+        ancestors.push(parent.clone());
+        if parent.len() <= 1 {
+            break;
+        }
+        cur = parent;
+    }
+
+    // Nearest git repo: the root itself, else the nearest ancestor containing .git.
+    let mut in_git_repo = dir_has_git(&abs);
+    let mut repo_idx: Option<usize> = None; // index into ancestors of the repo root
+    if !in_git_repo {
+        let mut k = 0usize;
+        while k < ancestors.len() {
+            if dir_has_git(&ancestors[k]) {
+                in_git_repo = true;
+                repo_idx = Some(k);
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    // 1. Global git ignore (git repos only), lowest precedence.
+    if in_git_repo {
+        let mut gpath: Option<Vec<u8>> = None;
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                gpath = Some(join_path(xdg.as_bytes(), b"git/ignore"));
+            }
+        }
+        if gpath.is_none() {
+            if let Ok(home) = env::var("HOME") {
+                if !home.is_empty() {
+                    gpath = Some(join_path(home.as_bytes(), b".config/git/ignore"));
+                }
+            }
+        }
+        if let Some(g) = gpath {
+            if let Some(data) = read_small_file_cstr(&make_cstr(&g)) {
+                stack.parse_ignore_bytes(&data, b"");
+            }
+        }
+    }
+
+    // 2. Ancestors, outermost first.
+    let mut k = ancestors.len();
+    while k > 0 {
+        k -= 1;
+        let anc = ancestors[k].clone();
+        // Path from this ancestor down to the search root.
+        let mut above: Vec<u8> = Vec::new();
+        if abs.len() > anc.len() {
+            let start = if anc.len() == 1 { 1 } else { anc.len() + 1 };
+            if start <= abs.len() {
+                above.extend_from_slice(&abs[start..]);
+            }
+        }
+        // Ancestors above the repo root (k > repo_idx) are outside the repo; if the search
+        // root itself is the repo root (repo_idx none), no ancestor is inside the repo.
+        let git_applies = in_git_repo && repo_idx.is_some() && k <= repo_idx.unwrap();
+        if git_applies {
+            if dir_has_git(&anc) {
+                load_ignore_file_above(&mut stack, &anc, b".git/info/exclude", &above, true);
+            }
+            load_ignore_file_above(&mut stack, &anc, b".gitignore", &above, true);
+        }
+        load_ignore_file_above(&mut stack, &anc, b".ignore", &above, false);
+        load_ignore_file_above(&mut stack, &anc, b".rgignore", &above, false);
+        load_ignore_file_above(&mut stack, &anc, b".fgignore", &above, false);
+    }
+
+    (stack, in_git_repo)
+}
+
+fn report_io_err(path: &[u8], err: isize) {
+    let mut msg = Vec::with_capacity(path.len() + 64);
+    msg.extend_from_slice(b"fang: ");
+    msg.extend_from_slice(path);
+    match -err {
+        1 => msg.extend_from_slice(b": Operation not permitted\n"),
+        2 => msg.extend_from_slice(b": No such file or directory\n"),
+        13 => msg.extend_from_slice(b": Permission denied\n"),
+        20 => msg.extend_from_slice(b": Not a directory\n"),
+        40 => msg.extend_from_slice(b": Too many levels of symbolic links\n"),
+        _ => msg.extend_from_slice(b": I/O error\n"),
+    }
+    let _ = linux::write(2, &msg);
+}
+
+fn report_loop_err(path: &[u8]) {
+    let mut msg = Vec::with_capacity(path.len() + 48);
+    msg.extend_from_slice(b"fang: File system loop found: ");
+    msg.extend_from_slice(path);
+    msg.push(b'\n');
+    let _ = linux::write(2, &msg);
+}
+
+/// Returns (found_any, had_error)
+pub fn run_search(paths: &[Vec<u8>], cfg: &Config) -> (bool, bool) {
+    let t_start = Instant::now();
+    let found_any = AtomicBool::new(false);
+    let stop_early = AtomicBool::new(false);
+    let out_lock = Mutex::new(());
+    let stats = RunStats::new();
+    let visited_dirs: Mutex<HashSet<(u64, u64)>> = Mutex::new(HashSet::new());
+
+    let mut initial_dirs: Vec<DirTask> = Vec::new();
+    let mut initial_files: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new();
+    let mut search_stdin = false;
+    let had_error = AtomicBool::new(false);
+
+    for p in paths {
+        if p == b"-" {
+            search_stdin = true;
+            continue;
+        }
+        let cpath = make_cstr(p);
+        match stat_full(&cpath) {
+            Some((dev, ino, mode, size)) => {
+                let ftype = mode & S_IFMT;
+                if ftype == S_IFDIR {
+                    let mut disp = p.clone();
+                    while disp.len() > 1 && disp[disp.len() - 1] == b'/' {
+                        disp.pop();
+                    }
+                    let (base_ignores, has_git) = if cfg.no_ignore {
+                        (IgnoreStack::new(), false)
+                    } else {
+                        load_base_ignores(&disp)
+                    };
+                    if cfg.follow_symlinks {
+                        visited_dirs.lock().unwrap().insert((dev, ino));
+                    }
+                    let local_fs = is_local_regular_fs_path(&cpath);
+                    if cfg.max_depth != Some(0) {
+                        initial_dirs.push(DirTask {
+                            display_path: disp,
+                            cpath,
+                            rel_prefix: Vec::new(),
+                            ignores: Arc::new(base_ignores),
+                            in_git_repo: has_git,
+                            local_fs,
+                            depth: 0,
+                        });
+                    }
+                } else if ftype == S_IFREG {
+                    initial_files.push((p.clone(), cpath, size));
+                }
+            }
+            None => {
+                had_error.store(true, Ordering::Relaxed);
+                let mut msg = b"fang: ".to_vec();
+                msg.extend_from_slice(p);
+                msg.extend_from_slice(b": No such file or directory\n");
+                let _ = linux::write(2, &msg);
+            }
+        }
+    }
+
+    // Handle stdin if requested
+    if search_stdin && !stop_early.load(Ordering::Relaxed) {
+        let mut rbuf = vec![0u8; READ_BUF_SIZE];
+        let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
+        let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+        let matched = search_fd(0, b"<stdin>", cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early);
+        if matched {
+            found_any.store(true, Ordering::Relaxed);
+        }
+        if !obuf.is_empty() && !cfg.quiet {
+            let _g = out_lock.lock().unwrap();
+            write_all_stdout(&obuf);
+        }
+    }
+
+    // Handle explicitly passed regular files
+    for (disp, cpath, size) in &initial_files {
+        if stop_early.load(Ordering::Relaxed) {
+            break;
+        }
+        if cfg.files_list_only {
+            let mut line = disp.clone();
+            line.push(if cfg.out.null_sep { 0 } else { b'\n' });
+            let _g = out_lock.lock().unwrap();
+            write_all_stdout(&line);
+            found_any.store(true, Ordering::Relaxed);
+            continue;
+        }
+        let can_parallel_huge = *size >= HUGE_FILE_THRESHOLD
+            && cfg.threads > 1
+            && can_use_fast_huge_parallel(cfg);
+        if can_parallel_huge {
+            if search_huge_file_parallel(disp, cpath, *size, cfg, &out_lock, &stats, &had_error) {
+                found_any.store(true, Ordering::Relaxed);
+                if cfg.quiet {
+                    stop_early.store(true, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let mut rbuf = vec![0u8; READ_BUF_SIZE];
+            let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
+            let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+            let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+            if fd >= 0 {
+                if *size >= HUGE_FILE_THRESHOLD {
+                    let _ = linux::fadvise64(fd as u32, 0, 0, POSIX_FADV_SEQUENTIAL);
+                }
+                let matched = search_fd_explicit(fd as u32, disp, cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early);
+                unsafe { linux::close(fd as u32); }
+                if matched {
+                    found_any.store(true, Ordering::Relaxed);
+                }
+                if !obuf.is_empty() && !cfg.quiet {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(&obuf);
+                    obuf.clear();
+                }
+            } else {
+                report_io_err(disp, fd as isize);
+                had_error.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // Walk directories
+    if !initial_dirs.is_empty() && !stop_early.load(Ordering::Relaxed) {
+        if cfg.sort_mode != 0 {
+            // Collect all file paths, sort by requested key (path/modified/accessed/created), then search
+            let mut all_files: Vec<Vec<u8>> = Vec::new();
+            collect_files_sorted(initial_dirs, cfg, &visited_dirs, &mut all_files, &had_error);
+            if cfg.sort_mode == 1 {
+                all_files.sort_by(|a, b| cmp_path_components(a, b));
+                if cfg.sort_reverse {
+                    all_files.reverse();
+                }
+            } else {
+                let mut keyed: Vec<((i64, i64), Vec<u8>)> = Vec::with_capacity(all_files.len());
+                for f in all_files {
+                    let cpath = make_cstr(&f);
+                    let ts = stat_timestamp(&cpath, cfg.sort_mode);
+                    keyed.push((ts, f));
+                }
+                if cfg.sort_reverse {
+                    keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                } else {
+                    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                }
+                all_files = keyed.into_iter().map(|(_, f)| f).collect();
+            }
+            if cfg.files_list_only {
+                let mut obuf = Vec::with_capacity(64 * 1024);
+                for f in &all_files {
+                    obuf.extend_from_slice(f);
+                    obuf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                    if obuf.len() >= OUT_FLUSH_THRESHOLD {
+                        write_all_stdout(&obuf);
+                        obuf.clear();
+                    }
+                }
+                if !obuf.is_empty() {
+                    write_all_stdout(&obuf);
+                }
+                if !all_files.is_empty() {
+                    found_any.store(true, Ordering::Relaxed);
+                }
+            } else {
+                let mut rbuf = vec![0u8; READ_BUF_SIZE];
+                let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
+                let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+                for f in &all_files {
+                    if stop_early.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let cpath = make_cstr(f);
+                    let fd = linux::openat(AT_FDCWD, &cpath, O_RDONLY | O_CLOEXEC, 0);
+                    if fd >= 0 {
+                        let matched = search_fd(fd as u32, f, cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early);
+                        unsafe { linux::close(fd as u32); }
+                        if matched {
+                            found_any.store(true, Ordering::Relaxed);
+                        }
+                        if obuf.len() >= OUT_FLUSH_THRESHOLD && !cfg.quiet {
+                            write_all_stdout(&obuf);
+                            obuf.clear();
+                        }
+                    } else {
+                        report_io_err(f, fd as isize);
+                        had_error.store(true, Ordering::Relaxed);
+                    }
+                }
+                if !obuf.is_empty() && !cfg.quiet {
+                    write_all_stdout(&obuf);
+                }
+            }
+        } else {
+            let queue = Arc::new((
+                Mutex::new(WorkQueue {
+                    dirs: initial_dirs,
+                    active_workers: 0,
+                    waiting_workers: 0,
+                }),
+                Condvar::new(),
+            ));
+            let num_threads = if cfg.threads < 1 { 1 } else { cfg.threads };
+            if num_threads == 1 {
+                worker_loop(queue, cfg, &found_any, &stop_early, &out_lock, &stats, &visited_dirs, &had_error);
+            } else {
+                thread::scope(|s| {
+                    let mut t = 1;
+                    while t < num_threads {
+                        let q = Arc::clone(&queue);
+                        let found_ref = &found_any;
+                        let stop_ref = &stop_early;
+                        let out_ref = &out_lock;
+                        let stats_ref = &stats;
+                        let vis_ref = &visited_dirs;
+                        let err_ref = &had_error;
+                        s.spawn(move || {
+                            worker_loop(q, cfg, found_ref, stop_ref, out_ref, stats_ref, vis_ref, err_ref);
+                        });
+                        t += 1;
+                    }
+                    worker_loop(Arc::clone(&queue), cfg, &found_any, &stop_early, &out_lock, &stats, &visited_dirs, &had_error);
+                });
+            }
+        }
+    }
+
+    let elapsed_nanos = t_start.elapsed().as_nanos() as u64;
+    if cfg.out.json && !cfg.quiet {
+        let mut sbuf = Vec::with_capacity(256);
+        emit_json_summary(
+            &mut sbuf,
+            stats.files_searched.load(Ordering::Relaxed),
+            stats.files_with_match.load(Ordering::Relaxed),
+            stats.bytes_searched.load(Ordering::Relaxed),
+            stats.matched_lines.load(Ordering::Relaxed),
+            stats.total_matches.load(Ordering::Relaxed),
+            elapsed_nanos,
+        );
+        write_all_stdout(&sbuf);
+    } else if cfg.stats && !cfg.quiet {
+        let secs = (elapsed_nanos as f64) / 1e9;
+        let report = format!(
+            "\n{} matches\n{} matched lines\n{} files contained matches\n{} files searched\n{} bytes searched\n{:.6} seconds\n",
+            stats.total_matches.load(Ordering::Relaxed),
+            stats.matched_lines.load(Ordering::Relaxed),
+            stats.files_with_match.load(Ordering::Relaxed),
+            stats.files_searched.load(Ordering::Relaxed),
+            stats.bytes_searched.load(Ordering::Relaxed),
+            secs,
+        );
+        write_all_stdout(report.as_bytes());
+    }
+
+    (found_any.load(Ordering::Relaxed), had_error.load(Ordering::Relaxed))
+}
+
+fn can_use_fast_huge_parallel(cfg: &Config) -> bool {
+    !cfg.files_with_matches
+        && !cfg.files_without_match
+        && !cfg.out.vimgrep
+        && !cfg.out.json
+        && !cfg.out.column
+        && !cfg.out.byte_offset
+        && !cfg.out.color
+        && !cfg.out.heading
+        && cfg.out.replace.is_none()
+        && cfg.before_context == 0
+        && cfg.after_context == 0
+        && cfg.max_count.is_none()
+        && !cfg.count_matches
+        && !cfg.matcher.multiline
+        && !cfg.quiet
+        && !cfg.stats
+        && cfg.out.max_columns.is_none()
+}
+
+fn can_use_fast_buffer_scan(cfg: &Config) -> bool {
+    (!cfg.invert_match || cfg.count_only)
+        && !cfg.out.only_matching
+        && !cfg.out.vimgrep
+        && !cfg.out.json
+        && !cfg.out.byte_offset
+        && !cfg.out.color
+        && !cfg.out.heading
+        && cfg.out.replace.is_none()
+        && cfg.before_context == 0
+        && cfg.after_context == 0
+        && cfg.max_count.is_none()
+        && !cfg.count_matches
+        && !cfg.files_without_match
+        && !cfg.matcher.multiline
+        && (!cfg.stats || cfg.count_only)
+        && cfg.out.max_columns.is_none()
+        && (cfg.matcher.buffer_literal_prefilter().is_some() || cfg.matcher.buffer_multi_prefilter().is_some())
+}
+
+fn can_use_fast_json_scan(cfg: &Config) -> bool {
+    cfg.out.json
+        && !cfg.invert_match
+        && !cfg.quiet
+        && !cfg.count_only
+        && !cfg.count_matches
+        && !cfg.files_with_matches
+        && !cfg.files_without_match
+        && cfg.before_context == 0
+        && cfg.after_context == 0
+        && cfg.max_count.is_none()
+        && !cfg.matcher.multiline
+        && (cfg.matcher.buffer_literal_prefilter().is_some() || cfg.matcher.buffer_multi_prefilter().is_some())
+}
+
+fn can_use_fast_dfa_count(cfg: &Config) -> bool {
+    cfg.count_only
+        && !cfg.count_matches
+        && !cfg.quiet
+        && !cfg.files_with_matches
+        && !cfg.files_without_match
+        && !cfg.out.json
+        && !cfg.stats
+        && cfg.before_context == 0
+        && cfg.after_context == 0
+        && cfg.max_count.is_none()
+        && !cfg.matcher.multiline
+        && cfg.matcher.has_dfa()
+        && cfg.matcher.buffer_literal_prefilter().is_none()
+        && cfg.matcher.buffer_multi_prefilter().is_none()
+}
+
+fn read_all_dents_and_scan_ignores(dfd: u32, dir_dents: &mut Vec<u8>, local_fs: bool) -> (usize, u8) {
+    let mut total = 0usize;
+    loop {
+        if total + 65536 > dir_dents.len() {
+            dir_dents.resize(total + 65536, 0);
+        }
+        let nread = linux::getdents64(dfd, &mut dir_dents[total..], 65536);
+        if nread <= 0 {
+            break;
+        }
+        let nr = nread as usize;
+        total += nr;
+        if local_fs && nr < 65536 - 512 {
+            break;
+        }
+    }
+    let mut flags = 0u8;
+    let mut pos = 0usize;
+    while pos + 19 <= total {
+        let reclen = u16::from_le_bytes([dir_dents[pos + 16], dir_dents[pos + 17]]) as usize;
+        if reclen == 0 || pos + reclen > total {
+            break;
+        }
+        let ns = pos + 19;
+        if ns < total && dir_dents[ns] == b'.' {
+            let mut ne = ns;
+            let me = pos + reclen;
+            while ne < me && dir_dents[ne] != 0 {
+                ne += 1;
+            }
+            let name = &dir_dents[ns..ne];
+            let nlen = name.len();
+            if nlen == 4 && name == b".git" {
+                flags |= IGN_GIT;
+            } else if nlen == 10 && name == b".gitignore" {
+                flags |= IGN_GITIGNORE;
+            } else if nlen == 7 && name == b".ignore" {
+                flags |= IGN_IGNORE;
+            } else if nlen == 9 {
+                if name == b".rgignore" {
+                    flags |= IGN_RGIGNORE;
+                } else if name == b".fgignore" {
+                    flags |= IGN_FGIGNORE;
+                }
+            }
+        }
+        pos += reclen;
+    }
+    (total, flags)
+}
+
+fn load_dir_ignores_present(dfd: u32, dir: &mut DirTask, flags: u8, read_buf: &mut [u8]) {
+    if flags == 0 {
+        return;
+    }
+    let mut owned: Option<IgnoreStack> = None;
+
+    if (flags & IGN_GIT) != 0 {
+        // A nested repository below the search root: inherited .gitignore / exclude
+        // rules from the outer repository stop applying here (matches rg).
+        if dir.in_git_repo && !dir.rel_prefix.is_empty() {
+            let mut st = (*dir.ignores).clone();
+            st.drop_git_rules();
+            owned = Some(st);
+        }
+        dir.in_git_repo = true;
+        if let Some(data) = read_small_file_at(dfd, b".git/info/exclude\0", read_buf) {
+            if !data.is_empty() {
+                if owned.is_none() {
+                    owned = Some((*dir.ignores).clone());
+                }
+                if let Some(ref mut st) = owned {
+                    st.parse_git_ignore_bytes(&data, &dir.rel_prefix);
+                }
+            }
+        }
+    }
+    if dir.in_git_repo && (flags & IGN_GITIGNORE) != 0 {
+        if let Some(data) = read_small_file_at(dfd, b".gitignore\0", read_buf) {
+            if !data.is_empty() {
+                if owned.is_none() {
+                    owned = Some((*dir.ignores).clone());
+                }
+                if let Some(ref mut st) = owned {
+                    st.parse_git_ignore_bytes(&data, &dir.rel_prefix);
+                }
+            }
+        }
+    }
+    if (flags & IGN_IGNORE) != 0 {
+        if let Some(data) = read_small_file_at(dfd, b".ignore\0", read_buf) {
+            if !data.is_empty() {
+                if owned.is_none() {
+                    owned = Some((*dir.ignores).clone());
+                }
+                if let Some(ref mut st) = owned {
+                    st.parse_ignore_bytes(&data, &dir.rel_prefix);
+                }
+            }
+        }
+    }
+    if (flags & IGN_RGIGNORE) != 0 {
+        if let Some(data) = read_small_file_at(dfd, b".rgignore\0", read_buf) {
+            if !data.is_empty() {
+                if owned.is_none() {
+                    owned = Some((*dir.ignores).clone());
+                }
+                if let Some(ref mut st) = owned {
+                    st.parse_ignore_bytes(&data, &dir.rel_prefix);
+                }
+            }
+        }
+    }
+    if (flags & IGN_FGIGNORE) != 0 {
+        if let Some(data) = read_small_file_at(dfd, b".fgignore\0", read_buf) {
+            if !data.is_empty() {
+                if owned.is_none() {
+                    owned = Some((*dir.ignores).clone());
+                }
+                if let Some(ref mut st) = owned {
+                    st.parse_ignore_bytes(&data, &dir.rel_prefix);
+                }
+            }
+        }
+    }
+    if let Some(new_stack) = owned {
+        dir.ignores = Arc::new(new_stack);
+    }
+}
+
+fn collect_files_sorted(
+    mut stack: Vec<DirTask>,
+    cfg: &Config,
+    visited_dirs: &Mutex<HashSet<(u64, u64)>>,
+    out_files: &mut Vec<Vec<u8>>,
+    had_error: &AtomicBool,
+) {
+    let mut dir_dents = vec![0u8; 64 * 1024];
+    let mut read_buf = vec![0u8; 16384];
+    let mut name_cstr = Vec::with_capacity(512);
+    let mut path_buf = Vec::with_capacity(1024);
+    let mut rel_buf = Vec::with_capacity(1024);
+    let mut ign_scratch = Vec::with_capacity(512);
+
+    while let Some(mut dir) = stack.pop() {
+        let dir_fd = linux::openat(AT_FDCWD, &dir.cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if dir_fd < 0 {
+            report_io_err(&dir.display_path, dir_fd as isize);
+            had_error.store(true, Ordering::Relaxed);
+            continue;
+        }
+        let dfd = dir_fd as u32;
+        let dents_len = if !cfg.no_ignore {
+            let (len, ign_flags) = read_all_dents_and_scan_ignores(dfd, &mut dir_dents, dir.local_fs);
+            if ign_flags != 0 {
+                load_dir_ignores_present(dfd, &mut dir, ign_flags, &mut read_buf);
+            }
+            len
+        } else {
+            let mut total = 0usize;
+            loop {
+                if total + 32768 > dir_dents.len() {
+                    dir_dents.resize(total + 65536, 0);
+                }
+                let nread = linux::getdents64(dfd, &mut dir_dents[total..], 32768);
+                if nread <= 0 {
+                    break;
+                }
+                total += nread as usize;
+            }
+            total
+        };
+
+        let mut pos = 0usize;
+        while pos + 19 <= dents_len {
+            let reclen = u16::from_le_bytes([dir_dents[pos + 16], dir_dents[pos + 17]]) as usize;
+            if reclen == 0 || pos + reclen > dents_len {
+                break;
+            }
+            let mut dtype = dir_dents[pos + 18];
+            let ns = pos + 19;
+            let mut ne = ns;
+            let me = pos + reclen;
+            while ne < me && dir_dents[ne] != 0 {
+                ne += 1;
+            }
+            let name = &dir_dents[ns..ne];
+            pos += reclen;
+
+            if name.is_empty() || name == b"." || name == b".." {
+                continue;
+            }
+            let is_hidden_entry = !cfg.hidden && name[0] == b'.';
+            if is_hidden_entry && !cfg.globs.has_positive && cfg.types.include.is_empty() && (cfg.no_ignore || dir.ignores.rules.is_empty() || name == b".git") {
+                continue;
+            }
+
+            if dtype == DT_UNKNOWN || (dtype == DT_LNK && cfg.follow_symlinks) {
+                name_cstr.clear();
+                name_cstr.extend_from_slice(name);
+                name_cstr.push(0);
+                let mut st = [0u8; 144];
+                let flags = if cfg.follow_symlinks { 0 } else { 0x100 };
+                let sret = linux::newfstatat(dfd, &name_cstr, &mut st, flags);
+                if sret == 0 {
+                    let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+                    let ft = mode & S_IFMT;
+                    if ft == S_IFREG {
+                        dtype = DT_REG;
+                    } else if ft == S_IFDIR {
+                        if cfg.follow_symlinks {
+                            let dev = u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
+                            let ino = u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]]);
+                            if !visited_dirs.lock().unwrap().insert((dev, ino)) {
+                                path_buf.clear();
+                                if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
+                                    path_buf.extend_from_slice(&dir.display_path);
+                                    path_buf.push(b'/');
+                                }
+                                path_buf.extend_from_slice(name);
+                                report_loop_err(&path_buf);
+                                had_error.store(true, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        dtype = DT_DIR;
+                    }
+                } else if dtype == DT_LNK && cfg.follow_symlinks {
+                    path_buf.clear();
+                    if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
+                        path_buf.extend_from_slice(&dir.display_path);
+                        path_buf.push(b'/');
+                    }
+                    path_buf.extend_from_slice(name);
+                    report_io_err(&path_buf, sret as isize);
+                    had_error.store(true, Ordering::Relaxed);
+                }
+            }
+
+            if dtype != DT_REG && dtype != DT_DIR {
+                continue;
+            }
+            let is_dir = dtype == DT_DIR;
+            let need_rel = (!cfg.no_ignore && dir.ignores.needs_rel_path) || cfg.globs.is_active() || is_dir;
+            if need_rel {
+                rel_buf.clear();
+                if !dir.rel_prefix.is_empty() {
+                    rel_buf.extend_from_slice(&dir.rel_prefix);
+                    rel_buf.push(b'/');
+                }
+                rel_buf.extend_from_slice(name);
+            }
+            let glob_dec = if cfg.globs.is_active() {
+                cfg.globs.match_decision(name, &rel_buf, is_dir)
+            } else {
+                0
+            };
+            if glob_dec == 1 {
+                continue;
+            }
+            if glob_dec != -1 {
+                if !is_dir && cfg.globs.has_positive {
+                    continue;
+                }
+                // -t/--type include is a whitelist for hidden files (not hidden dirs), matching rg.
+                // Unlike -g, it does not override ignore rules.
+                let type_hidden_ok = is_hidden_entry && !is_dir && name != b".git" && !cfg.types.include.is_empty() && cfg.types.allows_file(name);
+                if !cfg.no_ignore && !dir.ignores.rules.is_empty() {
+                    let dec = dir.ignores.match_decision(name, &rel_buf, is_dir, &mut ign_scratch);
+                    if dec == 1 || (is_hidden_entry && dec != -1 && !type_hidden_ok) {
+                        continue;
+                    }
+                } else if is_hidden_entry && !type_hidden_ok {
+                    continue;
+                }
+            }
+
+            path_buf.clear();
+            if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
+                path_buf.extend_from_slice(&dir.display_path);
+                path_buf.push(b'/');
+            }
+            path_buf.extend_from_slice(name);
+
+            if is_dir {
+                if let Some(md) = cfg.max_depth {
+                    if dir.depth + 1 >= md {
+                        continue;
+                    }
+                }
+                let cpath = make_cstr(&path_buf);
+                stack.push(DirTask {
+                    display_path: path_buf.clone(),
+                    cpath,
+                    rel_prefix: rel_buf.clone(),
+                    ignores: Arc::clone(&dir.ignores),
+                    in_git_repo: dir.in_git_repo,
+                    local_fs: dir.local_fs,
+                    depth: dir.depth + 1,
+                });
+            } else {
+                if cfg.globs.is_active() && !cfg.globs.allows_file(name, &rel_buf) {
+                    continue;
+                }
+                if cfg.types.is_active() && !cfg.types.allows_file(name) {
+                    continue;
+                }
+                out_files.push(path_buf.clone());
+            }
+        }
+        unsafe { linux::close(dfd); }
+    }
+}
+
+fn process_dents_slice(
+    dfd: u32,
+    dents: &[u8],
+    dir: &DirTask,
+    cfg: &Config,
+    local_found: &mut bool,
+    stop_early: &AtomicBool,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    visited_dirs: &Mutex<HashSet<(u64, u64)>>,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    name_cstr: &mut Vec<u8>,
+    path_buf: &mut Vec<u8>,
+    rel_buf: &mut Vec<u8>,
+    ign_scratch: &mut Vec<u8>,
+    local_subdirs: &mut Vec<DirTask>,
+    scratch: &mut NfaScratch,
+    use_noatime: &mut bool,
+    had_error: &AtomicBool,
+) {
+    let nbytes = dents.len();
+    let check_ignores = !cfg.no_ignore && !dir.ignores.rules.is_empty();
+    let ign_needs_rel = !cfg.no_ignore && dir.ignores.needs_rel_path;
+    let globs_active = cfg.globs.is_active();
+    let types_active = cfg.types.is_active();
+    let mut pos = 0usize;
+    while pos + 19 <= nbytes {
+        let reclen = u16::from_le_bytes([dents[pos + 16], dents[pos + 17]]) as usize;
+        if reclen == 0 || pos + reclen > nbytes {
+            break;
+        }
+        let mut dtype = dents[pos + 18];
+        let name_start = pos + 19;
+        let mut name_end = name_start;
+        let max_end = pos + reclen;
+        while name_end < max_end && dents[name_end] != 0 {
+            name_end += 1;
+        }
+        let name = &dents[name_start..name_end];
+        pos += reclen;
+
+        if name.is_empty() || name == b"." || name == b".." {
+            continue;
+        }
+        let is_hidden_entry = !cfg.hidden && name[0] == b'.';
+        if is_hidden_entry && !cfg.globs.has_positive && cfg.types.include.is_empty() && (!check_ignores || name == b".git") {
+            continue;
+        }
+
+        if dtype == DT_UNKNOWN || (dtype == DT_LNK && cfg.follow_symlinks) {
+            name_cstr.clear();
+            name_cstr.extend_from_slice(name);
+            name_cstr.push(0);
+            let mut st = [0u8; 144];
+            let flags = if cfg.follow_symlinks { 0 } else { 0x100 };
+            let sret = linux::newfstatat(dfd, name_cstr, &mut st, flags);
+            if sret == 0 {
+                let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+                let ft = mode & S_IFMT;
+                if ft == S_IFREG {
+                    dtype = DT_REG;
+                } else if ft == S_IFDIR {
+                    if cfg.follow_symlinks {
+                        let dev = u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
+                        let ino = u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]]);
+                        if !visited_dirs.lock().unwrap().insert((dev, ino)) {
+                            path_buf.clear();
+                            if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
+                                path_buf.extend_from_slice(&dir.display_path);
+                                path_buf.push(b'/');
+                            }
+                            path_buf.extend_from_slice(name);
+                            report_loop_err(path_buf);
+                            had_error.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    dtype = DT_DIR;
+                }
+            } else if dtype == DT_LNK && cfg.follow_symlinks {
+                path_buf.clear();
+                if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
+                    path_buf.extend_from_slice(&dir.display_path);
+                    path_buf.push(b'/');
+                }
+                path_buf.extend_from_slice(name);
+                report_io_err(path_buf, sret as isize);
+                had_error.store(true, Ordering::Relaxed);
+            }
+        }
+
+        if dtype != DT_REG && dtype != DT_DIR {
+            continue;
+        }
+        let is_dir = dtype == DT_DIR;
+
+        let need_rel = ign_needs_rel || globs_active || is_dir;
+        if need_rel {
+            rel_buf.clear();
+            if !dir.rel_prefix.is_empty() {
+                rel_buf.extend_from_slice(&dir.rel_prefix);
+                rel_buf.push(b'/');
+            }
+            rel_buf.extend_from_slice(name);
+        }
+
+        let glob_dec = if globs_active {
+            cfg.globs.match_decision(name, rel_buf, is_dir)
+        } else {
+            0
+        };
+        if glob_dec == 1 {
+            continue;
+        }
+        if glob_dec != -1 {
+            if !is_dir && cfg.globs.has_positive {
+                continue;
+            }
+            // -t/--type include is a whitelist for hidden files (not hidden dirs), matching rg.
+            // Unlike -g, it does not override ignore rules.
+            let type_hidden_ok = is_hidden_entry && !is_dir && name != b".git" && !cfg.types.include.is_empty() && cfg.types.allows_file(name);
+            if check_ignores {
+                let dec = dir.ignores.match_decision(name, rel_buf, is_dir, ign_scratch);
+                if dec == 1 || (is_hidden_entry && dec != -1 && !type_hidden_ok) {
+                    continue;
+                }
+            } else if is_hidden_entry && !type_hidden_ok {
+                continue;
+            }
+        }
+
+        let is_dot_root = dir.display_path.len() == 1 && dir.display_path[0] == b'.';
+
+        if is_dir {
+            if let Some(md) = cfg.max_depth {
+                if dir.depth + 1 >= md {
+                    continue;
+                }
+            }
+            path_buf.clear();
+            if !is_dot_root {
+                path_buf.extend_from_slice(&dir.display_path);
+                path_buf.push(b'/');
+            }
+            path_buf.extend_from_slice(name);
+            let mut cpath = Vec::with_capacity(path_buf.len() + 1);
+            cpath.extend_from_slice(path_buf);
+            cpath.push(0);
+            local_subdirs.push(DirTask {
+                display_path: path_buf.clone(),
+                cpath,
+                rel_prefix: rel_buf.clone(),
+                ignores: Arc::clone(&dir.ignores),
+                in_git_repo: dir.in_git_repo,
+                local_fs: dir.local_fs,
+                depth: dir.depth + 1,
+            });
+        } else {
+            if globs_active && !cfg.globs.allows_file(name, rel_buf) {
+                continue;
+            }
+            if types_active && !cfg.types.allows_file(name) {
+                continue;
+            }
+            if cfg.files_list_only {
+                if !is_dot_root {
+                    out_buf.extend_from_slice(&dir.display_path);
+                    out_buf.push(b'/');
+                }
+                out_buf.extend_from_slice(name);
+                out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                *local_found = true;
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(out_buf);
+                    out_buf.clear();
+                }
+                continue;
+            }
+            path_buf.clear();
+            if !is_dot_root {
+                path_buf.extend_from_slice(&dir.display_path);
+                path_buf.push(b'/');
+            }
+            path_buf.extend_from_slice(name);
+            name_cstr.clear();
+            name_cstr.extend_from_slice(name);
+            name_cstr.push(0);
+            let mut ffd = if *use_noatime {
+                linux::openat(dfd, name_cstr, O_RDONLY | O_CLOEXEC | O_NOATIME, 0)
+            } else {
+                linux::openat(dfd, name_cstr, O_RDONLY | O_CLOEXEC, 0)
+            };
+            if ffd == -1 && *use_noatime {
+                *use_noatime = false;
+                ffd = linux::openat(dfd, name_cstr, O_RDONLY | O_CLOEXEC, 0);
+            }
+            if ffd >= 0 {
+                let matched = search_fd_walk(
+                    ffd as u32,
+                    path_buf,
+                    cfg,
+                    read_buf,
+                    out_buf,
+                    scratch,
+                    out_lock,
+                    stats,
+                    stop_early,
+                    dir.local_fs,
+                );
+                unsafe { linux::close(ffd as u32); }
+                if matched {
+                    *local_found = true;
+                }
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD && !cfg.quiet {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(out_buf);
+                    out_buf.clear();
+                }
+            } else {
+                report_io_err(path_buf, ffd as isize);
+                had_error.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn worker_loop(
+    queue: Arc<(Mutex<WorkQueue>, Condvar)>,
+    cfg: &Config,
+    found_any: &AtomicBool,
+    stop_early: &AtomicBool,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    visited_dirs: &Mutex<HashSet<(u64, u64)>>,
+    had_error: &AtomicBool,
+) {
+    let mut use_noatime = true;
+    let mut local_found = false;
+    if cfg.threads > 1 {
+        // CLOSE_RANGE_UNSHARE (2) | CLOSE_RANGE_CLOEXEC (4) on [u32::MAX, u32::MAX]:
+        // unshares this worker's struct files_struct (eliminating Linux file_lock
+        // spinlock contention across parallel workers) without closing any fd.
+        let _ = linux::close_range_cloexec(u32::MAX, u32::MAX, 2 | 4);
+    }
+    let mut dir_dents = vec![0u8; 64 * 1024];
+    let mut read_buf = vec![0u8; WALK_READ_BUF_SIZE];
+    let mut out_buf: Vec<u8> = Vec::with_capacity(OUT_FLUSH_THRESHOLD + 4096);
+    let mut name_cstr: Vec<u8> = Vec::with_capacity(512);
+    let mut path_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut rel_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut ign_scratch: Vec<u8> = Vec::with_capacity(512);
+    let mut local_subdirs: Vec<DirTask> = Vec::new();
+    let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+
+    let (lock, cvar) = &*queue;
+
+    let initial_task = {
+        let mut wq = lock.lock().unwrap();
+        loop {
+            if stop_early.load(Ordering::Relaxed) {
+                break None;
+            }
+            if let Some(d) = wq.dirs.pop() {
+                wq.active_workers += 1;
+                break Some(d);
+            }
+            if wq.active_workers == 0 {
+                break None;
+            }
+            wq.waiting_workers += 1;
+            wq = cvar.wait(wq).unwrap();
+            wq.waiting_workers -= 1;
+        }
+    };
+
+    let mut cur_dir = match initial_task {
+        Some(d) => d,
+        None => return,
+    };
+
+    loop {
+        let mut dir_fd = if use_noatime {
+            linux::openat(AT_FDCWD, &cur_dir.cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOATIME, 0)
+        } else {
+            linux::openat(AT_FDCWD, &cur_dir.cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+        };
+        if dir_fd == -1 && use_noatime {
+            use_noatime = false;
+            dir_fd = linux::openat(AT_FDCWD, &cur_dir.cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        }
+        local_subdirs.clear();
+
+        if dir_fd >= 0 {
+            let dfd = dir_fd as u32;
+            if !cfg.no_ignore {
+                let (dents_len, ign_flags) = read_all_dents_and_scan_ignores(dfd, &mut dir_dents, cur_dir.local_fs);
+                if ign_flags != 0 {
+                    load_dir_ignores_present(dfd, &mut cur_dir, ign_flags, &mut read_buf);
+                }
+                if !stop_early.load(Ordering::Relaxed) && dents_len > 0 {
+                    process_dents_slice(
+                        dfd,
+                        &dir_dents[..dents_len],
+                        &cur_dir,
+                        cfg,
+                        &mut local_found,
+                        stop_early,
+                        out_lock,
+                        stats,
+                        visited_dirs,
+                        &mut read_buf,
+                        &mut out_buf,
+                        &mut name_cstr,
+                        &mut path_buf,
+                        &mut rel_buf,
+                        &mut ign_scratch,
+                        &mut local_subdirs,
+                        &mut scratch,
+                        &mut use_noatime,
+                        had_error,
+                    );
+                }
+            } else {
+                loop {
+                    if stop_early.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let nread = linux::getdents64(dfd, &mut dir_dents[..65536], 65536);
+                    if nread <= 0 {
+                        break;
+                    }
+                    let nr = nread as usize;
+                    process_dents_slice(
+                        dfd,
+                        &dir_dents[..nr],
+                        &cur_dir,
+                        cfg,
+                        &mut local_found,
+                        stop_early,
+                        out_lock,
+                        stats,
+                        visited_dirs,
+                        &mut read_buf,
+                        &mut out_buf,
+                        &mut name_cstr,
+                        &mut path_buf,
+                        &mut rel_buf,
+                        &mut ign_scratch,
+                        &mut local_subdirs,
+                        &mut scratch,
+                        &mut use_noatime,
+                        had_error,
+                    );
+                    if cur_dir.local_fs && nr < 65536 - 512 {
+                        break;
+                    }
+                }
+            }
+            unsafe { linux::close(dfd); }
+        } else {
+            report_io_err(&cur_dir.display_path, dir_fd as isize);
+            had_error.store(true, Ordering::Relaxed);
+        }
+
+        if stop_early.load(Ordering::Relaxed) {
+            let mut wq = lock.lock().unwrap();
+            wq.active_workers -= 1;
+            if wq.waiting_workers > 0 {
+                cvar.notify_all();
+            }
+            break;
+        }
+
+        if local_subdirs.len() == 1 {
+            cur_dir = local_subdirs.pop().unwrap();
+            continue;
+        }
+
+        if local_subdirs.len() > 1 {
+            cur_dir = local_subdirs.pop().unwrap();
+            let mut wq = lock.lock().unwrap();
+            while let Some(sd) = local_subdirs.pop() {
+                wq.dirs.push(sd);
+            }
+            if wq.waiting_workers > 0 {
+                cvar.notify_all();
+            }
+            continue;
+        }
+
+        // local_subdirs is empty: acquire next dir from shared queue in one lock
+        let next_task = {
+            let mut wq = lock.lock().unwrap();
+            if let Some(d) = wq.dirs.pop() {
+                Some(d)
+            } else {
+                wq.active_workers -= 1;
+                if wq.active_workers == 0 {
+                    if wq.waiting_workers > 0 {
+                        cvar.notify_all();
+                    }
+                    None
+                } else {
+                    loop {
+                        if stop_early.load(Ordering::Relaxed) {
+                            break None;
+                        }
+                        if let Some(d) = wq.dirs.pop() {
+                            wq.active_workers += 1;
+                            break Some(d);
+                        }
+                        if wq.active_workers == 0 {
+                            break None;
+                        }
+                        wq.waiting_workers += 1;
+                        wq = cvar.wait(wq).unwrap();
+                        wq.waiting_workers -= 1;
+                    }
+                }
+            }
+        };
+
+        match next_task {
+            Some(d) => cur_dir = d,
+            None => break,
+        }
+    }
+
+    if local_found {
+        found_any.store(true, Ordering::Relaxed);
+    }
+    if !out_buf.is_empty() && !cfg.quiet {
+        let _g = out_lock.lock().unwrap();
+        write_all_stdout(&out_buf);
+        out_buf.clear();
+    }
+}
+
+
+#[inline]
+fn strip_leading_utf8_bom(buf: &mut [u8], total: usize) -> usize {
+    if total >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+        buf.copy_within(3..total, 0);
+        total - 3
+    } else {
+        total
+    }
+}
+
+fn search_fd(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+) -> bool {
+    search_fd_walk(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, false)
+}
+
+fn search_fd_walk(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    short_read_is_eof: bool,
+) -> bool {
+    if cfg.matcher.multiline {
+        return search_fd_multiline(fd, display_path, cfg, out_buf, scratch, stats, stop_early);
+    }
+    if can_use_fast_buffer_scan(cfg) {
+        return search_fd_fast(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+    }
+    if can_use_fast_json_scan(cfg) {
+        return search_fd_fast_json(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+    }
+    if can_use_fast_dfa_count(cfg) {
+        return search_fd_fast_dfa_count(fd, display_path, cfg, read_buf, out_buf, scratch, short_read_is_eof);
+    }
+    search_fd_general(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof)
+}
+
+/// Blazing-fast AVX2 buffer-level prefilter path (for exact literal and inner-literal regex queries).
+fn search_fd_fast(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    short_read_is_eof: bool,
+) -> bool {
+    if let Some(multi) = cfg.matcher.buffer_multi_prefilter() {
+        return search_fd_fast_multi(fd, display_path, cfg, multi, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+    }
+    let pre = cfg.matcher.buffer_literal_prefilter().unwrap();
+    let is_exact = cfg.matcher.is_exact_literal;
+    let mut carry = 0usize;
+    let mut first_chunk = true;
+    let mut line_num = 1usize;
+    let mut match_count = 0usize;
+    let mut total_lines = 0usize;
+    let mut bytes_searched = 0usize;
+    let mut any_match = false;
+
+    loop {
+        if carry == read_buf.len() {
+            let new_len = read_buf.len() * 2;
+            read_buf.resize(new_len, 0);
+        }
+        let cap = read_buf.len();
+        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        if n < 0 {
+            break;
+        }
+        let nread = n as usize;
+        let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
+        let mut total = carry + nread;
+        if total == 0 {
+            break;
+        }
+        if first_chunk && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if first_chunk {
+            total = strip_leading_utf8_bom(read_buf, total);
+            if total == 0 {
+                break;
+            }
+        }
+
+        if first_chunk {
+            first_chunk = false;
+            if !cfg.search_binary {
+                if eof && !cfg.invert_match && !cfg.stats {
+                    if pre.find(&read_buf[..total]).is_none() {
+                        return false;
+                    }
+                    if is_binary_chunk(&read_buf[..total]) {
+                        return false;
+                    }
+                } else if is_binary_chunk(&read_buf[..total]) {
+                    return false;
+                }
+            }
+        }
+
+        let search_end = if eof {
+            total
+        } else {
+            let mut last_nl = total;
+            while last_nl > 0 && read_buf[last_nl - 1] != b'\n' {
+                last_nl -= 1;
+            }
+            if last_nl == 0 {
+                // Single line longer than buffer; grow buffer and keep reading
+                carry = total;
+                continue;
+            }
+            last_nl
+        };
+
+        let chunk = &read_buf[..search_end];
+
+        if cfg.quiet {
+            if is_exact {
+                if pre.find(chunk).is_some() {
+                    stop_early.store(true, Ordering::Relaxed);
+                    return true;
+                }
+            } else if fast_chunk_has_match(chunk, pre, &cfg.matcher, scratch) {
+                stop_early.store(true, Ordering::Relaxed);
+                return true;
+            }
+        } else if cfg.files_with_matches {
+            let hit = if is_exact {
+                pre.find(chunk).is_some()
+            } else {
+                fast_chunk_has_match(chunk, pre, &cfg.matcher, scratch)
+            };
+            if hit {
+                out_buf.extend_from_slice(display_path);
+                out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                return true;
+            }
+        } else if cfg.count_only {
+            bytes_searched += search_end;
+            if cfg.invert_match {
+                total_lines += count_newlines(chunk);
+                if eof && search_end > 0 && chunk[search_end - 1] != b'\n' {
+                    total_lines += 1;
+                }
+            }
+            match_count += fast_count_matching_lines(chunk, pre, is_exact, &cfg.matcher, scratch);
+        } else {
+            let m = fast_emit_matching_lines(
+                chunk,
+                display_path,
+                pre,
+                is_exact,
+                &cfg.matcher,
+                cfg.out.with_filename,
+                cfg.out.line_number,
+                cfg.out.column,
+                cfg.out.null_sep,
+                &mut line_num,
+                out_buf,
+                scratch,
+            );
+            if m > 0 {
+                any_match = true;
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(out_buf);
+                    out_buf.clear();
+                }
+            }
+        }
+
+        if eof {
+            break;
+        }
+        let rem = total - search_end;
+        if rem > 0 {
+            read_buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+
+    if cfg.count_only {
+        let final_count = if cfg.invert_match {
+            if total_lines >= match_count { total_lines - match_count } else { 0 }
+        } else {
+            match_count
+        };
+        if cfg.stats {
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            stats.bytes_searched.fetch_add(bytes_searched, Ordering::Relaxed);
+            if final_count > 0 {
+                stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+                stats.matched_lines.fetch_add(final_count, Ordering::Relaxed);
+                stats.total_matches.fetch_add(final_count, Ordering::Relaxed);
+            }
+        }
+        if final_count > 0 {
+            if cfg.out.with_filename {
+                out_buf.extend_from_slice(display_path);
+                out_buf.push(if cfg.out.null_sep { 0 } else { b':' });
+            }
+            push_usize(out_buf, final_count);
+            out_buf.push(b'\n');
+            return true;
+        }
+        return false;
+    }
+
+    any_match
+}
+
+#[inline]
+fn fast_chunk_has_match(
+    chunk: &[u8],
+    pre: &crate::search::LiteralSearcher,
+    matcher: &Matcher,
+    scratch: &mut NfaScratch,
+) -> bool {
+    let mut pos = 0usize;
+    let len = chunk.len();
+    let is_prefix = matcher.prefix_literal;
+    while pos < len {
+        match pre.find(&chunk[pos..]) {
+            None => return false,
+            Some(rel) => {
+                let hit = pos + rel;
+                let le = find_line_end(chunk, hit);
+                if is_prefix {
+                    if matcher.nfa_match_at_start(&chunk[hit..le], scratch) {
+                        return true;
+                    }
+                    pos = hit + 1;
+                } else {
+                    let ls = find_line_start(chunk, hit);
+                    if matcher.nfa_match_line(&chunk[ls..le], scratch) {
+                        return true;
+                    }
+                    pos = if le < len { le + 1 } else { len };
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn fast_count_matching_lines(
+    chunk: &[u8],
+    pre: &crate::search::LiteralSearcher,
+    is_exact: bool,
+    matcher: &Matcher,
+    scratch: &mut NfaScratch,
+) -> usize {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    let len = chunk.len();
+    let is_prefix = matcher.prefix_literal;
+    let anch_start = matcher.prefix_anchored_start;
+    let lead_wb = matcher.prefix_lead_wb;
+    while pos < len {
+        match pre.find(&chunk[pos..]) {
+            None => break,
+            Some(rel) => {
+                let hit = pos + rel;
+                let le = find_line_end(chunk, hit);
+                if is_exact {
+                    count += 1;
+                    pos = if le < len { le + 1 } else { len };
+                } else if is_prefix {
+                    if anch_start {
+                        if (hit == 0 || chunk[hit - 1] == b'\n') && matcher.nfa_match_at_start(&chunk[hit..le], scratch) {
+                            count += 1;
+                        }
+                        pos = if le < len { le + 1 } else { len };
+                    } else if lead_wb {
+                        let prev_w = hit > 0 && chunk[hit - 1] != b'\n' && is_word_byte(chunk[hit - 1]);
+                        if is_word_byte(chunk[hit]) != prev_w && matcher.nfa_match_at_start(&chunk[hit..le], scratch) {
+                            count += 1;
+                            pos = if le < len { le + 1 } else { len };
+                        } else {
+                            pos = hit + 1;
+                        }
+                    } else if matcher.nfa_match_at_start(&chunk[hit..le], scratch) {
+                        count += 1;
+                        pos = if le < len { le + 1 } else { len };
+                    } else {
+                        pos = hit + 1;
+                    }
+                } else {
+                    let ls = find_line_start(chunk, hit);
+                    if matcher.nfa_match_line(&chunk[ls..le], scratch) {
+                        count += 1;
+                    }
+                    pos = if le < len { le + 1 } else { len };
+                }
+            }
+        }
+    }
+    count
+}
+
+#[inline]
+fn fast_emit_matching_lines(
+    chunk: &[u8],
+    display_path: &[u8],
+    pre: &crate::search::LiteralSearcher,
+    is_exact: bool,
+    matcher: &Matcher,
+    with_filename: bool,
+    with_line_number: bool,
+    with_column: bool,
+    null_sep: bool,
+    line_num: &mut usize,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+) -> usize {
+    let mut matches = 0usize;
+    let mut pos = 0usize;
+    let mut counted_to = 0usize;
+    let len = chunk.len();
+
+    while pos < len {
+        match pre.find(&chunk[pos..]) {
+            None => break,
+            Some(rel) => {
+                let hit = pos + rel;
+                let ls = find_line_start(chunk, hit);
+                let le = find_line_end(chunk, hit);
+
+                let ok = if is_exact {
+                    true
+                } else if matcher.prefix_literal {
+                    if matcher.prefix_anchored_start {
+                        hit == ls && matcher.nfa_match_at_start(&chunk[hit..le], scratch)
+                    } else if matcher.prefix_lead_wb {
+                        let prev_w = hit > ls && is_word_byte(chunk[hit - 1]);
+                        is_word_byte(chunk[hit]) != prev_w && matcher.nfa_match_at_start(&chunk[hit..le], scratch)
+                    } else {
+                        matcher.nfa_match_at_start(&chunk[hit..le], scratch)
+                    }
+                } else {
+                    matcher.nfa_match_line(&chunk[ls..le], scratch)
+                };
+
+                if ok {
+                    if with_line_number {
+                        *line_num += count_newlines(&chunk[counted_to..ls]);
+                        counted_to = ls;
+                    }
+                    if with_filename {
+                        out_buf.extend_from_slice(display_path);
+                        out_buf.push(if null_sep { 0 } else { b':' });
+                    }
+                    if with_line_number {
+                        push_usize(out_buf, *line_num);
+                        out_buf.push(b':');
+                    }
+                    if with_column {
+                        let col = if is_exact || matcher.prefix_literal {
+                            (hit - ls) + 1
+                        } else {
+                            let mut tmp_spans: Vec<(usize, usize)> = Vec::new();
+                            matcher.find_all_in_line(&chunk[ls..le], scratch, &mut tmp_spans);
+                            if !tmp_spans.is_empty() { tmp_spans[0].0 + 1 } else { (hit - ls) + 1 }
+                        };
+                        push_usize(out_buf, col);
+                        out_buf.push(b':');
+                    }
+                    out_buf.extend_from_slice(&chunk[ls..le]);
+                    out_buf.push(b'\n');
+                    matches += 1;
+                    pos = if le < len { le + 1 } else { len };
+                } else if matcher.prefix_literal {
+                    pos = hit + 1;
+                } else {
+                    pos = if le < len { le + 1 } else { len };
+                }
+            }
+        }
+    }
+
+    if with_line_number && counted_to < len {
+        *line_num += count_newlines(&chunk[counted_to..len]);
+    }
+
+    matches
+}
+
+/// General full-featured line searcher supporting context (-A/-B/-C), -v, -o, --vimgrep, --column,
+/// -b, --json, --color, --heading, -r/--replace, -m/--max-count, --count-matches, --stats, etc.
+fn search_fd_general(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    short_read_is_eof: bool,
+) -> bool {
+    let mut carry = 0usize;
+    let mut first_chunk = true;
+    let mut line_num = 1usize;
+    let mut abs_offset = 0usize;
+    let mut matched_lines = 0usize;
+    let mut total_matches = 0usize;
+    let mut bytes_searched = 0usize;
+    let mut emitted_header = false;
+    let mut last_printed_line = 0usize;
+    let mut after_rem = 0usize;
+    let bc_cap = cfg.before_context;
+    let mut before_ring: Vec<(usize, usize, Vec<u8>)> = if bc_cap > 0 {
+        let mut v = Vec::with_capacity(bc_cap);
+        for _ in 0..bc_cap {
+            v.push((0usize, 0usize, Vec::with_capacity(128)));
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let mut ring_head = 0usize;
+    let mut ring_len = 0usize;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut file_out: Vec<u8> = Vec::new();
+
+    let need_spans = cfg.out.only_matching
+        || cfg.out.vimgrep
+        || cfg.out.column
+        || cfg.out.json
+        || cfg.out.color
+        || cfg.count_matches
+        || cfg.stats;
+
+    if cfg.max_count == Some(0) {
+        return false;
+    }
+
+    let mut reached_max = false;
+
+    loop {
+        if reached_max || stop_early.load(Ordering::Relaxed) {
+            break;
+        }
+        if carry == read_buf.len() {
+            let new_len = read_buf.len() * 2;
+            read_buf.resize(new_len, 0);
+        }
+        let cap = read_buf.len();
+        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        if n < 0 {
+            break;
+        }
+        let nread = n as usize;
+        let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
+        let mut total = carry + nread;
+        if total == 0 {
+            break;
+        }
+        if first_chunk && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if first_chunk {
+            total = strip_leading_utf8_bom(read_buf, total);
+            if total == 0 {
+                break;
+            }
+        }
+
+        if first_chunk {
+            first_chunk = false;
+            if !cfg.search_binary && is_binary_chunk(&read_buf[..total]) {
+                return false;
+            }
+        }
+
+        let search_end = if eof {
+            total
+        } else {
+            let mut last_nl = total;
+            while last_nl > 0 && read_buf[last_nl - 1] != b'\n' {
+                last_nl -= 1;
+            }
+            if last_nl == 0 {
+                carry = total;
+                continue;
+            }
+            last_nl
+        };
+
+        bytes_searched += search_end;
+
+        // Fast SIMD prefilter chunk skip when not inverting and not mid after-context
+        if !cfg.invert_match && after_rem == 0 {
+            let pre_hit = if let Some(lit) = cfg.matcher.buffer_literal_prefilter() {
+                lit.find(&read_buf[..search_end]).is_some()
+            } else if let Some(multi) = cfg.matcher.buffer_multi_prefilter() {
+                multi.find(&read_buf[..search_end]).is_some()
+            } else {
+                true
+            };
+            if !pre_hit {
+                if eof {
+                    break;
+                }
+                let chunk = &read_buf[..search_end];
+                let nls = count_newlines(chunk);
+                if bc_cap > 0 {
+                    let mut back_pos = search_end;
+                    let mut kept: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(bc_cap);
+                    let mut cur_ln = line_num + nls;
+                    while kept.len() < bc_cap && back_pos > 0 {
+                        let le = if back_pos > 0 && chunk[back_pos - 1] == b'\n' { back_pos - 1 } else { back_pos };
+                        let ls = find_line_start(chunk, le);
+                        cur_ln -= 1;
+                        let mut end = le;
+                        if end > ls && chunk[end - 1] == b'\r' {
+                            end -= 1;
+                        }
+                        kept.push((cur_ln, abs_offset + ls, ls, end));
+                        back_pos = ls;
+                    }
+                    kept.reverse();
+                    for &(cln, cabs, ls, end) in &kept {
+                        let slot = if ring_len < bc_cap {
+                            let s = (ring_head + ring_len) % bc_cap;
+                            ring_len += 1;
+                            s
+                        } else {
+                            let s = ring_head;
+                            ring_head = (ring_head + 1) % bc_cap;
+                            s
+                        };
+                        before_ring[slot].0 = cln;
+                        before_ring[slot].1 = cabs;
+                        before_ring[slot].2.clear();
+                        before_ring[slot].2.extend_from_slice(&chunk[ls..end]);
+                    }
+                }
+                line_num += nls;
+                abs_offset += search_end;
+                let rem = total - search_end;
+                if rem > 0 {
+                    read_buf.copy_within(search_end..total, 0);
+                }
+                carry = rem;
+                continue;
+            }
+        }
+
+        // Walk lines in chunk[..search_end]
+        let mut pos = 0usize;
+        while pos < search_end {
+            let le = find_line_end(&read_buf[..search_end], pos);
+            let line_end_with_nl = if le < search_end && read_buf[le] == b'\n' { le + 1 } else { le };
+            let line = &read_buf[pos..le];
+            let line_abs = abs_offset + pos;
+
+            let mut is_match = if need_spans && !cfg.invert_match {
+                cfg.matcher.find_all_in_line(line, scratch, &mut spans);
+                !spans.is_empty()
+            } else {
+                spans.clear();
+                cfg.matcher.is_match_line(line, scratch)
+            };
+
+            if cfg.invert_match {
+                is_match = !is_match;
+                spans.clear();
+            }
+
+            if is_match {
+                matched_lines += 1;
+                let mc = if spans.is_empty() { 1 } else { spans.len() };
+                total_matches += mc;
+
+                if cfg.quiet {
+                    stop_early.store(true, Ordering::Relaxed);
+                    stats.files_searched.fetch_add(1, Ordering::Relaxed);
+                    stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+
+                if cfg.files_with_matches {
+                    file_out.extend_from_slice(display_path);
+                    file_out.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                    reached_max = true;
+                    break;
+                }
+                if cfg.files_without_match {
+                    reached_max = true;
+                    break;
+                }
+
+                if !cfg.count_only && !cfg.count_matches {
+                    if !emitted_header {
+                        emitted_header = true;
+                        if cfg.out.json {
+                            emit_json_begin(&mut file_out, display_path);
+                        } else if cfg.out.heading && cfg.out.with_filename {
+                            emit_heading(&mut file_out, display_path, cfg.out.color);
+                        }
+                    }
+
+                    // Flush buffered before-context lines (zero-alloc circular ring)
+                    if bc_cap > 0 && ring_len > 0 {
+                        let first_ctx_ln = before_ring[ring_head].0;
+                        if last_printed_line > 0 && first_ctx_ln > last_printed_line + 1 && !cfg.out.json {
+                            file_out.extend_from_slice(b"--\n");
+                        }
+                        for r_i in 0..ring_len {
+                            let slot = (ring_head + r_i) % bc_cap;
+                            let cln = before_ring[slot].0;
+                            let cabs = before_ring[slot].1;
+                            if cln > last_printed_line {
+                                if cfg.out.json {
+                                    let mut with_nl = before_ring[slot].2.clone();
+                                    with_nl.push(b'\n');
+                                    emit_json_match(&mut file_out, display_path, &with_nl, cln, cabs, &[], true);
+                                } else {
+                                    let bo = if cfg.out.byte_offset { Some(cabs) } else { None };
+                                    emit_prefix(&mut file_out, display_path, cln, None, bo, b'-', &cfg.out);
+                                    file_out.extend_from_slice(&before_ring[slot].2);
+                                    file_out.push(b'\n');
+                                }
+                                last_printed_line = cln;
+                            }
+                        }
+                        ring_head = 0;
+                        ring_len = 0;
+                    } else if (cfg.before_context > 0 || cfg.after_context > 0)
+                        && last_printed_line > 0
+                        && line_num > last_printed_line + 1
+                        && !cfg.out.json
+                    {
+                        file_out.extend_from_slice(b"--\n");
+                    }
+
+                    // Emit the matching line
+                    if cfg.out.json {
+                        let mut with_nl = line.to_vec();
+                        with_nl.push(b'\n');
+                        emit_json_match(&mut file_out, display_path, &with_nl, line_num, line_abs, &spans, false);
+                    } else if let Some(ref repl) = cfg.out.replace {
+                        let replaced = apply_replace_line(&cfg.matcher, line, repl);
+                        let col = if cfg.out.column && !spans.is_empty() { Some(spans[0].0 + 1) } else { None };
+                        let bo = if cfg.out.byte_offset { Some(line_abs) } else { None };
+                        emit_prefix(&mut file_out, display_path, line_num, col, bo, b':', &cfg.out);
+                        file_out.extend_from_slice(&replaced);
+                        file_out.push(b'\n');
+                    } else if cfg.out.vimgrep {
+                        if spans.is_empty() {
+                            emit_prefix(&mut file_out, display_path, line_num, Some(1), None, b':', &cfg.out);
+                            file_out.extend_from_slice(line);
+                            file_out.push(b'\n');
+                        } else {
+                            for &(s, _) in &spans {
+                                emit_prefix(&mut file_out, display_path, line_num, Some(s + 1), None, b':', &cfg.out);
+                                file_out.extend_from_slice(line);
+                                file_out.push(b'\n');
+                            }
+                        }
+                    } else if cfg.out.only_matching {
+                        for &(s, e) in &spans {
+                            let col = if cfg.out.column { Some(s + 1) } else { None };
+                            let bo = if cfg.out.byte_offset { Some(line_abs + s) } else { None };
+                            emit_prefix(&mut file_out, display_path, line_num, col, bo, b':', &cfg.out);
+                            if cfg.out.color {
+                                emit_line_with_color(&mut file_out, &line[s..e], &[(0, e - s)], true);
+                            } else {
+                                file_out.extend_from_slice(&line[s..e]);
+                            }
+                            file_out.push(b'\n');
+                        }
+                    } else {
+                        let col = if cfg.out.column && !spans.is_empty() { Some(spans[0].0 + 1) } else { None };
+                        let bo = if cfg.out.byte_offset { Some(line_abs) } else { None };
+                        emit_prefix(&mut file_out, display_path, line_num, col, bo, b':', &cfg.out);
+                        if let Some(mc) = cfg.out.max_columns {
+                            if line.len() > mc {
+                                if cfg.out.max_columns_preview {
+                                    file_out.extend_from_slice(&line[..mc]);
+                                    file_out.extend_from_slice(b"... [Omitted long matching line]");
+                                } else {
+                                    file_out.extend_from_slice(b"[Omitted long matching line]");
+                                }
+                            } else {
+                                emit_line_with_color(&mut file_out, line, &spans, cfg.out.color);
+                            }
+                        } else {
+                            emit_line_with_color(&mut file_out, line, &spans, cfg.out.color);
+                        }
+                        file_out.push(b'\n');
+                    }
+
+                    last_printed_line = line_num;
+                    after_rem = cfg.after_context;
+                }
+
+                if let Some(mc) = cfg.max_count {
+                    if matched_lines >= mc {
+                        reached_max = true;
+                        break;
+                    }
+                }
+            } else if !cfg.count_only && !cfg.count_matches && !cfg.files_with_matches && !cfg.files_without_match {
+                if after_rem > 0 {
+                    if cfg.out.json {
+                        let mut with_nl = line.to_vec();
+                        with_nl.push(b'\n');
+                        emit_json_match(&mut file_out, display_path, &with_nl, line_num, line_abs, &[], true);
+                    } else {
+                        let bo = if cfg.out.byte_offset { Some(line_abs) } else { None };
+                        emit_prefix(&mut file_out, display_path, line_num, None, bo, b'-', &cfg.out);
+                        file_out.extend_from_slice(line);
+                        file_out.push(b'\n');
+                    }
+                    last_printed_line = line_num;
+                    after_rem -= 1;
+                } else if bc_cap > 0 {
+                    let slot = if ring_len < bc_cap {
+                        let s = (ring_head + ring_len) % bc_cap;
+                        ring_len += 1;
+                        s
+                    } else {
+                        let s = ring_head;
+                        ring_head = (ring_head + 1) % bc_cap;
+                        s
+                    };
+                    before_ring[slot].0 = line_num;
+                    before_ring[slot].1 = line_abs;
+                    before_ring[slot].2.clear();
+                    before_ring[slot].2.extend_from_slice(line);
+                }
+            }
+
+            line_num += 1;
+            pos = line_end_with_nl;
+        }
+
+        abs_offset += search_end;
+
+        if eof {
+            break;
+        }
+        let rem = total - search_end;
+        if rem > 0 {
+            read_buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+
+    stats.files_searched.fetch_add(1, Ordering::Relaxed);
+    stats.bytes_searched.fetch_add(bytes_searched, Ordering::Relaxed);
+    if matched_lines > 0 {
+        stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+        stats.matched_lines.fetch_add(matched_lines, Ordering::Relaxed);
+        stats.total_matches.fetch_add(total_matches, Ordering::Relaxed);
+    }
+
+    if cfg.files_without_match {
+        if matched_lines == 0 {
+            out_buf.extend_from_slice(display_path);
+            out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+            return true;
+        }
+        return false;
+    }
+
+    if cfg.count_only || cfg.count_matches {
+        let val = if cfg.count_matches { total_matches } else { matched_lines };
+        if val > 0 {
+            if cfg.out.with_filename {
+                out_buf.extend_from_slice(display_path);
+                out_buf.push(if cfg.out.null_sep { 0 } else { b':' });
+            }
+            push_usize(out_buf, val);
+            out_buf.push(b'\n');
+            return true;
+        }
+        return false;
+    }
+
+    if emitted_header && cfg.out.json {
+        emit_json_end(&mut file_out, display_path, bytes_searched, matched_lines, total_matches);
+    }
+
+    if !file_out.is_empty() {
+        let need_inter_file_sep = (cfg.before_context > 0 || cfg.after_context > 0)
+            && !cfg.out.json
+            && !cfg.out.heading;
+        if need_inter_file_sep {
+            let _g = out_lock.lock().unwrap();
+            if !out_buf.is_empty() {
+                write_all_stdout(out_buf);
+                out_buf.clear();
+            }
+            if stats.printed_context_file.swap(true, Ordering::Relaxed) {
+                write_all_stdout(b"--\n");
+            }
+            write_all_stdout(&file_out);
+        } else {
+            out_buf.extend_from_slice(&file_out);
+            if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                let _g = out_lock.lock().unwrap();
+                write_all_stdout(out_buf);
+                out_buf.clear();
+            }
+        }
+    }
+
+    matched_lines > 0
+}
+
+fn apply_replace_line(matcher: &Matcher, line: &[u8], template: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut pos = 0usize;
+    let len = line.len();
+    while pos <= len {
+        match matcher.find_captures_from(line, pos) {
+            None => {
+                out.extend_from_slice(&line[pos..]);
+                break;
+            }
+            Some(caps) => {
+                let (s, e) = match caps.get(0).and_then(|x| *x) {
+                    Some(pair) => pair,
+                    None => {
+                        out.extend_from_slice(&line[pos..]);
+                        break;
+                    }
+                };
+                out.extend_from_slice(&line[pos..s]);
+                matcher.expand_replacement(template, line, &caps, &mut out);
+                if e > s {
+                    pos = e;
+                } else {
+                    if e < len {
+                        out.push(line[e]);
+                        pos = e + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Multiline (-U/--multiline) whole-file search.
+fn search_fd_multiline(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+) -> bool {
+    let mut data = Vec::new();
+    let mut tmp = vec![0u8; 64 * 1024];
+    loop {
+        let n = linux::read(fd, &mut tmp);
+        if n <= 0 {
+            break;
+        }
+        if data.is_empty() && !cfg.search_binary && is_binary_chunk(&tmp[..n as usize]) {
+            return false;
+        }
+        data.extend_from_slice(&tmp[..n as usize]);
+    }
+    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        data.drain(..3);
+    }
+    stats.files_searched.fetch_add(1, Ordering::Relaxed);
+    stats.bytes_searched.fetch_add(data.len(), Ordering::Relaxed);
+
+    let mut spans = Vec::new();
+    cfg.matcher.find_all_in_line(&data, scratch, &mut spans);
+    if spans.is_empty() {
+        return false;
+    }
+    stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+    stats.total_matches.fetch_add(spans.len(), Ordering::Relaxed);
+    if cfg.quiet {
+        stop_early.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if cfg.files_with_matches {
+        out_buf.extend_from_slice(display_path);
+        out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+        return true;
+    }
+    if cfg.count_only || cfg.count_matches {
+        if cfg.out.with_filename {
+            out_buf.extend_from_slice(display_path);
+            out_buf.push(if cfg.out.null_sep { 0 } else { b':' });
+        }
+        push_usize(out_buf, spans.len());
+        out_buf.push(b'\n');
+        return true;
+    }
+
+    let mut line_num = 1usize;
+    let mut counted_to = 0usize;
+    let mut last_line_end = 0usize;
+    for &(s, e) in &spans {
+        let ls = find_line_start(&data, s);
+        let le = find_line_end(&data, if e > s { e - 1 } else { e });
+        if cfg.out.only_matching {
+            line_num += count_newlines(&data[counted_to..s]);
+            counted_to = s;
+            let bo = if cfg.out.byte_offset { Some(s) } else { None };
+            emit_prefix(out_buf, display_path, line_num, None, bo, b':', &cfg.out);
+            out_buf.extend_from_slice(&data[s..e]);
+            out_buf.push(b'\n');
+        } else {
+            if le < last_line_end {
+                continue;
+            }
+            line_num += count_newlines(&data[counted_to..ls]);
+            counted_to = ls;
+            let mut cur = ls;
+            let mut ln = line_num;
+            while cur <= le && cur < data.len() {
+                let seg_end = find_line_end(&data, cur);
+                let bo = if cfg.out.byte_offset { Some(cur) } else { None };
+                emit_prefix(out_buf, display_path, ln, None, bo, b':', &cfg.out);
+                out_buf.extend_from_slice(&data[cur..seg_end]);
+                out_buf.push(b'\n');
+                ln += 1;
+                if seg_end >= data.len() || seg_end >= le {
+                    break;
+                }
+                cur = seg_end + 1;
+            }
+            last_line_end = le + 1;
+        }
+    }
+    true
+}
+
+/// Parallelize a single huge file across N threads using pread64 on newline-aligned ranges!
+/// Supports -c, -n (single-pass!), -v (invert), -o (only-matching), literals, and Lazy DFA regexes!
+struct ChunkEmitResult {
+    out: Vec<u8>,
+    raw: Vec<u8>,
+    metas: Vec<(usize, usize, usize)>,
+    total_newlines: usize,
+}
+
+fn search_huge_file_parallel(
+    display_path: &[u8],
+    cpath: &[u8],
+    file_size: usize,
+    cfg: &Config,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    had_error: &AtomicBool,
+) -> bool {
+    let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+    if fd < 0 {
+        report_io_err(display_path, fd as isize);
+        had_error.store(true, Ordering::Relaxed);
+        return false;
+    }
+    let ufd = fd as u32;
+    let _ = linux::fadvise64(ufd, 0, 0, POSIX_FADV_SEQUENTIAL);
+
+    let mut head = [0u8; 8192];
+    let hn = linux::pread64(ufd, &mut head, 0);
+    if hn > 0 && !cfg.search_binary && is_binary_chunk(&head[..hn as usize]) {
+        unsafe { linux::close(ufd); }
+        return false;
+    }
+
+    let nthreads = if cfg.threads < 1 { 1 } else { cfg.threads };
+    let mut bounds: Vec<usize> = Vec::with_capacity(nthreads + 1);
+    bounds.push(0);
+    let mut probe = [0u8; 4096];
+    let mut t = 1usize;
+    while t < nthreads {
+        let mut off = (file_size * t) / nthreads;
+        while off < file_size {
+            let n = linux::pread64(ufd, &mut probe, off);
+            if n <= 0 {
+                off = file_size;
+                break;
+            }
+            let slice = &probe[..n as usize];
+            if let Some(rel) = memchr_byte(slice, b'\n') {
+                off += rel + 1;
+                break;
+            }
+            off += n as usize;
+        }
+        if off > *bounds.last().unwrap() {
+            bounds.push(off);
+        }
+        t += 1;
+    }
+    if *bounds.last().unwrap() < file_size {
+        bounds.push(file_size);
+    }
+
+    let num_chunks = bounds.len() - 1;
+    let total_count = AtomicUsize::new(0);
+    stats.files_searched.fetch_add(1, Ordering::Relaxed);
+    stats.bytes_searched.fetch_add(file_size, Ordering::Relaxed);
+
+    if cfg.count_only {
+        thread::scope(|s| {
+            let mut ci = 0usize;
+            while ci < num_chunks {
+                let start = bounds[ci];
+                let end = bounds[ci + 1];
+                let tc_ref = &total_count;
+                s.spawn(move || {
+                    let c = count_range_pread(ufd, start, end, &cfg.matcher, cfg.invert_match);
+                    tc_ref.fetch_add(c, Ordering::Relaxed);
+                });
+                ci += 1;
+            }
+        });
+        unsafe { linux::close(ufd); }
+        let c = total_count.load(Ordering::Relaxed);
+        if c > 0 {
+            let mut obuf = Vec::with_capacity(64);
+            if cfg.out.with_filename {
+                obuf.extend_from_slice(display_path);
+                obuf.push(if cfg.out.null_sep { 0 } else { b':' });
+            }
+            push_usize(&mut obuf, c);
+            obuf.push(b'\n');
+            let _g = out_lock.lock().unwrap();
+            write_all_stdout(&obuf);
+            return true;
+        }
+        return false;
+    }
+
+    // Single-pass parallel search & emit (even for -n line numbers!)
+    let results: Vec<Mutex<ChunkEmitResult>> = (0..num_chunks)
+        .map(|_| {
+            Mutex::new(ChunkEmitResult {
+                out: Vec::new(),
+                raw: Vec::new(),
+                metas: Vec::new(),
+                total_newlines: 0,
+            })
+        })
+        .collect();
+
+    thread::scope(|s| {
+        let mut ci = 0usize;
+        while ci < num_chunks {
+            let start = bounds[ci];
+            let end = bounds[ci + 1];
+            let is_last = ci + 1 == num_chunks;
+            let res_slot = &results[ci];
+            s.spawn(move || {
+                let r = emit_range_pread_single_pass(ufd, start, end, display_path, cfg, is_last);
+                *res_slot.lock().unwrap() = r;
+            });
+            ci += 1;
+        }
+    });
+
+    unsafe { linux::close(ufd); }
+
+    if cfg.out.line_number {
+        let mut start_lines: Vec<usize> = vec![1usize; num_chunks];
+        let mut acc = 1usize;
+        let mut total_hits = 0usize;
+        let mut ci = 0usize;
+        while ci < num_chunks {
+            let g = results[ci].lock().unwrap();
+            start_lines[ci] = acc;
+            acc += g.total_newlines;
+            total_hits += g.metas.len();
+            ci += 1;
+        }
+        if total_hits == 0 {
+            return false;
+        }
+        // Format line-numbered outputs (in parallel when many hits)
+        if total_hits > 1024 && num_chunks > 1 {
+            thread::scope(|s| {
+                let mut ci = 0usize;
+                while ci < num_chunks {
+                    let base_line = start_lines[ci];
+                    let slot = &results[ci];
+                    s.spawn(move || {
+                        let mut g = slot.lock().unwrap();
+                        if !g.metas.is_empty() {
+                            let est = g.raw.len() + g.metas.len() * (display_path.len() + 14);
+                            let mut ob = Vec::with_capacity(est);
+                            let sep = if cfg.out.null_sep { 0u8 } else { b':' };
+                            let wf = cfg.out.with_filename;
+                            for &(rel_line, roff, rlen) in &g.metas {
+                                if wf {
+                                    ob.extend_from_slice(display_path);
+                                    ob.push(sep);
+                                }
+                                push_usize(&mut ob, base_line + rel_line);
+                                ob.push(b':');
+                                ob.extend_from_slice(&g.raw[roff..roff + rlen]);
+                                ob.push(b'\n');
+                            }
+                            g.out = ob;
+                        }
+                    });
+                    ci += 1;
+                }
+            });
+            let _g = out_lock.lock().unwrap();
+            for slot in &results {
+                let g = slot.lock().unwrap();
+                if !g.out.is_empty() {
+                    write_all_stdout(&g.out);
+                }
+            }
+        } else {
+            let mut ob = Vec::with_capacity(total_hits * 128);
+            let sep = if cfg.out.null_sep { 0u8 } else { b':' };
+            let wf = cfg.out.with_filename;
+            let mut ci = 0usize;
+            while ci < num_chunks {
+                let g = results[ci].lock().unwrap();
+                let base_line = start_lines[ci];
+                for &(rel_line, roff, rlen) in &g.metas {
+                    if wf {
+                        ob.extend_from_slice(display_path);
+                        ob.push(sep);
+                    }
+                    push_usize(&mut ob, base_line + rel_line);
+                    ob.push(b':');
+                    ob.extend_from_slice(&g.raw[roff..roff + rlen]);
+                    ob.push(b'\n');
+                }
+                ci += 1;
+            }
+            let _g = out_lock.lock().unwrap();
+            write_all_stdout(&ob);
+        }
+        return true;
+    }
+
+    let mut any = false;
+    let _g = out_lock.lock().unwrap();
+    for slot in &results {
+        let g = slot.lock().unwrap();
+        if !g.out.is_empty() {
+            any = true;
+            write_all_stdout(&g.out);
+        }
+    }
+    any
+}
+
+#[inline]
+fn count_matching_lines_in_chunk(chunk: &[u8], matcher: &Matcher, scratch: &mut NfaScratch) -> usize {
+    let search_end = chunk.len();
+    if let Some(pre) = matcher.buffer_literal_prefilter() {
+        fast_count_matching_lines(chunk, pre, matcher.is_exact_literal, matcher, scratch)
+    } else if let Some(multi) = matcher.buffer_multi_prefilter() {
+        let is_exact = matcher.is_multi_literal;
+        let mut count = 0usize;
+        let mut pos = 0usize;
+        while pos < search_end {
+            match multi.find(&chunk[pos..]) {
+                None => break,
+                Some((rs, _)) => {
+                    let hit = pos + rs;
+                    let le = find_line_end(chunk, hit);
+                    if is_exact {
+                        count += 1;
+                    } else {
+                        let ls = find_line_start(chunk, hit);
+                        if matcher.is_match_line(&chunk[ls..le], scratch) {
+                            count += 1;
+                        }
+                    }
+                    pos = if le < search_end { le + 1 } else { search_end };
+                }
+            }
+        }
+        count
+    } else if let Some(c) = matcher.dfa_count_matching_lines(chunk, scratch) {
+        c
+    } else {
+        let mut count = 0usize;
+        let mut pos = 0usize;
+        while pos < search_end {
+            let le = find_line_end(chunk, pos);
+            if matcher.is_match_line(&chunk[pos..le], scratch) {
+                count += 1;
+            }
+            pos = if le < search_end { le + 1 } else { search_end };
+        }
+        count
+    }
+}
+
+fn count_range_pread(fd: u32, start: usize, end: usize, matcher: &Matcher, invert_match: bool) -> usize {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut check_bom = start == 0;
+    let mut scratch = NfaScratch::new(matcher.prog.len());
+    let mut off = start;
+    let mut carry = 0usize;
+    let mut count = 0usize;
+
+    while off < end || carry > 0 {
+        if carry == buf.len() {
+            let grown = buf.len() * 2;
+            buf.resize(grown, 0);
+        }
+        let rem_file = end - off;
+        let want = if rem_file < buf.len() - carry { rem_file } else { buf.len() - carry };
+        let nread = if want > 0 {
+            let n = linux::pread64(fd, &mut buf[carry..carry + want], off);
+            if n <= 0 { 0 } else { n as usize }
+        } else {
+            0
+        };
+        off += nread;
+        let mut total = carry + nread;
+        if total == 0 {
+            break;
+        }
+        let eof = off >= end || nread == 0;
+        if check_bom && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if check_bom {
+            total = strip_leading_utf8_bom(&mut buf, total);
+            check_bom = false;
+            if total == 0 {
+                break;
+            }
+        }
+        let search_end = if eof {
+            total
+        } else {
+            let mut lnl = total;
+            while lnl > 0 && buf[lnl - 1] != b'\n' {
+                lnl -= 1;
+            }
+            if lnl == 0 {
+                // Line longer than the current buffer: grow and keep reading.
+                if buf.len() == total {
+                    let grown = buf.len() * 2;
+                    buf.resize(grown, 0);
+                }
+                carry = total;
+                continue;
+            } else { lnl }
+        };
+        let chunk = &buf[..search_end];
+        let matched = count_matching_lines_in_chunk(chunk, matcher, &mut scratch);
+        if invert_match {
+            let mut total_lines = count_newlines(chunk);
+            if eof && search_end > 0 && chunk[search_end - 1] != b'\n' {
+                total_lines += 1;
+            }
+            count += total_lines - matched;
+        } else {
+            count += matched;
+        }
+        if eof {
+            break;
+        }
+        let rem = total - search_end;
+        if rem > 0 {
+            buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+    count
+}
+
+#[inline]
+fn record_emit_item(
+    item: &[u8],
+    rel_line: usize,
+    display_path: &[u8],
+    with_filename: bool,
+    with_line_number: bool,
+    null_sep: bool,
+    out: &mut Vec<u8>,
+    raw: &mut Vec<u8>,
+    metas: &mut Vec<(usize, usize, usize)>,
+) {
+    if with_line_number {
+        let roff = raw.len();
+        raw.extend_from_slice(item);
+        metas.push((rel_line, roff, item.len()));
+    } else {
+        if with_filename {
+            out.extend_from_slice(display_path);
+            out.push(if null_sep { 0 } else { b':' });
+        }
+        out.extend_from_slice(item);
+        out.push(b'\n');
+    }
+}
+
+fn emit_range_pread_single_pass(
+    fd: u32,
+    start: usize,
+    end: usize,
+    display_path: &[u8],
+    cfg: &Config,
+    is_last_chunk: bool,
+) -> ChunkEmitResult {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut check_bom = start == 0;
+    let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let mut raw = Vec::new();
+    let mut metas: Vec<(usize, usize, usize)> = Vec::new();
+    let mut off = start;
+    let mut carry = 0usize;
+    let mut rel_line_base = 0usize;
+    let need_nl = cfg.out.line_number;
+    let wf = cfg.out.with_filename;
+    let nsep = cfg.out.null_sep;
+    let only_m = cfg.out.only_matching;
+    let invert = cfg.invert_match;
+
+    while off < end || carry > 0 {
+        if carry == buf.len() {
+            let grown = buf.len() * 2;
+            buf.resize(grown, 0);
+        }
+        let rem_file = end - off;
+        let want = if rem_file < buf.len() - carry { rem_file } else { buf.len() - carry };
+        let nread = if want > 0 {
+            let n = linux::pread64(fd, &mut buf[carry..carry + want], off);
+            if n <= 0 { 0 } else { n as usize }
+        } else {
+            0
+        };
+        off += nread;
+        let mut total = carry + nread;
+        if total == 0 {
+            break;
+        }
+        let eof = off >= end || nread == 0;
+        if check_bom && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if check_bom {
+            total = strip_leading_utf8_bom(&mut buf, total);
+            check_bom = false;
+            if total == 0 {
+                break;
+            }
+        }
+        let search_end = if eof {
+            total
+        } else {
+            let mut lnl = total;
+            while lnl > 0 && buf[lnl - 1] != b'\n' {
+                lnl -= 1;
+            }
+            if lnl == 0 {
+                // Line longer than the current buffer: grow and keep reading.
+                if buf.len() == total {
+                    let grown = buf.len() * 2;
+                    buf.resize(grown, 0);
+                }
+                carry = total;
+                continue;
+            } else { lnl }
+        };
+        let chunk = &buf[..search_end];
+        let mut counted_to = 0usize;
+        let mut cur_rel_line = rel_line_base;
+
+        if invert {
+            // Invert match (-v): emit every line that does NOT match (Note: -v -o emits nothing like rg)
+            if !only_m {
+                let mut pos = 0usize;
+                while pos < search_end {
+                    let le = find_line_end(chunk, pos);
+                    if !cfg.matcher.is_match_line(&chunk[pos..le], &mut scratch) {
+                        record_emit_item(&chunk[pos..le], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                    }
+                    cur_rel_line += 1;
+                    pos = if le < search_end { le + 1 } else { search_end };
+                }
+                counted_to = search_end;
+                rel_line_base = cur_rel_line;
+            } else {
+                if need_nl && !is_last_chunk {
+                    rel_line_base += count_newlines(chunk);
+                }
+                counted_to = search_end;
+            }
+        } else if only_m {
+            // Only-matching (-o): use prefilter to skip non-matching lines at 30+ GB/s!
+            if let Some(pre) = cfg.matcher.buffer_literal_prefilter() {
+                let mut pos = 0usize;
+                while pos < search_end {
+                    match pre.find(&chunk[pos..]) {
+                        None => break,
+                        Some(rel) => {
+                            let hit = pos + rel;
+                            let ls = find_line_start(chunk, hit);
+                            let le = find_line_end(chunk, hit);
+                            cfg.matcher.find_all_in_line(&chunk[ls..le], &mut scratch, &mut spans);
+                            if !spans.is_empty() {
+                                if need_nl {
+                                    cur_rel_line += count_newlines(&chunk[counted_to..ls]);
+                                    counted_to = ls;
+                                }
+                                for &(ms, me) in &spans {
+                                    record_emit_item(&chunk[ls + ms..ls + me], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                                }
+                            }
+                            pos = if le < search_end { le + 1 } else { search_end };
+                        }
+                    }
+                }
+            } else if let Some(multi) = cfg.matcher.buffer_multi_prefilter() {
+                let mut pos = 0usize;
+                while pos < search_end {
+                    match multi.find(&chunk[pos..]) {
+                        None => break,
+                        Some((rs, _)) => {
+                            let hit = pos + rs;
+                            let ls = find_line_start(chunk, hit);
+                            let le = find_line_end(chunk, hit);
+                            cfg.matcher.find_all_in_line(&chunk[ls..le], &mut scratch, &mut spans);
+                            if !spans.is_empty() {
+                                if need_nl {
+                                    cur_rel_line += count_newlines(&chunk[counted_to..ls]);
+                                    counted_to = ls;
+                                }
+                                for &(ms, me) in &spans {
+                                    record_emit_item(&chunk[ls + ms..ls + me], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                                }
+                            }
+                            pos = if le < search_end { le + 1 } else { search_end };
+                        }
+                    }
+                }
+            } else {
+                let mut pos = 0usize;
+                while pos < search_end {
+                    let le = find_line_end(chunk, pos);
+                    cfg.matcher.find_all_in_line(&chunk[pos..le], &mut scratch, &mut spans);
+                    if !spans.is_empty() {
+                        for &(ms, me) in &spans {
+                            record_emit_item(&chunk[pos + ms..pos + me], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                        }
+                    }
+                    cur_rel_line += 1;
+                    pos = if le < search_end { le + 1 } else { search_end };
+                }
+                counted_to = search_end;
+                rel_line_base = cur_rel_line;
+            }
+            if need_nl && counted_to < search_end {
+                cur_rel_line += count_newlines(&chunk[counted_to..search_end]);
+                rel_line_base = cur_rel_line;
+            }
+        } else if let Some(pre) = cfg.matcher.buffer_literal_prefilter() {
+            let is_exact = cfg.matcher.is_exact_literal;
+            let is_prefix = cfg.matcher.prefix_literal;
+            let anch_start = cfg.matcher.prefix_anchored_start;
+            let lead_wb = cfg.matcher.prefix_lead_wb;
+            let mut pos = 0usize;
+            while pos < search_end {
+                match pre.find(&chunk[pos..]) {
+                    None => break,
+                    Some(rel) => {
+                        let hit = pos + rel;
+                        let ls = find_line_start(chunk, hit);
+                        let le = find_line_end(chunk, hit);
+                        let ok = if is_exact {
+                            true
+                        } else if is_prefix {
+                            if anch_start {
+                                hit == ls && cfg.matcher.nfa_match_at_start(&chunk[hit..le], &mut scratch)
+                            } else if lead_wb {
+                                let prev_w = hit > ls && is_word_byte(chunk[hit - 1]);
+                                is_word_byte(chunk[hit]) != prev_w && cfg.matcher.nfa_match_at_start(&chunk[hit..le], &mut scratch)
+                            } else {
+                                cfg.matcher.nfa_match_at_start(&chunk[hit..le], &mut scratch)
+                            }
+                        } else {
+                            cfg.matcher.nfa_match_line(&chunk[ls..le], &mut scratch)
+                        };
+                        if ok {
+                            if need_nl {
+                                cur_rel_line += count_newlines(&chunk[counted_to..ls]);
+                                counted_to = ls;
+                            }
+                            record_emit_item(&chunk[ls..le], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                            pos = if le < search_end { le + 1 } else { search_end };
+                        } else if is_prefix && !anch_start {
+                            pos = hit + 1;
+                        } else {
+                            pos = if le < search_end { le + 1 } else { search_end };
+                        }
+                    }
+                }
+            }
+            if need_nl && counted_to < search_end {
+                cur_rel_line += count_newlines(&chunk[counted_to..search_end]);
+                rel_line_base = cur_rel_line;
+            }
+        } else if let Some(multi) = cfg.matcher.buffer_multi_prefilter() {
+            let is_exact = cfg.matcher.is_multi_literal;
+            let mut pos = 0usize;
+            while pos < search_end {
+                match multi.find(&chunk[pos..]) {
+                    None => break,
+                    Some((rs, _)) => {
+                        let hit = pos + rs;
+                        let ls = find_line_start(chunk, hit);
+                        let le = find_line_end(chunk, hit);
+                        if is_exact || cfg.matcher.is_match_line(&chunk[ls..le], &mut scratch) {
+                            if need_nl {
+                                cur_rel_line += count_newlines(&chunk[counted_to..ls]);
+                                counted_to = ls;
+                            }
+                            record_emit_item(&chunk[ls..le], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                        }
+                        pos = if le < search_end { le + 1 } else { search_end };
+                    }
+                }
+            }
+            if need_nl && counted_to < search_end {
+                cur_rel_line += count_newlines(&chunk[counted_to..search_end]);
+                rel_line_base = cur_rel_line;
+            }
+        } else {
+            let mut pos = 0usize;
+            while pos < search_end {
+                let le = find_line_end(chunk, pos);
+                if cfg.matcher.is_match_line(&chunk[pos..le], &mut scratch) {
+                    record_emit_item(&chunk[pos..le], cur_rel_line, display_path, wf, need_nl, nsep, &mut out, &mut raw, &mut metas);
+                }
+                cur_rel_line += 1;
+                pos = if le < search_end { le + 1 } else { search_end };
+            }
+            rel_line_base = cur_rel_line;
+        }
+
+        if eof {
+            break;
+        }
+        let rem = total - search_end;
+        if rem > 0 {
+            buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+
+    ChunkEmitResult {
+        out,
+        raw,
+        metas,
+        total_newlines: if need_nl && !is_last_chunk { rel_line_base } else { 0 },
+    }
+}
+
+fn search_fd_explicit(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+) -> bool {
+    if cfg.search_binary {
+        return search_fd(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early);
+    }
+    // Peek first 8 KiB for NUL byte; if binary, check if pattern matches and print rg-compatible notice
+    let mut head = [0u8; 8192];
+    let hn = linux::pread64(fd, &mut head, 0);
+    if hn > 0 {
+        let slice = &head[..hn as usize];
+        if let Some(nul_off) = memchr_byte(slice, 0) {
+            // Check if any match exists in the binary file
+            let mut tmp_cfg = cfg.clone();
+            tmp_cfg.search_binary = true;
+            tmp_cfg.quiet = true;
+            let mut dummy_out = Vec::new();
+            let dummy_stop = AtomicBool::new(false);
+            let dummy_stats = RunStats::new();
+            let has_match = search_fd(fd, display_path, &tmp_cfg, read_buf, &mut dummy_out, scratch, out_lock, &dummy_stats, &dummy_stop);
+            if has_match {
+                if !cfg.quiet && !cfg.count_only && !cfg.files_with_matches {
+                    let msg = format!("binary file matches (found \"\\0\" byte around offset {})\n", nul_off);
+                    if cfg.out.with_filename {
+                        out_buf.extend_from_slice(display_path);
+                        out_buf.push(b':');
+                    }
+                    out_buf.extend_from_slice(msg.as_bytes());
+                } else if cfg.files_with_matches {
+                    out_buf.extend_from_slice(display_path);
+                    out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+    search_fd(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early)
+}
+
+fn search_fd_fast_multi(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    multi: &crate::search::MultiLiteralSearcher,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    short_read_is_eof: bool,
+) -> bool {
+    let is_exact = cfg.matcher.is_multi_literal;
+    let mut carry = 0usize;
+    let mut first_chunk = true;
+    let mut line_num = 1usize;
+    let mut match_count = 0usize;
+    let mut total_lines = 0usize;
+    let mut bytes_searched = 0usize;
+    let mut any_match = false;
+
+    loop {
+        if carry == read_buf.len() {
+            let new_len = read_buf.len() * 2;
+            read_buf.resize(new_len, 0);
+        }
+        let cap = read_buf.len();
+        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        if n < 0 { break; }
+        let nread = n as usize;
+        let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
+        let mut total = carry + nread;
+        if total == 0 { break; }
+        if first_chunk && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if first_chunk {
+            total = strip_leading_utf8_bom(read_buf, total);
+            if total == 0 {
+                break;
+            }
+        }
+
+        let mut pre_hit_pos: Option<usize> = None;
+        if first_chunk {
+            first_chunk = false;
+            if !cfg.search_binary {
+                if eof && !cfg.invert_match && !cfg.stats {
+                    match multi.find(&read_buf[..total]) {
+                        None => return false,
+                        Some((rs, _)) => {
+                            if is_binary_chunk(&read_buf[..total]) {
+                                return false;
+                            }
+                            pre_hit_pos = Some(rs);
+                        }
+                    }
+                } else if is_binary_chunk(&read_buf[..total]) {
+                    return false;
+                }
+            }
+        }
+
+        let search_end = if eof {
+            total
+        } else {
+            let mut last_nl = total;
+            while last_nl > 0 && read_buf[last_nl - 1] != b'\n' {
+                last_nl -= 1;
+            }
+            if last_nl == 0 {
+                carry = total;
+                continue;
+            }
+            last_nl
+        };
+
+        let chunk = &read_buf[..search_end];
+
+        if cfg.quiet {
+            if is_exact {
+                if multi.find(chunk).is_some() {
+                    stop_early.store(true, Ordering::Relaxed);
+                    return true;
+                }
+            } else {
+                let mut pos = 0usize;
+                while pos < search_end {
+                    match multi.find(&chunk[pos..]) {
+                        None => break,
+                        Some((rs, _)) => {
+                            let hit = pos + rs;
+                            let ls = find_line_start(chunk, hit);
+                            let le = find_line_end(chunk, hit);
+                            if cfg.matcher.is_match_line(&chunk[ls..le], scratch) {
+                                stop_early.store(true, Ordering::Relaxed);
+                                return true;
+                            }
+                            pos = if le < search_end { le + 1 } else { search_end };
+                        }
+                    }
+                }
+            }
+        } else if cfg.files_with_matches {
+            if is_exact {
+                if multi.find(chunk).is_some() {
+                    out_buf.extend_from_slice(display_path);
+                    out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                    return true;
+                }
+            } else {
+                let mut pos = 0usize;
+                while pos < search_end {
+                    match multi.find(&chunk[pos..]) {
+                        None => break,
+                        Some((rs, _)) => {
+                            let hit = pos + rs;
+                            let ls = find_line_start(chunk, hit);
+                            let le = find_line_end(chunk, hit);
+                            if cfg.matcher.is_match_line(&chunk[ls..le], scratch) {
+                                out_buf.extend_from_slice(display_path);
+                                out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                                return true;
+                            }
+                            pos = if le < search_end { le + 1 } else { search_end };
+                        }
+                    }
+                }
+            }
+        } else if cfg.count_only {
+            bytes_searched += search_end;
+            if cfg.invert_match {
+                total_lines += count_newlines(chunk);
+                if eof && search_end > 0 && chunk[search_end - 1] != b'\n' {
+                    total_lines += 1;
+                }
+            }
+            let mut pos = pre_hit_pos.unwrap_or(0);
+            let mut first_use = pre_hit_pos.is_some();
+            while pos < search_end {
+                let hit = if first_use {
+                    first_use = false;
+                    pos
+                } else {
+                    match multi.find(&chunk[pos..]) {
+                        None => break,
+                        Some((rs, _)) => pos + rs,
+                    }
+                };
+                let le = find_line_end(chunk, hit);
+                if is_exact {
+                    match_count += 1;
+                } else {
+                    let ls = find_line_start(chunk, hit);
+                    if cfg.matcher.is_match_line(&chunk[ls..le], scratch) {
+                        match_count += 1;
+                    }
+                }
+                pos = if le < search_end { le + 1 } else { search_end };
+            }
+        } else {
+            let mut pos = pre_hit_pos.unwrap_or(0);
+            let mut first_use = pre_hit_pos.is_some();
+            let mut counted_to = 0usize;
+            let mut m = 0usize;
+            while pos < search_end {
+                let hit = if first_use {
+                    first_use = false;
+                    pos
+                } else {
+                    match multi.find(&chunk[pos..]) {
+                        None => break,
+                        Some((rs, _)) => pos + rs,
+                    }
+                };
+                let ls = find_line_start(chunk, hit);
+                let le = find_line_end(chunk, hit);
+                if is_exact || cfg.matcher.is_match_line(&chunk[ls..le], scratch) {
+                    if cfg.out.line_number {
+                        line_num += count_newlines(&chunk[counted_to..ls]);
+                        counted_to = ls;
+                    }
+                    if cfg.out.with_filename {
+                        out_buf.extend_from_slice(display_path);
+                        out_buf.push(if cfg.out.null_sep { 0 } else { b':' });
+                    }
+                    if cfg.out.line_number {
+                        push_usize(out_buf, line_num);
+                        out_buf.push(b':');
+                    }
+                    if cfg.out.column {
+                        let col = if is_exact {
+                            (hit - ls) + 1
+                        } else {
+                            let mut tmp_spans: Vec<(usize, usize)> = Vec::new();
+                            cfg.matcher.find_all_in_line(&chunk[ls..le], scratch, &mut tmp_spans);
+                            if !tmp_spans.is_empty() { tmp_spans[0].0 + 1 } else { (hit - ls) + 1 }
+                        };
+                        push_usize(out_buf, col);
+                        out_buf.push(b':');
+                    }
+                    out_buf.extend_from_slice(&chunk[ls..le]);
+                    out_buf.push(b'\n');
+                    m += 1;
+                }
+                pos = if le < search_end { le + 1 } else { search_end };
+            }
+            if cfg.out.line_number && counted_to < search_end {
+                line_num += count_newlines(&chunk[counted_to..search_end]);
+            }
+            if m > 0 {
+                any_match = true;
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(out_buf);
+                    out_buf.clear();
+                }
+            }
+        }
+
+        if eof { break; }
+        let rem = total - search_end;
+        if rem > 0 {
+            read_buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+
+    if cfg.count_only {
+        let final_count = if cfg.invert_match {
+            if total_lines >= match_count { total_lines - match_count } else { 0 }
+        } else {
+            match_count
+        };
+        if cfg.stats {
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            stats.bytes_searched.fetch_add(bytes_searched, Ordering::Relaxed);
+            if final_count > 0 {
+                stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+                stats.matched_lines.fetch_add(final_count, Ordering::Relaxed);
+                stats.total_matches.fetch_add(final_count, Ordering::Relaxed);
+            }
+        }
+        if final_count > 0 {
+            if cfg.out.with_filename {
+                out_buf.extend_from_slice(display_path);
+                out_buf.push(if cfg.out.null_sep { 0 } else { b':' });
+            }
+            push_usize(out_buf, final_count);
+            out_buf.push(b'\n');
+            return true;
+        }
+        return false;
+    }
+    any_match
+}
+
+/// Fast prefilter-jumping --json searcher with pre-escaped path and lazy binary check.
+fn search_fd_fast_json(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    short_read_is_eof: bool,
+) -> bool {
+    let lit_pre = cfg.matcher.buffer_literal_prefilter();
+    let multi_pre = cfg.matcher.buffer_multi_prefilter();
+    let mut carry = 0usize;
+    let mut first_chunk = true;
+    let mut line_num = 1usize;
+    let mut abs_offset = 0usize;
+    let mut matched_lines = 0usize;
+    let mut total_matches = 0usize;
+    let mut bytes_searched = 0usize;
+    let mut emitted_begin = false;
+    let mut path_json: Vec<u8> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+
+    loop {
+        if stop_early.load(Ordering::Relaxed) {
+            break;
+        }
+        if carry == read_buf.len() {
+            let new_len = read_buf.len() * 2;
+            read_buf.resize(new_len, 0);
+        }
+        let cap = read_buf.len();
+        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        if n < 0 { break; }
+        let nread = n as usize;
+        let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
+        let mut total = carry + nread;
+        if total == 0 { break; }
+        if first_chunk && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if first_chunk {
+            total = strip_leading_utf8_bom(read_buf, total);
+            if total == 0 {
+                break;
+            }
+        }
+
+        let mut pre_hit: Option<usize> = None;
+        if first_chunk {
+            first_chunk = false;
+            if !cfg.search_binary {
+                if eof {
+                    let hit = if let Some(p) = lit_pre {
+                        p.find(&read_buf[..total])
+                    } else if let Some(m) = multi_pre {
+                        m.find(&read_buf[..total]).map(|(s, _)| s)
+                    } else {
+                        None
+                    };
+                    match hit {
+                        None => {
+                            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+                            stats.bytes_searched.fetch_add(total, Ordering::Relaxed);
+                            return false;
+                        }
+                        Some(h) => {
+                            if is_binary_chunk(&read_buf[..total]) {
+                                return false;
+                            }
+                            pre_hit = Some(h);
+                        }
+                    }
+                } else if is_binary_chunk(&read_buf[..total]) {
+                    return false;
+                }
+            }
+        }
+
+        let search_end = if eof {
+            total
+        } else {
+            let mut last_nl = total;
+            while last_nl > 0 && read_buf[last_nl - 1] != b'\n' {
+                last_nl -= 1;
+            }
+            if last_nl == 0 {
+                carry = total;
+                continue;
+            }
+            last_nl
+        };
+
+        let chunk = &read_buf[..search_end];
+        bytes_searched += search_end;
+
+        let mut pos = pre_hit.unwrap_or(0);
+        let mut first_use = pre_hit.is_some();
+        let mut counted_to = 0usize;
+
+        while pos < search_end {
+            let hit = if first_use {
+                first_use = false;
+                pos
+            } else if let Some(p) = lit_pre {
+                match p.find(&chunk[pos..]) {
+                    None => break,
+                    Some(r) => pos + r,
+                }
+            } else if let Some(m) = multi_pre {
+                match m.find(&chunk[pos..]) {
+                    None => break,
+                    Some((r, _)) => pos + r,
+                }
+            } else {
+                break;
+            };
+
+            let ls = find_line_start(chunk, hit);
+            let le = find_line_end(chunk, hit);
+            let mut line_no_cr = &chunk[ls..le];
+            if !line_no_cr.is_empty() && line_no_cr[line_no_cr.len() - 1] == b'\r' {
+                line_no_cr = &line_no_cr[..line_no_cr.len() - 1];
+            }
+
+            spans.clear();
+            cfg.matcher.find_all_in_line(line_no_cr, scratch, &mut spans);
+            if !spans.is_empty() {
+                line_num += count_newlines(&chunk[counted_to..ls]);
+                counted_to = ls;
+
+                if !emitted_begin {
+                    emitted_begin = true;
+                    path_json.reserve(display_path.len() + 4);
+                    push_json_bytes(&mut path_json, display_path);
+                    emit_json_begin_preescaped(out_buf, &path_json);
+                }
+
+                let line_with_nl = if le < search_end && chunk[le] == b'\n' {
+                    &chunk[ls..le + 1]
+                } else {
+                    &chunk[ls..le]
+                };
+                emit_json_match_preescaped(
+                    out_buf,
+                    &path_json,
+                    line_with_nl,
+                    line_num,
+                    abs_offset + ls,
+                    &spans,
+                    false,
+                );
+                matched_lines += 1;
+                total_matches += spans.len();
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(out_buf);
+                    out_buf.clear();
+                }
+            }
+            pos = if le < search_end { le + 1 } else { search_end };
+        }
+
+        if counted_to < search_end {
+            line_num += count_newlines(&chunk[counted_to..search_end]);
+        }
+        abs_offset += search_end;
+
+        if eof { break; }
+        let rem = total - search_end;
+        if rem > 0 {
+            read_buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+
+    stats.files_searched.fetch_add(1, Ordering::Relaxed);
+    stats.bytes_searched.fetch_add(bytes_searched, Ordering::Relaxed);
+    if emitted_begin {
+        emit_json_end_preescaped(out_buf, &path_json, bytes_searched, matched_lines, total_matches);
+        stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+        stats.matched_lines.fetch_add(matched_lines, Ordering::Relaxed);
+        stats.total_matches.fetch_add(total_matches, Ordering::Relaxed);
+        if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+            let _g = out_lock.lock().unwrap();
+            write_all_stdout(out_buf);
+            out_buf.clear();
+        }
+        return true;
+    }
+    false
+}
+
+/// Fast Lazy-DFA buffer-level line counter for no-literal regex -c queries on directory files.
+fn search_fd_fast_dfa_count(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    short_read_is_eof: bool,
+) -> bool {
+    let mut carry = 0usize;
+    let mut first_chunk = true;
+    let mut match_count = 0usize;
+    let mut total_lines = 0usize;
+
+    loop {
+        if carry == read_buf.len() {
+            let new_len = read_buf.len() * 2;
+            read_buf.resize(new_len, 0);
+        }
+        let cap = read_buf.len();
+        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        if n < 0 { break; }
+        let nread = n as usize;
+        let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
+        let mut total = carry + nread;
+        if total == 0 { break; }
+        if first_chunk && total < 3 && !eof {
+            carry = total;
+            continue;
+        }
+        if first_chunk {
+            total = strip_leading_utf8_bom(read_buf, total);
+            if total == 0 {
+                break;
+            }
+        }
+
+        if first_chunk {
+            first_chunk = false;
+            if !cfg.search_binary && is_binary_chunk(&read_buf[..total]) {
+                return false;
+            }
+        }
+
+        let search_end = if eof {
+            total
+        } else {
+            let mut last_nl = total;
+            while last_nl > 0 && read_buf[last_nl - 1] != b'\n' {
+                last_nl -= 1;
+            }
+            if last_nl == 0 {
+                carry = total;
+                continue;
+            }
+            last_nl
+        };
+
+        let chunk = &read_buf[..search_end];
+        if cfg.invert_match {
+            total_lines += count_newlines(chunk);
+            if eof && search_end > 0 && chunk[search_end - 1] != b'\n' {
+                total_lines += 1;
+            }
+        }
+        if let Some(c) = cfg.matcher.dfa_count_matching_lines(chunk, scratch) {
+            match_count += c;
+        } else {
+            let mut pos = 0usize;
+            while pos < search_end {
+                let le = find_line_end(chunk, pos);
+                let mut lslice = &chunk[pos..le];
+                if !lslice.is_empty() && lslice[lslice.len() - 1] == b'\r' {
+                    lslice = &lslice[..lslice.len() - 1];
+                }
+                if cfg.matcher.is_match_line(lslice, scratch) {
+                    match_count += 1;
+                }
+                pos = if le < search_end { le + 1 } else { search_end };
+            }
+        }
+
+        if eof { break; }
+        let rem = total - search_end;
+        if rem > 0 {
+            read_buf.copy_within(search_end..total, 0);
+        }
+        carry = rem;
+    }
+
+    let final_count = if cfg.invert_match {
+        if total_lines >= match_count { total_lines - match_count } else { 0 }
+    } else {
+        match_count
+    };
+    if final_count > 0 {
+        if cfg.out.with_filename {
+            out_buf.extend_from_slice(display_path);
+            out_buf.push(if cfg.out.null_sep { 0 } else { b':' });
+        }
+        push_usize(out_buf, final_count);
+        out_buf.push(b'\n');
+        return true;
+    }
+    false
+}

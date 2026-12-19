@@ -1,0 +1,645 @@
+hyperfine 2.0.0: fang 0.1.0 vs ripgrep 16.0.0
+==============================================
+Date: 2026-12-19
+Machine: Intel(R) Xeon(R) Processor, 8 vCPU (KVM), 15 GiB RAM, Debian GNU/Linux 13 (trixie), kernel 6.12.115+, ext4 on virtio disk
+fang: 0.1.0 (rattle), static-pie, 940,704 bytes. rg: ripgrep 16.0.0 (rev 669cb4c755), 5,220,648 bytes.
+Linux tree: shallow clone of torvalds/linux at a7074f67f842, 97,399 tracked files, 2.1G. cwd = linux checkout, path '.'.
+Single file: corpus.txt, 157,306,046 bytes, sha256 a6489cd66702a35fe6ac723b684016e63ca6d0b20856018166e371e0c63fdac6.
+  Rebuilt from the recipe in 2026-12-19-burntsushi-bench.txt (original file was no longer on disk):
+  Project Gutenberg 1661-0.txt (607,504 bytes, UTF-8 BOM), then text files from linux/Documentation,
+  microsoft/vscode (efda38e70c05), golang/go (203c30e5a71d), BurntSushi/ripgrep (3e85c6c148fd) and linux source,
+  skipping files with NUL in the first 8 KiB, truncated to 157,306,046 bytes. Longest line 357,743 bytes.
+Warm: --warmup 3 --runs 7. Cold: --runs 5, --prepare evicts the corpus from the page cache (posix_fadvise DONTNEED).
+hyperfine prints means; the tables in BENCHMARKS.md use medians computed from the exported per-run times.
+
+######## torvalds/linux, warm cache ########
+### case 0
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg PM_RESUME .' -n fang 'fang PM_RESUME .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    149.9 ms  ±     3.0 ms     146.3 ms  …   153.9 ms
+  Memory        13.3 MiB ±     0.5 MiB     12.6 MiB …    13.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     94.5 ms  ±    11.3 ms      85.5 ms  …   111.7 ms           -37.0%  (1.6x faster)
+  Memory         4.2 MiB ±     0.1 MiB      4.0 MiB …     4.3 MiB          -68.7%  (3.2x less)
+ 
+
+### case 1
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n PM_RESUME .' -n fang 'fang -n PM_RESUME .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    149.4 ms  ±     3.6 ms     145.0 ms  …   156.6 ms
+  Memory        13.1 MiB ±     0.2 MiB     12.8 MiB …    13.4 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     89.0 ms  ±     1.8 ms      87.1 ms  …    91.6 ms           -40.4%  (1.7x faster)
+  Memory         4.2 MiB ±     0.1 MiB      4.0 MiB …     4.4 MiB          -68.1%  (3.1x less)
+ 
+
+### case 2
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -i PM_RESUME .' -n fang 'fang -n -i PM_RESUME .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    164.2 ms  ±     2.1 ms     161.8 ms  …   168.3 ms
+  Memory        13.6 MiB ±     0.4 MiB     13.0 MiB …    14.0 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     97.5 ms  ±     1.0 ms      96.2 ms  …    99.2 ms           -40.6%  (1.7x faster)
+  Memory         4.2 MiB ±     0.1 MiB      4.0 MiB …     4.4 MiB          -68.7%  (3.2x less)
+ 
+
+### case 3
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n '[A-Z]+_RESUME' .' -n fang 'fang -n '[A-Z]+_RESUME' .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    158.1 ms  ±    15.0 ms     148.9 ms  …   191.8 ms
+  Memory        13.3 MiB ±     0.3 MiB     13.0 MiB …    13.6 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     93.3 ms  ±     7.3 ms      87.8 ms  …   109.5 ms           -41.0%  (1.7x faster)
+  Memory         4.4 MiB ±     0.1 MiB      4.3 MiB …     4.5 MiB          -66.6%  (3.0x less)
+ 
+
+### case 4
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -w PM_RESUME .' -n fang 'fang -n -w PM_RESUME .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    153.6 ms  ±     5.5 ms     149.0 ms  …   165.4 ms
+  Memory        13.4 MiB ±     0.5 MiB     12.8 MiB …    14.1 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     90.3 ms  ±     2.9 ms      87.9 ms  …    94.7 ms           -41.2%  (1.7x faster)
+  Memory         4.3 MiB ±     0.1 MiB      4.2 MiB …     4.5 MiB          -68.2%  (3.1x less)
+ 
+
+### case 5
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -w '[A-Z]+_SUSPEND' .' -n fang 'fang -n -w '[A-Z]+_SUSPEND' .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    153.1 ms  ±     2.7 ms     148.7 ms  …   156.2 ms
+  Memory        13.4 MiB ±     0.1 MiB     13.2 MiB …    13.6 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    100.1 ms  ±    12.7 ms      88.3 ms  …   121.2 ms           -34.6%  (1.5x faster)
+  Memory         4.3 MiB ±     0.1 MiB      4.1 MiB …     4.4 MiB          -67.9%  (3.1x less)
+ 
+
+### case 6
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -uuu -tc -n -w '[A-Z]+_SUSPEND' .' -n fang 'fang -uuu -tc -n -w '[A-Z]+_SUSPEND' .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    115.6 ms  ±     3.6 ms     111.1 ms  …   119.9 ms
+  Memory        10.5 MiB ±     0.2 MiB     10.1 MiB …    10.8 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     87.3 ms  ±     3.4 ms      80.0 ms  …    89.6 ms           -24.5%
+  Memory         3.2 MiB ±     0.0 MiB      3.2 MiB …     3.2 MiB          -69.6%  (3.3x less)
+ 
+
+### case 7
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .' -n fang 'fang -n 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    166.4 ms  ±     3.0 ms     162.9 ms  …   171.6 ms
+  Memory        13.2 MiB ±     0.4 MiB     12.8 MiB …    13.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    122.4 ms  ±     4.4 ms     116.2 ms  …   130.5 ms           -26.4%
+  Memory         4.2 MiB ±     0.2 MiB      4.0 MiB …     4.6 MiB          -67.9%  (3.1x less)
+ 
+
+### case 8
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -i 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .' -n fang 'fang -n -i 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    191.8 ms  ±     1.4 ms     190.9 ms  …   194.8 ms
+  Memory        13.4 MiB ±     0.2 MiB     13.0 MiB …    13.6 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    145.3 ms  ±    24.8 ms     128.4 ms  …   197.7 ms           -24.3%
+  Memory         4.3 MiB ±     0.1 MiB      4.2 MiB …     4.4 MiB          -68.1%  (3.1x less)
+ 
+
+### case 9
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg --files .' -n fang 'fang --files .'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     41.2 ms  ±     1.1 ms      40.1 ms  …    42.7 ms
+  Memory        12.6 MiB ±     0.2 MiB     12.1 MiB …    12.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     16.2 ms  ±     0.4 ms      15.8 ms  …    17.0 ms           -60.6%  (2.5x faster)
+  Memory         4.7 MiB ±     0.1 MiB      4.5 MiB …     4.9 MiB          -62.4%  (2.7x less)
+ 
+
+######## torvalds/linux, cold cache ########
+### case 0
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg PM_RESUME .' -n fang 'fang PM_RESUME .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.018 s   ±   0.015 s      1.003 s   …   1.042 s
+  Memory        12.7 MiB ±     0.2 MiB     12.4 MiB …    13.1 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.962 s   ±   0.016 s      0.943 s   …   0.982 s             -5.5%
+  Memory         4.3 MiB ±     0.1 MiB      4.2 MiB …     4.5 MiB          -66.0%  (2.9x less)
+ 
+
+### case 1
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n PM_RESUME .' -n fang 'fang -n PM_RESUME .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.017 s   ±   0.015 s      1.001 s   …   1.034 s
+  Memory        12.8 MiB ±     0.1 MiB     12.7 MiB …    13.0 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.967 s   ±   0.008 s      0.958 s   …   0.977 s             -4.9%
+  Memory         4.3 MiB ±     0.1 MiB      4.2 MiB …     4.4 MiB          -66.7%  (3.0x less)
+ 
+
+### case 2
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n -i PM_RESUME .' -n fang 'fang -n -i PM_RESUME .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.024 s   ±   0.022 s      0.998 s   …   1.051 s
+  Memory        13.2 MiB ±     0.3 MiB     12.7 MiB …    13.6 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.957 s   ±   0.002 s      0.955 s   …   0.959 s             -6.5%
+  Memory         4.3 MiB ±     0.1 MiB      4.2 MiB …     4.5 MiB          -67.4%  (3.1x less)
+ 
+
+### case 3
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n '[A-Z]+_RESUME' .' -n fang 'fang -n '[A-Z]+_RESUME' .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.011 s   ±   0.026 s      0.993 s   …   1.056 s
+  Memory        12.9 MiB ±     0.4 MiB     12.3 MiB …    13.4 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.952 s   ±   0.011 s      0.934 s   …   0.964 s             -5.9%
+  Memory         4.7 MiB ±     0.1 MiB      4.5 MiB …     4.8 MiB          -63.8%  (2.8x less)
+ 
+
+### case 4
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n -w PM_RESUME .' -n fang 'fang -n -w PM_RESUME .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.006 s   ±   0.011 s      0.993 s   …   1.022 s
+  Memory        13.1 MiB ±     0.2 MiB     12.9 MiB …    13.2 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.950 s   ±   0.013 s      0.933 s   …   0.968 s             -5.5%
+  Memory         4.4 MiB ±     0.1 MiB      4.3 MiB …     4.5 MiB          -66.7%  (3.0x less)
+ 
+
+### case 5
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n -w '[A-Z]+_SUSPEND' .' -n fang 'fang -n -w '[A-Z]+_SUSPEND' .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.001 s   ±   0.003 s      0.998 s   …   1.005 s
+  Memory        12.8 MiB ±     0.3 MiB     12.5 MiB …    13.1 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.947 s   ±   0.016 s      0.929 s   …   0.970 s             -5.4%
+  Memory         4.4 MiB ±     0.2 MiB      4.2 MiB …     4.5 MiB          -65.9%  (2.9x less)
+ 
+
+### case 6
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -uuu -tc -n -w '[A-Z]+_SUSPEND' .' -n fang 'fang -uuu -tc -n -w '[A-Z]+_SUSPEND' .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    836.0 ms  ±    15.0 ms     824.6 ms  …   862.2 ms
+  Memory        10.0 MiB ±     0.2 MiB      9.8 MiB …    10.2 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    781.9 ms  ±     4.5 ms     776.0 ms  …   786.1 ms            -6.5%
+  Memory         3.2 MiB ±     0.0 MiB      3.2 MiB …     3.2 MiB          -68.1%  (3.1x less)
+ 
+
+### case 7
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .' -n fang 'fang -n 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.006 s   ±   0.006 s      0.996 s   …   1.013 s
+  Memory        13.1 MiB ±     0.4 MiB     12.8 MiB …    13.6 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.953 s   ±   0.012 s      0.939 s   …   0.971 s             -5.3%
+  Memory         4.5 MiB ±     0.1 MiB      4.4 MiB …     4.7 MiB          -65.5%  (2.9x less)
+ 
+
+### case 8
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg -n -i 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .' -n fang 'fang -n -i 'ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT' .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.045 s   ±   0.031 s      1.003 s   …   1.078 s
+  Memory        13.3 MiB ±     0.1 MiB     13.2 MiB …    13.4 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.958 s   ±   0.014 s      0.938 s   …   0.974 s             -8.3%
+  Memory         4.5 MiB ±     0.1 MiB      4.4 MiB …     4.5 MiB          -66.3%  (3.0x less)
+ 
+
+### case 9
+$ hyperfine --runs 5 --prepare python3 ../evict_tree.py . -n rg 'rg --files .' -n fang 'fang --files .'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     43.1 ms  ±     0.9 ms      42.1 ms  …    44.0 ms
+  Memory        12.5 MiB ±     0.3 MiB     12.2 MiB …    13.0 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     19.5 ms  ±     0.5 ms      19.0 ms  …    20.1 ms           -54.7%  (2.2x faster)
+  Memory         4.7 MiB ±     0.1 MiB      4.7 MiB …     4.8 MiB          -62.2%  (2.6x less)
+ 
+
+######## single file corpus.txt, warm cache ########
+### case 0
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg 'Sherlock Holmes' corpus.txt' -n fang 'fang 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     31.9 ms  ±     0.3 ms      31.6 ms  …    32.4 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      3.8 ms  ±     0.5 ms       3.5 ms  …     4.9 ms           -88.0%  (8.3x faster)
+  Memory         3.2 MiB ±     0.0 MiB      3.2 MiB …     3.2 MiB          -98.0%  (49.1x less)
+ 
+
+### case 1
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n 'Sherlock Holmes' corpus.txt' -n fang 'fang -n 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     33.4 ms  ±     1.4 ms      32.0 ms  …    35.7 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      4.0 ms  ±     0.2 ms       3.9 ms  …     4.4 ms           -87.9%  (8.3x faster)
+  Memory         3.2 MiB ±     0.1 MiB      3.1 MiB …     3.4 MiB          -97.9%  (48.4x less)
+ 
+
+### case 2
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -i 'Sherlock Holmes' corpus.txt' -n fang 'fang -i 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     39.6 ms  ±     0.5 ms      38.7 ms  …    40.2 ms
+  Memory       155.1 MiB ±     0.0 MiB    155.1 MiB …   155.1 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      4.4 ms  ±     0.9 ms       4.0 ms  …     6.5 ms           -88.9%  (9.0x faster)
+  Memory         3.2 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (48.4x less)
+ 
+
+### case 3
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -i 'Sherlock Holmes' corpus.txt' -n fang 'fang -n -i 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     46.8 ms  ±     0.7 ms      46.2 ms  …    48.1 ms
+  Memory       155.1 MiB ±     0.0 MiB    155.1 MiB …   155.1 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      6.9 ms  ±     0.6 ms       6.3 ms  …     8.0 ms           -85.3%  (6.8x faster)
+  Memory         3.1 MiB ±     0.1 MiB      3.1 MiB …     3.3 MiB          -98.0%  (49.4x less)
+ 
+
+### case 4
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -w 'Sherlock Holmes' corpus.txt' -n fang 'fang -n -w 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     34.0 ms  ±     1.0 ms      33.0 ms  …    35.8 ms
+  Memory       155.0 MiB ±     0.0 MiB    155.0 MiB …   155.0 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      4.0 ms  ±     0.2 ms       3.9 ms  …     4.4 ms           -88.1%  (8.4x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.2 MiB …     3.4 MiB          -97.9%  (47.6x less)
+ 
+
+### case 5
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt' -n fang 'fang -n 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     43.7 ms  ±     0.5 ms      43.1 ms  …    44.3 ms
+  Memory       155.0 MiB ±     0.0 MiB    155.0 MiB …   155.0 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      7.0 ms  ±     1.2 ms       6.2 ms  …     9.7 ms           -84.1%  (6.3x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (47.7x less)
+ 
+  Warning: The first benchmarking run for this command was significantly slower than the rest (9.7 ms). This could be caused by (filesystem) caches that were not filled until after the first run. You are already using the '--warmup' option which helps to fill these caches before the actual benchmark. You can either try to increase the warmup count further or re-run this benchmark on a quiet system in case it was a random outlier. Alternatively, consider using the '--prepare' option to clear the caches before each timing run.
+ 
+
+### case 6
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt' -n fang 'fang 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     41.1 ms  ±     0.3 ms      40.9 ms  …    41.6 ms
+  Memory       155.0 MiB ±     0.0 MiB    155.0 MiB …   155.0 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      6.6 ms  ±     0.8 ms       6.0 ms  …     8.0 ms           -83.9%  (6.2x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.2 MiB …     3.4 MiB          -97.9%  (47.3x less)
+ 
+
+### case 7
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n -i 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt' -n fang 'fang -n -i 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     89.2 ms  ±     0.9 ms      88.1 ms  …    90.4 ms
+  Memory       155.4 MiB ±     0.0 MiB    155.4 MiB …   155.4 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      7.7 ms  ±     1.0 ms       7.2 ms  …    10.0 ms           -91.4%  (11.6x faster)
+  Memory         3.2 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (47.9x less)
+ 
+
+### case 8
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n '\w+\s+Holmes\s+\w+' corpus.txt' -n fang 'fang -n '\w+\s+Holmes\s+\w+' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     38.1 ms  ±     0.2 ms      37.8 ms  …    38.3 ms
+  Memory       155.8 MiB ±     0.0 MiB    155.8 MiB …   155.8 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      4.9 ms  ±     1.1 ms       4.1 ms  …     7.2 ms           -87.3%  (7.9x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.1 MiB …     3.4 MiB          -97.9%  (47.7x less)
+ 
+
+### case 9
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -n '\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}' corpus.txt' -n fang 'fang -n '\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    348.0 ms  ±     1.3 ms     346.5 ms  …   350.2 ms
+  Memory       160.9 MiB ±     0.0 MiB    160.9 MiB …   160.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    105.5 ms  ±    19.0 ms      93.4 ms  …   146.5 ms           -69.7%  (3.3x faster)
+  Memory         3.5 MiB ±     0.1 MiB      3.4 MiB …     3.7 MiB          -97.8%  (45.6x less)
+ 
+
+### case 10
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -w 'Sherlock [A-Z]\w+' corpus.txt' -n fang 'fang -w 'Sherlock [A-Z]\w+' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     37.9 ms  ±     0.6 ms      37.3 ms  …    38.7 ms
+  Memory       155.4 MiB ±     0.0 MiB    155.4 MiB …   155.4 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      5.1 ms  ±     0.7 ms       4.7 ms  …     6.6 ms           -86.4%  (7.4x faster)
+  Memory         3.1 MiB ±     0.1 MiB      3.1 MiB …     3.3 MiB          -98.0%  (49.5x less)
+ 
+
+### case 11
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg -w '[A-Z]\w+ Sherlock [A-Z]\w+' corpus.txt' -n fang 'fang -w '[A-Z]\w+ Sherlock [A-Z]\w+' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     35.8 ms  ±     0.5 ms      35.2 ms  …    36.7 ms
+  Memory       155.7 MiB ±     0.0 MiB    155.7 MiB …   155.7 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      4.4 ms  ±     0.5 ms       4.1 ms  …     5.6 ms           -87.7%  (8.2x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.2 MiB …     3.4 MiB          -97.9%  (47.8x less)
+ 
+
+### case 12
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg '[A-Za-z]{30}' corpus.txt' -n fang 'fang '[A-Za-z]{30}' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    330.9 ms  ±     3.8 ms     327.1 ms  …   336.7 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    101.3 ms  ±     4.3 ms      96.8 ms  …   109.3 ms           -69.4%  (3.3x faster)
+  Memory        10.5 MiB ±     0.2 MiB     10.3 MiB …    10.8 MiB          -93.2%  (14.8x less)
+ 
+
+### case 13
+$ hyperfine --warmup 3 --runs 7 -n rg 'rg 'the' corpus.txt' -n fang 'fang 'the' corpus.txt'
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     87.8 ms  ±     9.7 ms      83.8 ms  …   109.9 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     21.8 ms  ±     2.3 ms      20.5 ms  …    27.0 ms           -75.2%  (4.0x faster)
+  Memory        30.8 MiB ±     0.1 MiB     30.7 MiB …    30.9 MiB          -80.1%  (5.0x less)
+ 
+  Warning: The first benchmarking run for this command was significantly slower than the rest (27.0 ms). This could be caused by (filesystem) caches that were not filled until after the first run. You are already using the '--warmup' option which helps to fill these caches before the actual benchmark. You can either try to increase the warmup count further or re-run this benchmark on a quiet system in case it was a random outlier. Alternatively, consider using the '--prepare' option to clear the caches before each timing run.
+ 
+
+######## single file corpus.txt, cold cache ########
+### case 0
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg 'Sherlock Holmes' corpus.txt' -n fang 'fang 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     83.7 ms  ±     2.8 ms      79.6 ms  …    86.6 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     53.5 ms  ±     3.2 ms      51.0 ms  …    58.6 ms           -36.1%  (1.6x faster)
+  Memory         3.2 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (48.7x less)
+ 
+
+### case 1
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n 'Sherlock Holmes' corpus.txt' -n fang 'fang -n 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     85.7 ms  ±     7.1 ms      81.2 ms  …    98.2 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     54.9 ms  ±     7.4 ms      48.3 ms  …    67.1 ms           -35.9%  (1.6x faster)
+  Memory         3.2 MiB ±     0.0 MiB      3.2 MiB …     3.2 MiB          -98.0%  (48.9x less)
+ 
+
+### case 2
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -i 'Sherlock Holmes' corpus.txt' -n fang 'fang -i 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     89.5 ms  ±     8.3 ms      79.9 ms  …   100.9 ms
+  Memory       155.1 MiB ±     0.0 MiB    155.1 MiB …   155.1 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     63.0 ms  ±     1.1 ms      61.8 ms  …    64.3 ms           -29.6%
+  Memory         3.2 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (47.9x less)
+ 
+
+### case 3
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n -i 'Sherlock Holmes' corpus.txt' -n fang 'fang -n -i 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     93.8 ms  ±     9.5 ms      85.2 ms  …   107.8 ms
+  Memory       155.1 MiB ±     0.0 MiB    155.1 MiB …   155.1 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     58.9 ms  ±     6.6 ms      52.9 ms  …    69.8 ms           -37.2%  (1.6x faster)
+  Memory         3.2 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (48.3x less)
+ 
+
+### case 4
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n -w 'Sherlock Holmes' corpus.txt' -n fang 'fang -n -w 'Sherlock Holmes' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     97.5 ms  ±    18.4 ms      77.7 ms  …   121.4 ms
+  Memory       155.0 MiB ±     0.0 MiB    155.0 MiB …   155.0 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     53.4 ms  ±     6.4 ms      46.5 ms  …    61.5 ms           -45.2%  (1.8x faster)
+  Memory         3.4 MiB ±     0.0 MiB      3.3 MiB …     3.4 MiB          -97.8%  (46.2x less)
+ 
+
+### case 5
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt' -n fang 'fang -n 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     98.1 ms  ±    12.1 ms      88.6 ms  …   118.8 ms
+  Memory       155.0 MiB ±     0.0 MiB    155.0 MiB …   155.0 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     63.8 ms  ±     6.4 ms      54.0 ms  …    69.0 ms           -35.0%  (1.5x faster)
+  Memory         3.3 MiB ±     0.0 MiB      3.2 MiB …     3.3 MiB          -97.9%  (47.6x less)
+ 
+
+### case 6
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt' -n fang 'fang 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     85.0 ms  ±     3.4 ms      82.1 ms  …    89.9 ms
+  Memory       155.0 MiB ±     0.0 MiB    155.0 MiB …   155.0 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     66.8 ms  ±     4.5 ms      59.9 ms  …    71.2 ms           -21.4%
+  Memory         3.3 MiB ±     0.0 MiB      3.3 MiB …     3.3 MiB          -97.9%  (47.1x less)
+ 
+
+### case 7
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n -i 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt' -n fang 'fang -n -i 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    132.1 ms  ±    12.5 ms     121.7 ms  …   153.0 ms
+  Memory       155.4 MiB ±     0.0 MiB    155.4 MiB …   155.4 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     56.8 ms  ±     1.5 ms      54.5 ms  …    58.5 ms           -57.0%  (2.3x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.2 MiB …     3.4 MiB          -97.9%  (47.7x less)
+ 
+
+### case 8
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n '\w+\s+Holmes\s+\w+' corpus.txt' -n fang 'fang -n '\w+\s+Holmes\s+\w+' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     91.3 ms  ±     8.4 ms      84.5 ms  …   105.7 ms
+  Memory       155.8 MiB ±     0.0 MiB    155.8 MiB …   155.8 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     61.8 ms  ±     7.1 ms      55.1 ms  …    72.6 ms           -32.3%  (1.5x faster)
+  Memory         3.3 MiB ±     0.1 MiB      3.2 MiB …     3.4 MiB          -97.9%  (47.9x less)
+ 
+
+### case 9
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -n '\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}' corpus.txt' -n fang 'fang -n '\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    391.7 ms  ±     4.1 ms     387.1 ms  …   397.4 ms
+  Memory       160.9 MiB ±     0.1 MiB    160.8 MiB …   160.9 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    120.8 ms  ±    10.4 ms     115.3 ms  …   139.4 ms           -69.2%  (3.2x faster)
+  Memory         3.6 MiB ±     0.3 MiB      3.4 MiB …     4.0 MiB          -97.8%  (44.7x less)
+ 
+
+### case 10
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -w 'Sherlock [A-Z]\w+' corpus.txt' -n fang 'fang -w 'Sherlock [A-Z]\w+' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     78.9 ms  ±     8.5 ms      67.8 ms  …    90.0 ms
+  Memory       155.4 MiB ±     0.0 MiB    155.4 MiB …   155.4 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     56.1 ms  ±     2.6 ms      52.3 ms  …    59.7 ms           -28.9%
+  Memory         3.2 MiB ±     0.1 MiB      3.2 MiB …     3.3 MiB          -97.9%  (48.1x less)
+ 
+
+### case 11
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg -w '[A-Z]\w+ Sherlock [A-Z]\w+' corpus.txt' -n fang 'fang -w '[A-Z]\w+ Sherlock [A-Z]\w+' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     89.7 ms  ±    13.6 ms      73.7 ms  …   105.8 ms
+  Memory       155.6 MiB ±     0.1 MiB    155.5 MiB …   155.7 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     57.3 ms  ±     5.4 ms      51.1 ms  …    65.6 ms           -36.2%  (1.6x faster)
+  Memory         3.3 MiB ±     0.0 MiB      3.2 MiB …     3.3 MiB          -97.9%  (47.7x less)
+ 
+
+### case 12
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg '[A-Za-z]{30}' corpus.txt' -n fang 'fang '[A-Za-z]{30}' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    371.3 ms  ±     8.8 ms     359.7 ms  …   380.2 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    126.5 ms  ±     7.8 ms     120.2 ms  …   138.6 ms           -65.9%  (2.9x faster)
+  Memory        10.4 MiB ±     0.1 MiB     10.2 MiB …    10.4 MiB          -93.3%  (14.9x less)
+ 
+
+### case 13
+$ hyperfine --runs 5 --prepare python3 evict_file.py corpus.txt -n rg 'rg 'the' corpus.txt' -n fang 'fang 'the' corpus.txt'
+Benchmark 1: rg (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    127.6 ms  ±     9.8 ms     116.1 ms  …   138.7 ms
+  Memory       154.9 MiB ±     0.0 MiB    154.9 MiB …   154.9 MiB
+ 
+Benchmark 2: fang (5 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     62.6 ms  ±     2.9 ms      59.3 ms  …    66.2 ms           -50.9%  (2.0x faster)
+  Memory        31.4 MiB ±     0.3 MiB     31.0 MiB …    31.7 MiB          -79.7%  (4.9x less)
+ 

@@ -1,0 +1,308 @@
+// fang - ripgrep-compatible output formatters (standard, color, heading, vimgrep, --json, --stats)
+#![dialect(Rust)]
+
+use crate::search::push_usize;
+
+const ANSI_RESET: &[u8] = b"\x1b[0m";
+const ANSI_PATH: &[u8] = b"\x1b[35m";
+const ANSI_LINE: &[u8] = b"\x1b[32m";
+const ANSI_MATCH: &[u8] = b"\x1b[1;31m";
+
+#[derive(Clone)]
+pub struct OutputOpts {
+    pub with_filename: bool,
+    pub line_number: bool,
+    pub column: bool,
+    pub byte_offset: bool,
+    pub only_matching: bool,
+    pub vimgrep: bool,
+    pub json: bool,
+    pub color: bool,
+    pub heading: bool,
+    pub null_sep: bool,
+    pub replace: Option<Vec<u8>>,
+    pub max_columns: Option<usize>,
+    pub max_columns_preview: bool,
+}
+
+const JSON_ESC: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'"' as usize] = 1;
+    t[b'\\' as usize] = 1;
+    t
+};
+
+#[inline]
+pub fn push_json_bytes(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'"');
+    let len = s.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = s[i];
+        if JSON_ESC[b as usize] != 0 {
+            if i > start {
+                out.extend_from_slice(&s[start..i]);
+            }
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                c => {
+                    out.extend_from_slice(b"\\u00");
+                    let hi = c >> 4;
+                    let lo = c & 0x0f;
+                    out.push(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+                    out.push(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < len {
+        out.extend_from_slice(&s[start..len]);
+    }
+    out.push(b'"');
+}
+
+pub fn emit_json_begin_preescaped(out: &mut Vec<u8>, path_json: &[u8]) {
+    out.extend_from_slice(b"{\"type\":\"begin\",\"data\":{\"path\":{\"text\":");
+    out.extend_from_slice(path_json);
+    out.extend_from_slice(b"}}}\n");
+}
+
+pub fn emit_json_match_preescaped(
+    out: &mut Vec<u8>,
+    path_json: &[u8],
+    line_with_nl: &[u8],
+    line_num: usize,
+    abs_offset: usize,
+    spans: &[(usize, usize)],
+    is_context: bool,
+) {
+    if is_context {
+        out.extend_from_slice(b"{\"type\":\"context\",\"data\":{\"path\":{\"text\":");
+    } else {
+        out.extend_from_slice(b"{\"type\":\"match\",\"data\":{\"path\":{\"text\":");
+    }
+    out.extend_from_slice(path_json);
+    out.extend_from_slice(b"},\"lines\":{\"text\":");
+    push_json_bytes(out, line_with_nl);
+    out.extend_from_slice(b"},\"line_number\":");
+    push_usize(out, line_num);
+    out.extend_from_slice(b",\"absolute_offset\":");
+    push_usize(out, abs_offset);
+    out.extend_from_slice(b",\"submatches\":[");
+    for (idx, &(s, e)) in spans.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"match\":{\"text\":");
+        let end_clamped = if e <= line_with_nl.len() { e } else { line_with_nl.len() };
+        let start_clamped = if s <= end_clamped { s } else { end_clamped };
+        push_json_bytes(out, &line_with_nl[start_clamped..end_clamped]);
+        out.extend_from_slice(b"},\"start\":");
+        push_usize(out, s);
+        out.extend_from_slice(b",\"end\":");
+        push_usize(out, e);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}}\n");
+}
+
+pub fn emit_json_end_preescaped(
+    out: &mut Vec<u8>,
+    path_json: &[u8],
+    bytes_searched: usize,
+    matched_lines: usize,
+    matches: usize,
+) {
+    out.extend_from_slice(b"{\"type\":\"end\",\"data\":{\"path\":{\"text\":");
+    out.extend_from_slice(path_json);
+    out.extend_from_slice(b"},\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":");
+    push_usize(out, if matched_lines > 0 { 1 } else { 0 });
+    out.extend_from_slice(b",\"bytes_searched\":");
+    push_usize(out, bytes_searched);
+    out.extend_from_slice(b",\"bytes_printed\":0,\"matched_lines\":");
+    push_usize(out, matched_lines);
+    out.extend_from_slice(b",\"matches\":");
+    push_usize(out, matches);
+    out.extend_from_slice(b"}}}\n");
+}
+
+pub fn emit_json_begin(out: &mut Vec<u8>, path: &[u8]) {
+    out.extend_from_slice(b"{\"type\":\"begin\",\"data\":{\"path\":{\"text\":");
+    push_json_bytes(out, path);
+    out.extend_from_slice(b"}}}\n");
+}
+
+pub fn emit_json_match(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    line_with_nl: &[u8],
+    line_num: usize,
+    abs_offset: usize,
+    spans: &[(usize, usize)],
+    is_context: bool,
+) {
+    if is_context {
+        out.extend_from_slice(b"{\"type\":\"context\",\"data\":{\"path\":{\"text\":");
+    } else {
+        out.extend_from_slice(b"{\"type\":\"match\",\"data\":{\"path\":{\"text\":");
+    }
+    push_json_bytes(out, path);
+    out.extend_from_slice(b"},\"lines\":{\"text\":");
+    push_json_bytes(out, line_with_nl);
+    out.extend_from_slice(b"},\"line_number\":");
+    push_usize(out, line_num);
+    out.extend_from_slice(b",\"absolute_offset\":");
+    push_usize(out, abs_offset);
+    out.extend_from_slice(b",\"submatches\":[");
+    for (idx, &(s, e)) in spans.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"match\":{\"text\":");
+        let end_clamped = if e <= line_with_nl.len() { e } else { line_with_nl.len() };
+        let start_clamped = if s <= end_clamped { s } else { end_clamped };
+        push_json_bytes(out, &line_with_nl[start_clamped..end_clamped]);
+        out.extend_from_slice(b"},\"start\":");
+        push_usize(out, s);
+        out.extend_from_slice(b",\"end\":");
+        push_usize(out, e);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}}\n");
+}
+
+pub fn emit_json_end(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    bytes_searched: usize,
+    matched_lines: usize,
+    matches: usize,
+) {
+    out.extend_from_slice(b"{\"type\":\"end\",\"data\":{\"path\":{\"text\":");
+    push_json_bytes(out, path);
+    out.extend_from_slice(b"},\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":");
+    push_usize(out, if matched_lines > 0 { 1 } else { 0 });
+    out.extend_from_slice(b",\"bytes_searched\":");
+    push_usize(out, bytes_searched);
+    out.extend_from_slice(b",\"bytes_printed\":0,\"matched_lines\":");
+    push_usize(out, matched_lines);
+    out.extend_from_slice(b",\"matches\":");
+    push_usize(out, matches);
+    out.extend_from_slice(b"}}}\n");
+}
+
+pub fn emit_json_summary(
+    out: &mut Vec<u8>,
+    searches: usize,
+    searches_with_match: usize,
+    bytes_searched: usize,
+    matched_lines: usize,
+    matches: usize,
+    elapsed_nanos: u64,
+) {
+    let secs = (elapsed_nanos / 1_000_000_000) as usize;
+    let nanos = (elapsed_nanos % 1_000_000_000) as usize;
+    out.extend_from_slice(b"{\"type\":\"summary\",\"data\":{\"elapsed_total\":{\"secs\":");
+    push_usize(out, secs);
+    out.extend_from_slice(b",\"nanos\":");
+    push_usize(out, nanos);
+    out.extend_from_slice(b"},\"stats\":{\"elapsed\":{\"secs\":");
+    push_usize(out, secs);
+    out.extend_from_slice(b",\"nanos\":");
+    push_usize(out, nanos);
+    out.extend_from_slice(b"},\"searches\":");
+    push_usize(out, searches);
+    out.extend_from_slice(b",\"searches_with_match\":");
+    push_usize(out, searches_with_match);
+    out.extend_from_slice(b",\"bytes_searched\":");
+    push_usize(out, bytes_searched);
+    out.extend_from_slice(b",\"matched_lines\":");
+    push_usize(out, matched_lines);
+    out.extend_from_slice(b",\"matches\":");
+    push_usize(out, matches);
+    out.extend_from_slice(b"}}}\n");
+}
+
+pub fn emit_heading(out: &mut Vec<u8>, path: &[u8], color: bool) {
+    if color {
+        out.extend_from_slice(ANSI_PATH);
+        out.extend_from_slice(path);
+        out.extend_from_slice(ANSI_RESET);
+    } else {
+        out.extend_from_slice(path);
+    }
+    out.push(b'\n');
+}
+
+pub fn emit_prefix(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    line_num: usize,
+    col_1based: Option<usize>,
+    byte_off: Option<usize>,
+    sep: u8,
+    opts: &OutputOpts,
+) {
+    if opts.with_filename && !opts.heading {
+        if opts.color {
+            out.extend_from_slice(ANSI_PATH);
+            out.extend_from_slice(path);
+            out.extend_from_slice(ANSI_RESET);
+        } else {
+            out.extend_from_slice(path);
+        }
+        out.push(if opts.null_sep { 0 } else { sep });
+    }
+    if opts.line_number {
+        if opts.color {
+            out.extend_from_slice(ANSI_LINE);
+            push_usize(out, line_num);
+            out.extend_from_slice(ANSI_RESET);
+        } else {
+            push_usize(out, line_num);
+        }
+        out.push(sep);
+    }
+    if let Some(c) = col_1based {
+        push_usize(out, c);
+        out.push(sep);
+    }
+    if let Some(b) = byte_off {
+        push_usize(out, b);
+        out.push(sep);
+    }
+}
+
+pub fn emit_line_with_color(out: &mut Vec<u8>, line: &[u8], spans: &[(usize, usize)], color: bool) {
+    if !color || spans.is_empty() {
+        out.extend_from_slice(line);
+        return;
+    }
+    let mut prev = 0usize;
+    for &(s, e) in spans {
+        if s >= prev && e <= line.len() && s <= e {
+            out.extend_from_slice(&line[prev..s]);
+            out.extend_from_slice(ANSI_MATCH);
+            out.extend_from_slice(&line[s..e]);
+            out.extend_from_slice(ANSI_RESET);
+            prev = e;
+        }
+    }
+    if prev < line.len() {
+        out.extend_from_slice(&line[prev..]);
+    }
+}

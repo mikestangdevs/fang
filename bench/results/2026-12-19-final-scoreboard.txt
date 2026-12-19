@@ -1,0 +1,17 @@
+Benchmark (verified 1:1)                   |    Out |    rg med |  fang med |   vs rg |  rg RSS | fang RSS
+----------------------------------------------------------------------------------------------------------
+B1: 512M -j1 -F -c ULTRA_RARE              |     1L |  117.81ms |  109.12ms |   1.08x | 516.1MB |    1.2MB
+B1: 512M -j1 -F -c ERROR                   |     1L |  124.18ms |  115.41ms |   1.08x | 516.1MB |    1.2MB
+B2: 512M -j1 -F -c 4x -e                   |     1L |  155.83ms |  131.86ms |   1.18x | 516.2MB |    1.4MB
+B2: 512M MT -F -c 4x -e                    |     1L |  156.51ms |   27.42ms |   5.71x | 516.2MB |    2.8MB
+B3: 59k tree --files (ignore)              | 57854L |   55.46ms |   13.98ms |   3.97x |   9.7MB |    4.1MB
+B3: 59k tree --files --no-ignore           | 57854L |   55.24ms |   11.43ms |   4.83x |   8.7MB |    3.9MB
+B4: 59k tree -F -c vpbroadcastb            |     1L |  108.95ms |   46.99ms |   2.32x |  10.1MB |    3.1MB
+B4: 59k tree -F -c 'fn main'               |  1893L |  113.89ms |   49.80ms |   2.29x |  10.2MB |    3.2MB
+B4: 59k tree -c 'fn [a-z_]+\('             |  9403L |  125.72ms |   50.80ms |   2.47x |  10.2MB |    4.0MB
+B5: 512M MT -F -c ULTRA_RARE               |     1L |  120.07ms |   17.75ms |   6.77x | 516.1MB |    2.8MB
+B5: 512M MT -F -n ULTRA_RARE               |     1L |  162.74ms |   17.59ms |   9.25x | 515.9MB |    2.8MB
+B5: 512M MT -c '[A-Z]{8,}'                 |     1L | 1062.84ms |   49.48ms |  21.48x | 516.1MB |    2.8MB
+B5: 512M MT -c '\bstatus=[0-9]{3}\b'       |     1L |  393.04ms |   42.89ms |   9.16x | 516.2MB |    2.8MB
+B5: 512M MT -F -v -c ULTRA_RARE            |     1L |  241.57ms |   21.03ms |  11.49x | 516.1MB |    2.8MB
+B5: 512M MT -o 'CRITICAL|FATAL|PANIC'      |  6921L |  160.79ms |   18.57ms |   8.66x | 516.1MB |    2.8MB

@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+"""Differential test suite: fang 0.1.0 vs ripgrep 16.0.0 (byte-for-byte stdout + exit code)."""
+import os, sys, tempfile, shutil, subprocess, json
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Override with RG=/path/to/rg and FANG=/path/to/fang if needed.
+RG = os.environ.get("RG_BIN") or os.environ.get("RG") or shutil.which("rg") or "rg"
+FANG = os.environ.get("FANG_BIN") or os.environ.get("FANG") or os.path.join(os.path.dirname(HERE), "fang")
+
+def run_both(args, stdin_data=None, cwd=None, sort_lines=False, check_json=False):
+    p1 = subprocess.run([RG] + args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+    p2 = subprocess.run([FANG] + args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+    o1, o2 = p1.stdout, p2.stdout
+    if check_json:
+        # Compare parsed JSON records (begin/match/context/end) ignoring timing fields
+        def norm_json(raw):
+            recs = []
+            for line in raw.decode("utf-8", "replace").splitlines():
+                if not line.strip(): continue
+                obj = json.loads(line)
+                t = obj.get("type")
+                if t == "summary":
+                    continue
+                if t == "end":
+                    d = obj["data"]
+                    recs.append(("end", d["path"]["text"], d["stats"]["matched_lines"], d["stats"]["matches"]))
+                elif t == "begin":
+                    recs.append(("begin", obj["data"]["path"]["text"]))
+                elif t in ("match", "context"):
+                    d = obj["data"]
+                    subs = [(s["match"]["text"], s["start"], s["end"]) for s in d["submatches"]]
+                    recs.append((t, d["path"]["text"], d["line_number"], d["absolute_offset"], d["lines"]["text"], subs))
+            return sorted(recs)
+        ok = (norm_json(o1) == norm_json(o2)) and (p1.returncode == p2.returncode)
+        return ok, p1.returncode, p2.returncode, str(norm_json(o1)[:5]), str(norm_json(o2)[:5])
+    if sort_lines:
+        l1 = sorted(o1.splitlines())
+        l2 = sorted(o2.splitlines())
+        ok = (l1 == l2) and (p1.returncode == p2.returncode)
+        return ok, p1.returncode, p2.returncode, b"\n".join(l1[:10]), b"\n".join(l2[:10])
+    ok = (o1 == o2) and (p1.returncode == p2.returncode)
+    return ok, p1.returncode, p2.returncode, o1[:300], o2[:300]
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="fang_diff_")
+    extra_tmp = []
+    try:
+        # Build tricky test fixture tree
+        os.makedirs(os.path.join(tmp, "sub", "deep"))
+        os.makedirs(os.path.join(tmp, ".hidden_dir"))
+        os.makedirs(os.path.join(tmp, "ignored_dir"))
+        os.makedirs(os.path.join(tmp, ".git"))
+
+        # 1. Empty file
+        open(os.path.join(tmp, "empty.txt"), "wb").close()
+        # 2. 1-byte file
+        with open(os.path.join(tmp, "one.txt"), "wb") as f: f.write(b"x")
+        # 3. No trailing newline
+        with open(os.path.join(tmp, "nonl.txt"), "wb") as f: f.write(b"alpha\nbeta fang\ngamma")
+        # 4. CRLF file
+        with open(os.path.join(tmp, "crlf.txt"), "wb") as f: f.write(b"one\r\ntwo fang\r\nthree\r\n")
+        # 5. Binary file with NUL byte
+        with open(os.path.join(tmp, "bin.dat"), "wb") as f: f.write(b"fang\x00secret\n")
+        # 6. Hidden file
+        with open(os.path.join(tmp, ".secret.txt"), "wb") as f: f.write(b"hidden fang line\n")
+        with open(os.path.join(tmp, ".hidden_dir", "inside.txt"), "wb") as f: f.write(b"inside hidden fang\n")
+        # 7. Nested .gitignore with negation, **, dir-only
+        with open(os.path.join(tmp, ".gitignore"), "wb") as f:
+            f.write(b"# comment\n*.tmp\n!keep.tmp\nignored_dir/\n**/skipme.log\n")
+        with open(os.path.join(tmp, "drop.tmp"), "wb") as f: f.write(b"fang dropped\n")
+        with open(os.path.join(tmp, "keep.tmp"), "wb") as f: f.write(b"fang kept\n")
+        with open(os.path.join(tmp, "ignored_dir", "a.txt"), "wb") as f: f.write(b"fang in ignored dir\n")
+        with open(os.path.join(tmp, "sub", "deep", "skipme.log"), "wb") as f: f.write(b"fang deep skip\n")
+        with open(os.path.join(tmp, "sub", "deep", "code.rs"), "wb") as f:
+            f.write(b"pub fn alpha(x: i32) -> i32 { x + 1 }\nfn beta_test() { let foo = 42; let foobar = 99; }\n// ERROR [auth] code=500 ip=10.20.30.40\n")
+        with open(os.path.join(tmp, "sub", "app.py"), "wb") as f:
+            f.write(b"def hello_world():\n    print('HELLO Fang')\n    return 'foo bar foo'\n")
+        # 8. Context & regex rich file
+        with open(os.path.join(tmp, "ctx.txt"), "wb") as f:
+            f.write(b"L1 a\nL2 b\nL3 match_one\nL4 c\nL5 match_two\nL6 d\nL7 e\nL8 f\nL9 match_three\nL10 g\n")
+        # 9. Long line (> 1.2 MiB, larger than READ_BUF_SIZE!)
+        with open(os.path.join(tmp, "longline.txt"), "wb") as f:
+            f.write(b"a" * (600 * 1024) + b"NEEDLE_IN_HUGE_LINE" + b"b" * (600 * 1024) + b"\nshort line\n")
+        # 10. Symlink loop (dir symlink pointing back to tmp)
+        os.symlink(tmp, os.path.join(tmp, "sub", "loop_link"))
+        # 11. Pattern file for -f
+        patfile = os.path.join(tmp, "pats.txt")
+        with open(patfile, "wb") as f:
+            f.write(b"alpha\nERROR\n")
+        # 12. Multiline file
+        with open(os.path.join(tmp, "multi.txt"), "wb") as f:
+            f.write(b"fn foo(\n    a: u32,\n) -> u32\nother\n")
+
+        tests = [
+            # Basic literal & edge files
+            ("empty file no match", ["-F", "fang", os.path.join(tmp, "empty.txt")], None, False, False),
+            ("1-byte file match", ["-F", "x", os.path.join(tmp, "one.txt")], None, False, False),
+            ("no trailing newline -n", ["-F", "-n", "gamma", os.path.join(tmp, "nonl.txt")], None, False, False),
+            ("CRLF literal", ["-F", "-n", "fang", os.path.join(tmp, "crlf.txt")], None, False, False),
+            ("binary skipped by default", ["-F", "fang", os.path.join(tmp, "bin.dat")], None, False, False),
+            ("binary searched with -uuu", ["-F", "-uuu", "-c", "fang", os.path.join(tmp, "bin.dat")], None, False, False),
+            ("long line >1MiB -c", ["-F", "-c", "NEEDLE_IN_HUGE_LINE", os.path.join(tmp, "longline.txt")], None, False, False),
+            ("long line >1MiB -n -o", ["-F", "-n", "-o", "NEEDLE_IN_HUGE_LINE", os.path.join(tmp, "longline.txt")], None, False, False),
+
+            # Regex engine
+            ("regex prefix + word class", ["-n", r"^pub fn \w+", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex alternation", ["-n", r"alpha|beta_test", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex IP digits {1,3}", ["-n", "-o", r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex char class + quant", ["-n", "-o", r"[a-z]+_[a-z]+", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("regex negated class", ["-n", "-o", r"\[[^\]]+\]", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex word boundary \\b", ["-n", "-o", r"\bfoo\b", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex -w word-regexp", ["-n", "-w", "-o", "foo", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex -x line-regexp", ["-n", "-x", "L4 c", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("regex -i case-insensitive", ["-n", "-i", "hello fang", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("regex -S smart-case lower", ["-n", "-S", "hello fang", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("regex -S smart-case upper", ["-n", "-S", "Hello Fang", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("regex inline (?i)", ["-n", "(?i)hello fang", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("regex non-greedy .*?", ["-n", "-o", r"fn .*?\(", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex -e multiple patterns", ["-n", "-e", "alpha", "-e", "ERROR", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex -f pattern file", ["-n", "-f", patfile, os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex -r replace captures", ["-r", "FUNC:$1", r"fn (\w+)", os.path.join(tmp, "sub", "deep", "code.rs")], None, False, False),
+            ("regex -U multiline", ["-U", "-n", r"fn foo\(\n\s+a: u32", os.path.join(tmp, "multi.txt")], None, False, False),
+            ("invalid regex exit 2", ["[unclosed", os.path.join(tmp, "ctx.txt")], None, False, False),
+
+            # Context, invert, max-count, output formats
+            ("context -C 1 -n overlapping", ["-n", "-C", "1", "match_", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("context -A 2 -n", ["-n", "-A", "2", "match_one", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("context -B 2 -n", ["-n", "-B", "2", "match_three", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("invert -v -c", ["-v", "-c", "match_", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("invert -v -n", ["-v", "-n", "match_", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("max-count -m 2 -n", ["-n", "-m", "2", "match_", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("only-matching -o multiple per line", ["-n", "-o", "foo", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("count-matches --count-matches", ["--count-matches", "foo", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("column --column -n", ["-n", "--column", "fang", os.path.join(tmp, "nonl.txt")], None, False, False),
+            ("byte-offset -b -n", ["-n", "-b", "fang", os.path.join(tmp, "nonl.txt")], None, False, False),
+            ("vimgrep --vimgrep", ["--vimgrep", "foo", os.path.join(tmp, "sub", "app.py")], None, False, False),
+            ("json --json schema", ["--json", "foo", os.path.join(tmp, "sub", "app.py")], None, False, True),
+            ("quiet -q match exit 0", ["-q", "match_one", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("quiet -q nomatch exit 1", ["-q", "ZZZZZ", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("files-without-match", ["--files-without-match", "ZZZZZ", os.path.join(tmp, "ctx.txt")], None, False, False),
+            ("stdin pipe", ["-n", "bar"], b"foo\nhello bar\nbaz\n", False, False),
+
+            # Tree walking, .gitignore, -u/-uu, -t/-T, -g, --sort path, symlinks
+            ("tree default .gitignore (-l)", ["-l", "fang", tmp], None, True, False),
+            ("tree -u no-ignore (-l)", ["-u", "-l", "fang", tmp], None, True, False),
+            ("tree -uu +hidden (-l)", ["-uu", "-l", "fang", tmp], None, True, False),
+            ("tree -t rust (-l)", ["-t", "rust", "-l", "fn", tmp], None, True, False),
+            ("tree -T py (-l)", ["-T", "py", "-l", "foo", tmp], None, True, False),
+            ("tree -g '*.py' (-l)", ["-g", "*.py", "-l", "foo", tmp], None, True, False),
+            ("tree --sort path (-l)", ["--sort", "path", "-l", "fang", tmp], None, False, False),
+            ("tree -d 1 max-depth (-l)", ["-d", "1", "-l", "fang", tmp], None, True, False),
+        ]
+
+        # ---- Parent ignore files above the search root (git repo) ----
+        repo = os.path.join(tmp, "prepo")
+        for d in [".git/info", "src/pkg/build", "src/build", "inner/.git", "inner/deep"]:
+            os.makedirs(os.path.join(repo, d))
+        def w(rel, data):
+            with open(os.path.join(repo, rel), "wb") as f:
+                f.write(data)
+        w(".gitignore", b"*.log\nbuild/\nsrc/secret.txt\n!keep.log\n")
+        w(".rgignore", b"drop.txt\n")
+        w(".git/info/exclude", b"excl.rs\n")
+        w("src/.gitignore", b"!x.log\n")
+        for rel in ["src/a.rs", "src/x.log", "src/keep.log", "src/secret.txt", "src/drop.txt",
+                    "src/excl.rs", "src/build/b.rs", "src/pkg/build/c.rs", "src/pkg/d.log",
+                    "inner/deep/q.rs", "inner/deep/q.log"]:
+            w(rel, b"needle here\n")
+        w("inner/.gitignore", b"*.rs\n")
+        R = lambda *p: os.path.join(repo, *p)
+        tests += [
+            ("parent: repo root (-l)", ["-l", "needle", repo], None, True, False),
+            ("parent: search subdir prepo/src (-l)", ["-l", "needle", R("src")], None, True, False),
+            ("parent: search subdir prepo/src/pkg (-l)", ["-l", "needle", R("src", "pkg")], None, True, False),
+            ("parent: search subdir prepo/src (-c)", ["-c", "needle", R("src")], None, True, False),
+            ("parent: nested repo prepo/inner (-l)", ["-l", "needle", R("inner")], None, True, False),
+            ("parent: nested repo prepo/inner/deep (-l)", ["-l", "needle", R("inner", "deep")], None, True, False),
+            ("parent: subdir with --sort path", ["--sort", "path", "-l", "needle", R("src")], None, False, False),
+            ("parent: subdir -uu no ignores", ["-uu", "-l", "needle", R("src")], None, True, False),
+        ]
+        parent_cwd_tests = [
+            ("parent: cwd=prepo/src, path '.'", ["-l", "needle", "."], os.path.join(repo, "src")),
+            ("parent: cwd=prepo/src/pkg, path '.'", ["-l", "needle", "."], os.path.join(repo, "src", "pkg")),
+            ("parent: cwd=prepo/src/pkg, path '..'", ["-l", "needle", ".."], os.path.join(repo, "src", "pkg")),
+            ("parent: cwd=prepo/inner/deep, path '.'", ["-l", "needle", "."], os.path.join(repo, "inner", "deep")),
+        ]
+
+        # Outside a git repo: parent .gitignore is NOT read (require_git), parent .ignore/.rgignore are.
+        norepo = os.path.join(tmp, "norepo")
+        os.makedirs(os.path.join(norepo, "sub"))
+        for rel, data in [(".gitignore", b"*.log\n"), (".rgignore", b"r.txt\n"), (".ignore", b"i.txt\n"),
+                          ("sub/a.log", b"needle\n"), ("sub/r.txt", b"needle\n"), ("sub/i.txt", b"needle\n"),
+                          ("sub/ok.txt", b"needle\n")]:
+            with open(os.path.join(norepo, rel), "wb") as f:
+                f.write(data)
+        tests += [
+            ("parent: non-git dir subdir (-l)", ["-l", "needle", os.path.join(norepo, "sub")], None, True, False),
+        ]
+        parent_cwd_tests.append(("parent: non-git cwd=sub, path '.'", ["-l", "needle", "."], os.path.join(norepo, "sub")))
+
+
+        # ---- Multi-pattern (-e / -f / literal & regex alternations) differential suite ----
+        mp_dir = os.path.join(tmp, "multipats")
+        os.makedirs(mp_dir)
+        mp_big = os.path.join(mp_dir, "big.txt")
+        lines = []
+        for idx in range(64):
+            lines.append(f"line_{idx:02d} prefix PAT_{idx:02d}_VAL suffix\n")
+        lines += [
+            "overlap: abc ab bc abcd\n",
+            "case_mix: VpBrOaDcAsTb UnWrAp_Or HaCk_ToKeN\n",
+            "words: foo foobar bar_baz bar baz\n",
+            "single_chars: x y z q w 1 2 3 9 0\n",
+            "regex_inner: ERROR [auth] timeout=50ms\n",
+            "regex_inner: FATAL [mem] oom_killed=1\n",
+            "regex_inner: PANIC [lock] deadlock_detected\n",
+            "regex_inner: INFO [auth] ok=true\n",
+            "nested_alt: alpha beta gamma delta\n",
+        ] * 4  # > 1 KB so 256-byte AVX2 blocks AND tails are both exercised
+        with open(mp_big, "w") as f:
+            f.writelines(lines)
+        mp_short = os.path.join(mp_dir, "short.txt")
+        with open(mp_short, "w") as f:
+            f.write("abc\nPAT_03_VAL\nfoo bar\n")
+        mp_pfile = os.path.join(mp_dir, "pats.txt")
+        with open(mp_pfile, "w") as f:
+            f.write("PAT_01_VAL\nPAT_15_VAL\nPAT_63_VAL\n")
+
+        def ef(ps):
+            out = []
+            for p in ps:
+                out += ["-e", p]
+            return out
+
+        p2 = ["PAT_00_VAL", "PAT_01_VAL"]
+        p3 = ["PAT_00_VAL", "PAT_01_VAL", "PAT_02_VAL"]
+        p8 = [f"PAT_{i:02d}_VAL" for i in range(8)]
+        p20 = [f"PAT_{i:02d}_VAL" for i in range(20)]
+        p64 = [f"PAT_{i:02d}_VAL" for i in range(64)]
+
+        tests += [
+            ("multi: 2 literal patterns (-F -n)", ["-F", "-n"] + ef(p2) + [mp_big], None, False, False),
+            ("multi: 3 literal patterns (-F -c)", ["-F", "-c"] + ef(p3) + [mp_big], None, False, False),
+            ("multi: 8 literal patterns (-F -n)", ["-F", "-n"] + ef(p8) + [mp_big], None, False, False),
+            ("multi: 20 literal patterns (-F -c)", ["-F", "-c"] + ef(p20) + [mp_big], None, False, False),
+            ("multi: 64 literal patterns (-F -c)", ["-F", "-c"] + ef(p64) + [mp_big], None, False, False),
+            ("multi: short <256B file 8-pat (-F -n)", ["-F", "-n"] + ef(p8) + [mp_short], None, False, False),
+            ("multi: overlapping -o (-e ab -e abc)", ["-F", "-o", "-e", "ab", "-e", "abc", mp_big], None, False, False),
+            ("multi: overlapping -o (-e abc -e ab)", ["-F", "-o", "-e", "abc", "-e", "ab", mp_big], None, False, False),
+            ("multi: overlapping -o (-e bc -e ab)", ["-F", "-o", "-e", "bc", "-e", "ab", mp_big], None, False, False),
+            ("multi: 1-byte needles 3-pat (-F -o)", ["-F", "-o", "-e", "x", "-e", "y", "-e", "z", mp_big], None, False, False),
+            ("multi: 1-byte needles 10-pat Lut1 (-F -c)", ["-F", "-c"] + ef(list("xyzqw12390")) + [mp_big], None, False, False),
+            ("multi: case-insensitive (-F -i -n)", ["-F", "-i", "-n", "-e", "vpbroadcastb", "-e", "unwrap_or", "-e", "hack_token", mp_big], None, False, False),
+            ("multi: word boundary (-F -w -n)", ["-F", "-w", "-n", "-e", "foo", "-e", "bar", mp_big], None, False, False),
+            ("multi: invert match (-F -v -c)", ["-F", "-v", "-c"] + ef(p8) + [mp_big], None, False, False),
+            ("multi: files-with-matches (-F -l)", ["-F", "-l"] + ef(p8) + [mp_dir], None, True, False),
+            ("multi: -f pattern file (-F -n)", ["-F", "-n", "-f", mp_pfile, mp_big], None, False, False),
+            ("multi: nested regex alt (-e a|b -e c|d)", ["-n", "-e", "alpha|beta", "-e", "gamma|delta", mp_big], None, False, False),
+            ("multi: regex -e inner-literal (-n)", ["-n", "-e", "ERROR.*timeout", "-e", "FATAL.*oom", "-e", "PANIC.*deadlock", mp_big], None, False, False),
+        ]
+
+
+        # Teddy multi-literal regression: 8-pattern and 10+ pattern, boundaries, short files, overlap, -i/-c/-n/-l
+        teddy_dir = os.path.join(tmp, "teddy")
+        os.makedirs(teddy_dir)
+        p8l = ["alphaone", "bravo22", "charlie3", "delta444", "echo5555", "foxtrot6", "golf777", "hotel888"]
+        p12l = p8l + ["india999", "juliet00", "kilo1111", "lima2222"]
+        p10l = p8l + ["india999", "juliet00"]
+
+        def ef2(ps):
+            out = []
+            for p in ps:
+                out += ["-e", p]
+            return out
+
+        bound = os.path.join(teddy_dir, "bound.txt")
+        chunks = []
+        for off, pat in [(0, "alphaone"), (15, "bravo22"), (16, "charlie3"), (31, "delta444"),
+                         (32, "echo5555"), (63, "foxtrot6"), (64, "golf777"), (127, "hotel888"),
+                         (48, "india999"), (80, "juliet00")]:
+            line = bytearray(b"." * 160)
+            pb = pat.encode()
+            line[off:off+len(pb)] = pb
+            chunks.append(bytes(line) + b"\n")
+        chunks.append(b"overlap alphaonebravo22 charlie3delta444\n")
+        chunks.append(b"ALPHAONE Bravo22 CHARLIE3\n")
+        with open(bound, "wb") as f:
+            f.write(b"".join(chunks) * 8)
+
+        short = os.path.join(teddy_dir, "short.txt")
+        with open(short, "wb") as f:
+            f.write(b"xx alphaone yy\n")
+
+        tiny = os.path.join(teddy_dir, "tiny.txt")
+        with open(tiny, "wb") as f:
+            f.write(b"hotel888")
+
+        pfile10 = os.path.join(teddy_dir, "p10.txt")
+        with open(pfile10, "w") as f:
+            f.write("\n".join(p10l) + "\n")
+
+        tests += [
+            ("teddy: 8-pat boundary -F -n", ["-F", "-n"] + ef2(p8l) + [bound], None, False, False),
+            ("teddy: 8-pat boundary -F -c", ["-F", "-c"] + ef2(p8l) + [bound], None, False, False),
+            ("teddy: 8-pat boundary -F -o", ["-F", "-o"] + ef2(p8l) + [bound], None, False, False),
+            ("teddy: 8-pat -i -n", ["-F", "-i", "-n"] + ef2(p8l) + [bound], None, False, False),
+            ("teddy: 8-pat -i -c", ["-F", "-i", "-c"] + ef2(p8l) + [bound], None, False, False),
+            ("teddy: 8-pat -l", ["-F", "-l"] + ef2(p8l) + [teddy_dir], None, True, False),
+            ("teddy: 8-pat short <32B -F -n", ["-F", "-n"] + ef2(p8l) + [short], None, False, False),
+            ("teddy: 8-pat tiny no newline -F -n", ["-F", "-n"] + ef2(p8l) + [tiny], None, False, False),
+            ("teddy: 10-pat -f -F -n", ["-F", "-n", "-f", pfile10, bound], None, False, False),
+            ("teddy: 10-pat -f -F -c", ["-F", "-c", "-f", pfile10, bound], None, False, False),
+            ("teddy: 12-pat -F -n", ["-F", "-n"] + ef2(p12l) + [bound], None, False, False),
+            ("teddy: 12-pat -F -c", ["-F", "-c"] + ef2(p12l) + [bound], None, False, False),
+            ("teddy: 12-pat -i -n", ["-F", "-i", "-n"] + ef2(p12l) + [bound], None, False, False),
+            ("teddy: overlapping 8-pat -F -o", ["-F", "-o"] + ef2(["alpha", "alphaone", "bravo", "bravo22", "char", "charlie3", "delta", "delta444"]) + [bound], None, False, False),
+            ("teddy: 2-byte min patterns 8-pat -F -n", ["-F", "-n", "-e", "xx", "-e", "yy", "-e", "zz", "-e", "qq", "-e", "ww", "-e", "ab", "-e", "cd", "-e", "ef", short], None, False, False),
+        ]
+
+        passed = 0
+        failed = 0
+        for name, args, stdin_data, sort_l, chk_json in tests:
+            # For invalid regex, only compare exit code == 2
+            if "invalid regex" in name:
+                p1 = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                p2 = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                ok = (p1.returncode == 2 and p2.returncode == 2)
+                if ok:
+                    passed += 1
+                else:
+                    failed += 1
+                    print(f"FAIL [{name}]: rg_rc={p1.returncode} fang_rc={p2.returncode}")
+                continue
+
+            ok, rc1, rc2, o1, o2 = run_both(args, stdin_data=stdin_data, sort_lines=sort_l, check_json=chk_json)
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}")
+                print(f"  FANG: {o2!r}")
+
+        for name, args, cwd in parent_cwd_tests:
+            norm = lambda raw: sorted(l[2:] if l.startswith(b"./") else l for l in raw.splitlines())
+            p1 = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+            p2 = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+            # rg prints "./x" for path ".", fang prints "x"; compare with that leading "./" stripped.
+            if norm(p1.stdout) == norm(p2.stdout) and p1.returncode == p2.returncode:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: rg_rc={p1.returncode} fang_rc={p2.returncode}")
+                print(f"  RG  : {p1.stdout!r}")
+                print(f"  FANG: {p2.stdout!r}")
+
+        # ---- .fgignore (fang-only ignore file, highest precedence) ----
+        # rg does not read .fgignore, so these check fang against expected results.
+        fg = os.path.join(tmp, "fgrepo")
+        os.makedirs(os.path.join(fg, ".git"))
+        os.makedirs(os.path.join(fg, "sub"))
+        # tmp itself is a git repo (has .git), so the non-git fixture lives in its own temp dir.
+        fg_norepo = tempfile.mkdtemp(prefix="fang_diff_nogit_")
+        extra_tmp.append(fg_norepo)
+        for base, rel, data in [
+            (fg, ".gitignore", b"a.txt\n"),
+            (fg, ".rgignore", b"!b.txt\nb.txt\n"),
+            (fg, ".fgignore", b"!a.txt\nb.txt\nc.txt\n"),
+            (fg, "a.txt", b"needle\n"), (fg, "b.txt", b"needle\n"),
+            (fg, "c.txt", b"needle\n"), (fg, "d.txt", b"needle\n"),
+            (fg, "sub/c.txt", b"needle\n"), (fg, "sub/e.txt", b"needle\n"),
+            (fg_norepo, ".gitignore", b"n1.txt\n"),
+            (fg_norepo, ".fgignore", b"n2.txt\n"),
+            (fg_norepo, "n1.txt", b"needle\n"), (fg_norepo, "n2.txt", b"needle\n"),
+            (fg_norepo, "n3.txt", b"needle\n"),
+        ]:
+            with open(os.path.join(base, rel), "wb") as f:
+                f.write(data)
+        def fang_list(args, cwd=None):
+            p = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+            out = []
+            for l in p.stdout.splitlines():
+                if l.startswith(b"./"):
+                    l = l[2:]
+                for root in (fg, fg_norepo):
+                    pre = root.encode() + b"/"
+                    if l.startswith(pre):
+                        l = l[len(pre):]
+                out.append(l.decode())
+            return sorted(out)
+        fg_checks = []
+        got = fang_list(["--sort", "path", "-l", "needle", fg])
+        fg_checks.append((".fgignore overrides .gitignore (!) and .rgignore", got, ["a.txt", "d.txt", "sub/e.txt"]))
+        got = fang_list(["--sort", "path", "-l", "needle", fg_norepo])
+        fg_checks.append((".fgignore loaded outside git repos (.gitignore is not)", got, ["n1.txt", "n3.txt"]))
+        got = fang_list(["--sort", "path", "-uu", "-l", "needle", fg])
+        fg_checks.append((".fgignore disabled by -uu", got, ["a.txt", "b.txt", "c.txt", "d.txt", "sub/c.txt", "sub/e.txt"]))
+        # parent .fgignore above the search root applies to subdir searches
+        with open(os.path.join(fg, ".fgignore"), "ab") as f:
+            f.write(b"sub/e.txt\n")
+        got = fang_list(["--sort", "path", "-l", "needle", os.path.join(fg, "sub")])
+        fg_checks.append(("parent .fgignore above search root", got, []))
+        got = fang_list(["--sort", "path", "-l", "needle", "."], cwd=os.path.join(fg, "sub"))
+        fg_checks.append(("parent .fgignore above search root (cwd)", got, []))
+        rg_sees = sorted(subprocess.run([RG, "-l", "needle", fg], stdout=subprocess.PIPE).stdout.decode().split())
+        for name, got, want in fg_checks:
+            if got == sorted(want):
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: fang={got} expected={sorted(want)}")
+        # Documented intentional difference: rg does not read .fgignore, so it still lists c.txt.
+        if any(x.endswith("/c.txt") for x in rg_sees):
+            passed += 1
+        else:
+            failed += 1
+            print(f"FAIL [rg ignores .fgignore]: rg={rg_sees}")
+
+
+        # ---- Benchmark #3 edge-case ignore & getdents64-first tests ----
+        # 1. Multi-chunk getdents64 (>1200 files in one dir) with .gitignore + .ignore + .rgignore
+        bigdir = tempfile.mkdtemp(prefix="fang_diff_bigdir_")
+        extra_tmp.append(bigdir)
+        os.makedirs(os.path.join(bigdir, ".git"))
+        for i in range(1250):
+            with open(os.path.join(bigdir, f"entry_{i:04d}_long_filename_padding_for_getdents64.txt"), "wb") as f:
+                f.write(b"needle\n")
+        with open(os.path.join(bigdir, "keep_special.txt"), "wb") as f:
+            f.write(b"needle\n")
+        with open(os.path.join(bigdir, ".gitignore"), "wb") as f:
+            f.write(b"entry_0*.txt\n!entry_0007_long_filename_padding_for_getdents64.txt\n")
+        with open(os.path.join(bigdir, ".ignore"), "wb") as f:
+            f.write(b"entry_10*.txt\n")
+        with open(os.path.join(bigdir, ".rgignore"), "wb") as f:
+            f.write(b"!entry_1001_long_filename_padding_for_getdents64.txt\n")
+
+        # 2. All MatchKind variants (exact, suffix, prefix, contains, **/exact, **/*.ext,
+        #    **/glob, anchored exact, dir-only vs same-named file, negation, nested .git worktree file)
+        mk = tempfile.mkdtemp(prefix="fang_diff_matchkind_")
+        extra_tmp.append(mk)
+        for d in [".git", "sub/deep", "onlydir", "sub/onlydir", "wt/inner"]:
+            os.makedirs(os.path.join(mk, d), exist_ok=True)
+        # Nested git worktree file (.git is a regular file, not a dir)
+        with open(os.path.join(mk, "wt", ".git"), "wb") as f:
+            f.write(b"gitdir: /nonexistent/worktree\n")
+        with open(os.path.join(mk, ".gitignore"), "wb") as f:
+            f.write(
+                b"exact.dat\n"
+                b"*.bak\n"
+                b"!keep.bak\n"
+                b"tmp_*\n"
+                b"*_secret_*\n"
+                b"**/deep_exact.log\n"
+                b"**/*.trace\n"
+                b"**/g?b.txt\n"
+                b"/root_only.txt\n"
+                b"sub/pinned.txt\n"
+                b"onlydir/\n"
+                b"outer_only.txt\n"
+            )
+        with open(os.path.join(mk, "wt", ".gitignore"), "wb") as f:
+            f.write(b"inner_drop.txt\n")
+        mk_files = [
+            "exact.dat", "sub/exact.dat", "a.bak", "keep.bak", "tmp_1.txt", "sub/tmp_2.txt",
+            "x_secret_y.txt", "sub/deep/deep_exact.log", "sub/deep/x.trace",
+            "sub/deep/gab.txt", "sub/deep/gbb.txt", "sub/deep/g12b.txt",
+            "root_only.txt", "sub/root_only.txt", "sub/pinned.txt", "pinned.txt",
+            "onlydir/inside.txt", "sub/onlydir/inside.txt", "sub/deep/onlydir",
+            "outer_only.txt", "wt/outer_only.txt", "wt/inner/outer_only.txt",
+            "wt/inner_drop.txt", "wt/keep.txt",
+        ]
+        for rel in mk_files:
+            with open(os.path.join(mk, rel), "wb") as f:
+                f.write(b"needle\n")
+
+        b3_tests = [
+            ("b3: multi-chunk getdents64 --files", ["--files", bigdir], True),
+            ("b3: multi-chunk getdents64 -l", ["-l", "needle", bigdir], True),
+            ("b3: multi-chunk getdents64 --sort path --files", ["--sort", "path", "--files", bigdir], False),
+            ("b3: MatchKind + worktree --files", ["--files", mk], True),
+            ("b3: MatchKind + worktree -l", ["-l", "needle", mk], True),
+            ("b3: MatchKind + worktree --sort path --files", ["--sort", "path", "--files", mk], False),
+        ]
+        for name, args, sort_out in b3_tests:
+            pf = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pr = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            fo = sorted(pf.stdout.splitlines()) if sort_out else pf.stdout.splitlines()
+            ro = sorted(pr.stdout.splitlines()) if sort_out else pr.stdout.splitlines()
+            if fo == ro and pf.returncode == pr.returncode:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: fang_rc={pf.returncode} rg_rc={pr.returncode} fang_len={len(fo)} rg_len={len(ro)}")
+                if fo != ro:
+                    print(f"  only fang: {set(fo) - set(ro)}")
+                    print(f"  only rg:   {set(ro) - set(fo)}")
+
+
+        # Benchmark #4 edge-case tests: 128 KiB boundary, unterminated last line,
+        # lazy binary check, anchored prefix-literal multi-hit line, high-FP triple scan, stdin pipe
+        b4 = tempfile.mkdtemp(prefix="fang_b4_")
+        extra_tmp.append(b4)
+        # 1. Exact 128 KiB (131072 bytes) file with match at very end & no trailing newline
+        exact_128k = b"a" * (131072 - 12) + b"\nEXACT_128K!"
+        assert len(exact_128k) == 131072
+        with open(os.path.join(b4, "exact_128k.txt"), "wb") as f:
+            f.write(exact_128k)
+        # 2. 128 KiB + 50 bytes file (crosses 1-read boundary) with match in 2nd chunk, no trailing newline
+        over_128k = b"b" * 131070 + b"\nSECOND_CHUNK_HIT_NO_NL"
+        with open(os.path.join(b4, "over_128k.txt"), "wb") as f:
+            f.write(over_128k)
+        # 3. Binary file with NUL at offset 100 and a literal match at offset 500 (must be skipped!)
+        with open(os.path.join(b4, "binary_with_hit.bin"), "wb") as f:
+            f.write(b"header" + b"\x00" * 50 + b"\nEXACT_128K!\nfn good_func(\n")
+        # 4. Prefix-literal regex with non-matching first 'fn ' and matching second 'fn ' on SAME line
+        with open(os.path.join(b4, "prefix_multi.rs"), "wb") as f:
+            f.write(b"// note: fn 123 is bad, fn good_func(x: i32) {}\nfn bad!\nfn ok_two()\n")
+        # 5. High-false-positive literal ('fn main') with 30+ (f,+3=m) false positives before real match
+        fp_lines = (b"from format frame f12m f34m f56m f78m\n" * 12) + b"pub fn main() {}\n"
+        with open(os.path.join(b4, "high_fp.rs"), "wb") as f:
+            f.write(fp_lines)
+
+        b4_tests = [
+            ("b4: exact 128KiB file boundary -F -n", ["-F", "-n", "EXACT_128K!", b4], True),
+            ("b4: >128KiB 2nd-chunk unterminated line -F -c", ["-F", "-c", "SECOND_CHUNK_HIT_NO_NL", b4], True),
+            ("b4: lazy binary rejection -F -l", ["-F", "-l", "EXACT_128K!", b4], True),
+            ("b4: anchored prefix-literal 2nd-hit on same line -c", ["-c", r"fn [a-z_]+\(", b4], True),
+            ("b4: high-FP find_triple_byte -F -n", ["-F", "-n", "fn main", b4], True),
+        ]
+        for name, args, sort_out in b4_tests:
+            pf = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pr = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            fo = sorted(pf.stdout.splitlines()) if sort_out else pf.stdout.splitlines()
+            ro = sorted(pr.stdout.splitlines()) if sort_out else pr.stdout.splitlines()
+            if fo == ro and pf.returncode == pr.returncode:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: fang_rc={pf.returncode} rg_rc={pr.returncode} fang_len={len(fo)} rg_len={len(ro)}")
+
+        # 6. Stdin pipe test (short_read_is_eof MUST be false on pipes!)
+        pipe_data = b"line1\nfn main()\nline3\n" * 200
+        pf = subprocess.run([FANG, "-F", "-c", "fn main"], input=pipe_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pr = subprocess.run([RG, "-F", "-c", "fn main"], input=pipe_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if pf.stdout == pr.stdout and pf.returncode == pr.returncode:
+            passed += 1
+        else:
+            failed += 1
+            print(f"FAIL [b4: stdin pipe]: fang={pf.stdout} rg={pr.stdout}")
+
+        # Benchmark #5 edge-case tests: Lazy DFA (unanchored, anchored ^, EOI $, \b-peeled),
+        # single-pass parallel -n, parallel -v/-o on >4 MiB huge file with unterminated last line
+        b5 = tempfile.mkdtemp(prefix="fang_b5_")
+        extra_tmp.append(b5)
+        huge_log = os.path.join(b5, "huge_5m.log")
+        lines = []
+        for idx in range(52000):
+            if idx == 10:
+                lines.append(b"2026-12-19T10:00:05.123Z CRITICAL [auth-gw] status=500x req_000010_abcdef latency_ms=99\n")
+            elif idx % 5000 == 0:
+                lines.append(f"2026-12-19T10:00:00.000Z FATAL [cache-proxy] status=503 req_{idx:06d}_abcdef latency_ms=420\n".encode())
+            elif idx % 777 == 0:
+                lines.append(f"2026-12-19T10:01:02.345Z ERROR [auth-gw] status=200 req_{idx:06d}_abcdef latency_ms=150\n".encode())
+            elif idx == 51999:
+                # Unterminated last line!
+                lines.append(b"2026-12-19T10:59:59.999Z PANIC [worker-pool] status=500 req_051999_abcdef latency_ms=999")
+            else:
+                lines.append(f"2026-12-19T10:02:03.456Z INFO [order-book] status=200 req_{idx:06d}_abcdef latency_ms=42\n".encode())
+        with open(huge_log, "wb") as f:
+            f.write(b"".join(lines))
+        assert os.path.getsize(huge_log) > 4 * 1024 * 1024
+
+        b5_tests = [
+            ("b5: huge MT -F -n rare", ["-F", "-n", "PANIC", huge_log], False),
+            ("b5: huge MT -F -n multi-hit", ["-F", "-n", "ERROR", huge_log], False),
+            ("b5: huge MT -v -c invert INFO", ["-v", "-c", "INFO", huge_log], False),
+            ("b5: huge MT -F -v -c rare + unterminated", ["-F", "-v", "-c", "PANIC", huge_log], False),
+            ("b5: huge MT -v -n invert (filtered)", ["-v", "-n", "INFO", huge_log], False),
+            ("b5: huge MT -o only-matching alt", ["-o", "CRITICAL|FATAL|PANIC", huge_log], False),
+            ("b5: huge MT -o -n only-matching alt", ["-o", "-n", "CRITICAL|FATAL|PANIC", huge_log], False),
+            ("b5: huge MT Lazy DFA [A-Z]{8,}", ["-c", r"[A-Z]{8,}", huge_log], False),
+            ("b5: huge MT Lazy DFA anchored ^", ["-c", r"^2026-12-19T10:00:0[0-9]", huge_log], False),
+            ("b5: huge MT Lazy DFA EOI $", ["-c", r"latency_ms=999$", huge_log], False),
+            ("b5: huge MT \b-peeled w/ status=500x FP", ["-c", r"\bstatus=[0-9]{3}\b", huge_log], False),
+            ("b5: huge MT \b-peeled -n", ["-n", r"\bstatus=50[0-9]\b", huge_log], False),
+            ("b5: huge MT icase pair -i -c", ["-i", "-c", "critical", huge_log], False),
+            ("b5: huge MT icase triple -i -c", ["-i", "-c", r"error \[auth-[a-z]+\]", huge_log], False),
+        ]
+        for name, args, sort_out in b5_tests:
+            pf = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pr = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            fo = sorted(pf.stdout.splitlines()) if sort_out else pf.stdout.splitlines()
+            ro = sorted(pr.stdout.splitlines()) if sort_out else pr.stdout.splitlines()
+            if fo == ro and pf.returncode == pr.returncode:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: fang_rc={pf.returncode} rg_rc={pr.returncode} fang_len={len(fo)} rg_len={len(ro)}")
+
+        # Open-source hardening / adversarial edge-case torture suite
+        adv = tempfile.mkdtemp(prefix="fang_adv_")
+        extra_tmp.append(adv)
+        chmod_restore = []
+        try:
+            # 1. CRLF ^/$ anchors, empty pattern, no trailing newline
+            with open(os.path.join(adv, "crlf.txt"), "wb") as f:
+                f.write(b"hello\r\nworld\r\nfoo bar\r\nend")
+            with open(os.path.join(adv, "nonl.txt"), "wb") as f:
+                f.write(b"first\nsecond\nlast_no_nl")
+            with open(os.path.join(adv, "empty.txt"), "wb") as f:
+                pass
+            # 2. >300 KiB single line crossing 256 KiB buffer boundary
+            with open(os.path.join(adv, "long320k.txt"), "wb") as f:
+                f.write(
+                    b"START_HIT " + b"x" * (130 * 1024) +
+                    b" MID_HIT_123 " + b"y" * (130 * 1024) +
+                    b" BOUNDARY_260K " + b"z" * (60 * 1024) +
+                    b" END_HIT\nsecond short line\n"
+                )
+            # 3. Invalid UTF-8 bytes
+            with open(os.path.join(adv, "badutf8.txt"), "wb") as f:
+                f.write(b"good line MATCH_ME\n\xff\xfe bad prefix MATCH_ME \x80\xc0\n\xff\xfe no match \x80\nplain\n")
+            # 4. Binary NUL at byte 0 and byte 8191 (within 8 KiB check window)
+            with open(os.path.join(adv, "nul0.dat"), "wb") as f:
+                f.write(b"\x00hello FINDME\n")
+            with open(os.path.join(adv, "nul8191.dat"), "wb") as f:
+                f.write(b"a" * 8191 + b"\x00\nFINDME\n")
+            # 5. Symlinks: file, dir, broken, cycle
+            sym_dir = os.path.join(adv, "sym")
+            os.makedirs(os.path.join(sym_dir, "real_dir"))
+            with open(os.path.join(sym_dir, "real_file.txt"), "wb") as f:
+                f.write(b"SYM_HIT file\n")
+            with open(os.path.join(sym_dir, "real_dir", "in_dir.txt"), "wb") as f:
+                f.write(b"SYM_HIT dir\n")
+            os.symlink(os.path.join(sym_dir, "real_file.txt"), os.path.join(sym_dir, "link_to_file.txt"))
+            os.symlink(os.path.join(sym_dir, "real_dir"), os.path.join(sym_dir, "link_to_dir"))
+            os.symlink(os.path.join(sym_dir, "does_not_exist"), os.path.join(sym_dir, "broken_link"))
+            os.symlink(sym_dir, os.path.join(sym_dir, "real_dir", "cycle_link"))
+            # 6. Permission denied file & dir
+            perm_dir = os.path.join(adv, "perm")
+            os.makedirs(os.path.join(perm_dir, "noperm_dir"))
+            with open(os.path.join(perm_dir, "ok.txt"), "wb") as f:
+                f.write(b"PERM_HIT\n")
+            with open(os.path.join(perm_dir, "noperm.txt"), "wb") as f:
+                f.write(b"PERM_HIT\n")
+            with open(os.path.join(perm_dir, "noperm_dir", "inside.txt"), "wb") as f:
+                f.write(b"PERM_HIT\n")
+            os.chmod(os.path.join(perm_dir, "noperm.txt"), 0)
+            os.chmod(os.path.join(perm_dir, "noperm_dir"), 0)
+            chmod_restore.extend([os.path.join(perm_dir, "noperm.txt"), os.path.join(perm_dir, "noperm_dir")])
+            # 7. Dash-prefixed filename & pattern
+            with open(os.path.join(adv, "-dashfile.txt"), "wb") as f:
+                f.write(b"-dashpat DASH_HIT\nother\n")
+
+            adv_tests = [
+                ("adv: CRLF ^hello$", ["-n", "^hello$", os.path.join(adv, "crlf.txt")], False),
+                ("adv: CRLF bar$", ["-n", "bar$", os.path.join(adv, "crlf.txt")], False),
+                ("adv: CRLF -x world", ["-x", "-n", "world", os.path.join(adv, "crlf.txt")], False),
+                ("adv: CRLF -o ^hello$", ["-o", "^hello$", os.path.join(adv, "crlf.txt")], False),
+                ("adv: empty pattern nonl", ["", os.path.join(adv, "nonl.txt")], False),
+                ("adv: empty pattern empty file", ["", os.path.join(adv, "empty.txt")], False),
+                ("adv: 320K line -F -c BOUNDARY", ["-F", "-c", "BOUNDARY_260K", os.path.join(adv, "long320k.txt")], False),
+                ("adv: 320K line -F -o END_HIT", ["-F", "-o", "END_HIT", os.path.join(adv, "long320k.txt")], False),
+                ("adv: 320K line -F -v -c MID", ["-F", "-v", "-c", "MID_HIT_123", os.path.join(adv, "long320k.txt")], False),
+                ("adv: 320K line regex DFA", ["-c", "MID_HIT_[0-9]+", os.path.join(adv, "long320k.txt")], False),
+                ("adv: 320K line regex -o alt", ["-o", "MID_HIT_[0-9]+|END_HIT", os.path.join(adv, "long320k.txt")], False),
+                ("adv: 320K line ^START_HIT", ["-c", "^START_HIT", os.path.join(adv, "long320k.txt")], False),
+                ("adv: 320K line END_HIT$", ["-c", "END_HIT$", os.path.join(adv, "long320k.txt")], False),
+                ("adv: invalid UTF-8 -F -n", ["-F", "-n", "MATCH_ME", os.path.join(adv, "badutf8.txt")], False),
+                ("adv: invalid UTF-8 regex -o", ["-o", "MATCH_[A-Z]+", os.path.join(adv, "badutf8.txt")], False),
+                ("adv: invalid UTF-8 -v -n", ["-v", "-n", "MATCH_ME", os.path.join(adv, "badutf8.txt")], False),
+                ("adv: binary NUL@0 explicit", ["-F", "FINDME", os.path.join(adv, "nul0.dat")], False),
+                ("adv: binary NUL@0 -a", ["-a", "-F", "FINDME", os.path.join(adv, "nul0.dat")], False),
+                ("adv: binary NUL@8191 explicit", ["-F", "FINDME", os.path.join(adv, "nul8191.dat")], False),
+                ("adv: symlinks default", ["-F", "SYM_HIT", sym_dir], True),
+                ("adv: symlinks -L w/ broken+cycle", ["-L", "-F", "SYM_HIT", sym_dir], True),
+                ("adv: permission denied dir", ["-F", "PERM_HIT", perm_dir], True),
+                ("adv: permission denied explicit", ["-F", "PERM_HIT", os.path.join(perm_dir, "noperm.txt")], False),
+                ("adv: exit 2 invalid regex", ["[unclosed", os.path.join(adv, "nonl.txt")], False),
+                ("adv: exit 2 invalid flag", ["--no-such-flag-xyz", "a", os.path.join(adv, "nonl.txt")], False),
+                ("adv: exit 2 missing file", ["-F", "a", os.path.join(adv, "does_not_exist.txt")], False),
+                ("adv: -m 0 returns no match", ["-m", "0", "-F", "a", os.path.join(adv, "nonl.txt")], False),
+                ("adv: -m 0 --files-without-match", ["-m", "0", "--files-without-match", "-F", "a", os.path.join(adv, "nonl.txt")], False),
+                ("adv: -d 0 skips dir children", ["-d", "0", "-F", "SYM_HIT", sym_dir], True),
+                ("adv: -- dash-prefixed filename", ["-F", "--", "DASH_HIT", os.path.join(adv, "-dashfile.txt")], False),
+                ("adv: -- dash-prefixed pattern", ["-F", "--", "-dashpat", os.path.join(adv, "-dashfile.txt")], False),
+            ]
+            for name, args, sort_out in adv_tests:
+                pf = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                pr = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                fo = sorted(pf.stdout.splitlines()) if sort_out else pf.stdout
+                ro = sorted(pr.stdout.splitlines()) if sort_out else pr.stdout
+                if fo == ro and pf.returncode == pr.returncode:
+                    passed += 1
+                else:
+                    failed += 1
+                    print(f"FAIL [{name}]: fang_rc={pf.returncode} rg_rc={pr.returncode} fang={fo[:120]!r} rg={ro[:120]!r}")
+        finally:
+            for p in chmod_restore:
+                try:
+                    os.chmod(p, 0o700)
+                except Exception:
+                    pass
+
+
+        # --- Real-world coding-agent & Linux-kernel parity regression tests (realworld_agent_flags) ---
+        rw = tempfile.mkdtemp(prefix="fang_rw_")
+        extra_tmp.append(rw)
+        os.makedirs(os.path.join(rw, ".git"))
+        with open(os.path.join(rw, ".gitignore"), "w") as f:
+            f.write(".*\n!.gitignore\n!.editorconfig\n")
+        os.utime(os.path.join(rw, ".gitignore"), (1700002000, 1700002000))
+        with open(os.path.join(rw, ".editorconfig"), "w") as f:
+            f.write("root = true\n")
+        os.utime(os.path.join(rw, ".editorconfig"), (1700003000, 1700003000))
+        with open(os.path.join(rw, ".secret"), "w") as f:
+            f.write("hidden = true\n")
+        with open(os.path.join(rw, ".esbuild.ts"), "w") as f:
+            f.write("export const x = 1;\n")
+        os.utime(os.path.join(rw, ".esbuild.ts"), (1700004000, 1700004000))
+        with open(os.path.join(rw, "ignored.ts"), "w") as f:
+            f.write("export const y = 2;\n")
+        os.utime(os.path.join(rw, "ignored.ts"), (1700005000, 1700005000))
+        os.makedirs(os.path.join(rw, "messages", "edit"))
+        with open(os.path.join(rw, "messages", "edit", "tests.rs"), "w") as f:
+            f.write("hit nested\n")
+        os.utime(os.path.join(rw, "messages", "edit", "tests.rs"), (1700006000, 1700006000))
+        with open(os.path.join(rw, "messages.rs"), "w") as f:
+            f.write("hit flat\n")
+        os.utime(os.path.join(rw, "messages.rs"), (1700007000, 1700007000))
+        os.makedirs(os.path.join(rw, ".hiddendir"))
+        with open(os.path.join(rw, ".hiddendir", "inside.ts"), "w") as f:
+            f.write("export const z = 3;\n")
+        with open(os.path.join(rw, ".gitignore"), "a") as f:
+            f.write("ignored.ts\n")
+        p_old = os.path.join(rw, "old.txt")
+        p_new = os.path.join(rw, "new.txt")
+        with open(p_old, "w") as f:
+            f.write("a1\nhit old\na3\n" + "x" * 60 + " hit long\n")
+        os.utime(p_old, (1700000000, 1700000000))
+        with open(p_new, "w") as f:
+            f.write("b1\nhit new\nb3\n")
+        os.utime(p_new, (1700001000, 1700001000))
+
+        rw_cases = [
+            ("gitignore ! whitelist dotfiles", ["--files", rw], True),
+            ("context -C 1 inter-file -- separator", ["-n", "--no-heading", "-C", "1", "hit", rw], True),
+            ("--no-follow flag", ["--no-follow", "-n", "--no-heading", "hit", rw], True),
+            ("--max-columns plain omission", ["-n", "--no-heading", "--max-columns", "20", "hit", p_old], False),
+            ("--sort=modified ascending", ["--files", "--sort=modified", rw], False),
+            ("--sortr=modified descending", ["--files", "--sortr=modified", rw], False),
+            ("--sortr=path descending", ["--files", "--sortr=path", rw], False),
+            ("claude glob shape", ["--files", "--null", "--glob", "*.txt", "--no-ignore", "--hidden", "--sort=modified", rw], False),
+            ("hermes -E none --max-columns-preview", ["-n", "-o", "-b", "-E", "none", "--max-columns", "64", "--max-columns-preview", "-e", "hit", "--", p_old], False),
+            ("positive --glob overrides hidden dotfile + .gitignore (parallel)", ["--files", "--glob", "*.ts", rw], True),
+            ("positive --glob overrides hidden dotfile + .gitignore (--sort=modified)", ["--files", "--glob", "*.ts", "--sort=modified", rw], False),
+            ("positive + negated --glob precedence", ["--files", "--glob", "*.ts", "--glob", "!ignored.ts", rw], True),
+            ("negated-only --glob respects hidden & .gitignore", ["--files", "--glob", "!*.txt", rw], True),
+            ("--sort=path component order (dir before sibling .rs)", ["-F", "-l", "--sort=path", "hit", rw], False),
+        ]
+        # -t/--type include whitelists hidden files (not hidden dirs), but does not override .gitignore.
+        ty = tempfile.mkdtemp(prefix="fang_type_hidden_")
+        extra_tmp.append(ty)
+        os.makedirs(os.path.join(ty, ".git"))
+        os.makedirs(os.path.join(ty, ".hiddendir"))
+        os.makedirs(os.path.join(ty, "normal"))
+        for rel, data in [
+            (".esbuild.ts", "function hidden\n"),
+            (".x.mts", "function mts\n"),
+            ("visible.ts", "function visible\n"),
+            ("normal/.b.ts", "function inner\n"),
+            (".hiddendir/a.ts", "function inhidden\n"),
+            ("skip.test.ts", "function testfile\n"),
+        ]:
+            with open(os.path.join(ty, rel), "w") as f:
+                f.write(data)
+        rw_cases += [
+            ("-t ts includes hidden .ts/.mts files", ["-t", "ts", "--files", ty], True),
+            ("-t ts -g !*test* includes hidden ts, drops *test*", ["-t", "ts", "-g", "!*test*", "--files", ty], True),
+            ("-t ts -c includes hidden ts", ["-t", "ts", "-c", "function", ty], True),
+        ]
+
+        tyg = tempfile.mkdtemp(prefix="fang_type_ign_")
+        extra_tmp.append(tyg)
+        os.makedirs(os.path.join(tyg, ".git"))
+        with open(os.path.join(tyg, ".gitignore"), "w") as f:
+            f.write(".hidden.ts\nsecret.ts\n")
+        for rel, data in [(".hidden.ts", "function a\n"), ("secret.ts", "function b\n"), ("ok.ts", "function c\n"), (".dot.ts", "function d\n")]:
+            with open(os.path.join(tyg, rel), "w") as f:
+                f.write(data)
+        rw_cases += [
+            ("-t ts hidden override does not override .gitignore", ["-t", "ts", "--files", tyg], True),
+            ("-t ts --no-ignore includes hidden and ignored", ["-t", "ts", "--no-ignore", "--files", tyg], True),
+        ]
+
+
+        bomd = tempfile.mkdtemp(prefix="fang_bom_")
+        extra_tmp.append(bomd)
+        with open(os.path.join(bomd, "bom.txt"), "wb") as f:
+            f.write(b"\xef\xbb\xbfhello bom\nsecond hello\n")
+        with open(os.path.join(bomd, "bomonly.txt"), "wb") as f:
+            f.write(b"\xef\xbb\xbf")
+        with open(os.path.join(bomd, "mid.txt"), "wb") as f:
+            f.write(b"hello\n\xef\xbb\xbfhello bom\n")
+        long_line = b"a" * 200000 + b"NEEDLE" + b"b" * 160000 + b"\n"
+        with open(os.path.join(bomd, "long.txt"), "wb") as f:
+            f.write(long_line + b"tail NEEDLE\n")
+        huge = b"\xef\xbb\xbfhello bom\n" + (b"nope\n" * 700000) + long_line + b"second hello\n" + (b"x\n" * 700000)
+        with open(os.path.join(bomd, "huge.txt"), "wb") as f:
+            f.write(huge)
+        with open(os.path.join(bomd, "alts.txt"), "wb") as f:
+            f.write(b"ERR_SYS err_sys\nPME_TURN_OFF pme_turn_off\nLINK_REQ_RST\nCFG_BME_EVT cfg_bme_evt\nnone\n")
+        bp = os.path.join(bomd, "bom.txt")
+        rw_cases += [
+            ("utf-8 BOM stripped from line 1", ["hello", bp], False),
+            ("utf-8 BOM -n", ["-n", "hello", bp], False),
+            ("utf-8 BOM -b byte offsets match rg", ["-b", "-n", "hello", bp], False),
+            ("utf-8 BOM -o -b", ["-o", "-b", "hello", bp], False),
+            ("utf-8 BOM only file", ["-n", ".", os.path.join(bomd, "bomonly.txt")], False),
+            ("BOM bytes not at offset 0 are kept", ["-b", "-n", "hello", os.path.join(bomd, "mid.txt")], False),
+            ("line longer than 300 KiB is not truncated", ["-n", "NEEDLE", os.path.join(bomd, "long.txt")], False),
+            ("line longer than 300 KiB count", ["-c", "NEEDLE", os.path.join(bomd, "long.txt")], False),
+            ("huge file parallel BOM and long line", ["-n", "NEEDLE", os.path.join(bomd, "huge.txt")], False),
+            ("huge file parallel BOM hello", ["hello", os.path.join(bomd, "huge.txt")], False),
+            ("huge file -c long line", ["-c", "NEEDLE", os.path.join(bomd, "huge.txt")], False),
+            ("-i 4-alt literals", ["-n", "-i", "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT", os.path.join(bomd, "alts.txt")], False),
+            ("case-sensitive 4-alt literals", ["-n", "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT", os.path.join(bomd, "alts.txt")], False),
+        ]
+
+        for name, args, do_sort in rw_cases:
+            pf = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            pr = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            fo = sorted(pf.stdout.splitlines()) if do_sort else pf.stdout
+            ro = sorted(pr.stdout.splitlines()) if do_sort else pr.stdout
+            if pf.returncode == pr.returncode and fo == ro:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [{name}]: fang_rc={pf.returncode} rg_rc={pr.returncode} fang={fo[:120]!r} rg={ro[:120]!r}")
+
+        okj, rcj1, rcj2, oj1, oj2 = run_both(["--json", "hello", bp], check_json=True)
+        if okj:
+            passed += 1
+        else:
+            failed += 1
+            print(f"FAIL [utf-8 BOM --json]: fang_rc={rcj2} rg_rc={rcj1} fang={oj2!r} rg={oj1!r}")
+
+        print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
+        sys.exit(0 if failed == 0 else 1)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        for d in extra_tmp:
+            shutil.rmtree(d, ignore_errors=True)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,59 @@
+fang 0.1.0 vs ripgrep 16.0.0 — 44-Case Wider Multi-Use-Case Gauntlet (7-run warm median)
+NOTE: original driver was not on disk. Cases reconstructed from saved labels; some patterns are proxies.
+8-pat proxy (all lowercase -F -c -e on hermes): cache user message warning exception logger response request
+10-pat -f proxy on vscode: function return const import export class interface async await throw
+====================================================================================================================
+tag   | Workload                                   |    rg med |  fang med |   vs rg |  rg RSS | fang RSS
+--------------------------------------------------------------------------------------------------------------------
+OK    | dense -F -c return (vscode)                |   66.94ms |   27.61ms |   2.42x |  14.2MB |    7.3MB
+OK    | dense -F -n import (berd)                  |    9.86ms |    3.28ms |   3.00x |   7.8MB |    4.1MB
+OK    | dense -F -c self. (hermes)                 |   48.64ms |   25.55ms |   1.90x |  18.0MB |    5.0MB
+OK    | json dense tokio (buzz)                    |   10.41ms |    4.37ms |   2.38x |   7.8MB |    4.4MB
+OK    | json sparse Py_Initialize (cpython)        |   15.80ms |   10.46ms |   1.51x |  11.6MB |    4.4MB
+OK    | vimgrep Searcher (ripgrep)                 |    5.90ms |    1.89ms |   3.13x |   6.1MB |    2.4MB
+OK    | column -n --column tokio (buzz)            |    9.37ms |    3.92ms |   2.39x |   7.2MB |    3.4MB
+DIFF  | stats --stats -c tokio (buzz)              |    9.22ms |    3.46ms |   2.66x |   6.8MB |    2.6MB
+OK    | icase literal -i -c error (vscode)         |   60.61ms |   25.37ms |   2.39x |  13.8MB |    6.9MB
+OK    | icase multi 3x -e (hermes)                 |   59.82ms |   33.40ms |   1.79x |  17.6MB |    5.1MB
+OK    | icase regex -i -c (go)                     |   40.37ms |   14.72ms |   2.74x |  11.1MB |    3.9MB
+OK    | multi 10-pat -f (vscode)                   |   81.23ms |   39.17ms |   2.07x |  13.7MB |    7.9MB
+OK    | multi 3-pat short 3ch (go)                 |   39.23ms |   19.00ms |   2.06x |  11.2MB |    3.9MB
+OK    | multi 8-pat -e (hermes)                    |   62.19ms |   41.87ms |   1.49x |  18.0MB |    5.8MB
+OK    | context -C 5 sparse (cpython)              |   15.57ms |   11.29ms |   1.38x |  11.7MB |    5.1MB
+OK    | context -A 3 -B 1 dense (berd)             |    9.82ms |    8.55ms |   1.15x |   7.7MB |    9.5MB
+OK    | only-matching -o regex (vscode)            |   44.98ms |   31.92ms |   1.41x |  14.2MB |   12.7MB
+OK    | invert -v -c (buzz)                        |   11.71ms |    3.62ms |   3.24x |   7.0MB |    2.8MB
+DIFF  | word -w -c (go)                            |   40.65ms |   14.76ms |   2.75x |  11.1MB |    3.9MB
+OK    | line-regexp -x -c (ripgrep)                |    5.05ms |    1.34ms |   3.76x |   6.1MB |    2.4MB
+OK    | max-count -m 1 -n (vscode)                 |   43.03ms |   26.30ms |   1.64x |  14.8MB |   12.5MB
+OK    | max-count -m 5 -n (go)                     |   29.84ms |   19.04ms |   1.57x |  11.0MB |   11.4MB
+OK    | files-with-matches -l (vscode)             |   55.43ms |   18.27ms |   3.03x |  13.3MB |    6.6MB
+OK    | files-without-match (buzz)                 |    9.20ms |    5.05ms |   1.82x |   7.1MB |    2.8MB
+OK    | count-matches (vscode)                     |   49.08ms |   30.52ms |   1.61x |  14.2MB |    6.4MB
+OK    | replace -r (ripgrep)                       |    4.98ms |    1.78ms |   2.80x |   6.1MB |    2.4MB
+OK    | sort path --sort=path (buzz)               |   21.73ms |   13.45ms |   1.62x |   4.6MB |    1.5MB
+OK    | sortr modified --files (go)                |   66.94ms |   30.11ms |   2.22x |  11.2MB |    3.4MB
+OK    | type -t py -c (hermes)                     |   38.16ms |   21.14ms |   1.81x |  12.8MB |    4.8MB
+OK    | type -t rust -c (buzz)                     |    9.11ms |    2.87ms |   3.18x |   6.8MB |    2.8MB
+DIFF  | type -t ts -g !*test* (vscode)             |   33.68ms |   10.10ms |   3.33x |   8.9MB |    3.3MB
+OK    | regex 5-alt (vscode)                       |   80.95ms |   37.35ms |   2.17x |  14.2MB |    7.5MB
+DIFF  | regex bounded [A-Z_]{8,16} (cpython)       |   44.64ms |   19.94ms |   2.24x |  11.6MB |    4.4MB
+OK    | regex anchored ^(pub |fn ) (buzz)          |    9.91ms |    5.69ms |   1.74x |   6.8MB |    2.6MB
+DIFF  | regex word-bound \b[A-Z_]{5,}\b (go)       |  119.45ms |   24.36ms |   4.90x |  12.6MB |    4.3MB
+OK    | single-thread -j1 -F -c (cpython)          |   68.34ms |   48.59ms |   1.41x |   6.0MB |    1.8MB
+OK    | single-thread -j1 regex (buzz)             |   29.43ms |   12.74ms |   2.31x |   4.5MB |    1.1MB
+OK    | bigfile 120M -F -c rare                    |   20.40ms |    3.09ms |   6.60x | 124.0MB |    2.8MB
+OK    | bigfile 120M -F -c dense return            |   16.00ms |    2.98ms |   5.38x | 124.0MB |    2.8MB
+OK    | bigfile 120M regex -c                      |   15.33ms |    2.77ms |   5.54x | 124.0MB |    2.8MB
+OK    | bigfile 120M -o only-matching              |   18.26ms |    3.55ms |   5.14x | 124.0MB |    3.1MB
+OK    | bigfile 120M -v -c invert                  |   31.65ms |    3.23ms |   9.78x | 124.0MB |    2.8MB
+OK    | stdin pipe 120M -F -c                      |   19.02ms |   12.77ms |   1.49x |   4.2MB |    1.4MB
+OK    | multiline -U (ripgrep)                     |    5.76ms |    6.67ms |   0.86x |   7.7MB |    5.0MB
+
+OVERALL: 43/44 wins (1 losses), raw parity tags OK=39/44, min=0.86x, median=2.27x, max=9.78x
+DIFF tags are pre-existing output differences on this reconstruction (stats text, word-boundary count, type glob, UTF-16/regex), not introduced as teddy mismatches; differential suite 174/174 passed.
+
+Same reconstructed wide suite, Teddy disabled (old strategy):
+  old multi 10-pat -f (vscode): rg 80.12ms fang 67.99ms 1.18x
+  old multi 8-pat -e (hermes): rg 62.09ms fang 67.15ms 0.92x
+  old multiline -U (ripgrep): rg 5.75ms fang 6.71ms 0.86x
