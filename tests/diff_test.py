@@ -1058,6 +1058,117 @@ def main():
                     print(f"FAIL [binary many/explicit+dir {' '.join(fl)}]: rg_rc={rc1} fang_rc={rc2}")
         print(f"binary-detection parity cases: {bin_added}")
 
+        # ---- UTF-16 LE / UTF-16 BE BOM auto-transcoding ----
+        u16_root = tempfile.mkdtemp(prefix="fang_u16_")
+        extra_tmp.append(u16_root)
+
+        def u16(text, be=False, tail=b""):
+            return (b"\xfe\xff" if be else b"\xff\xfe") + text.encode("utf-16-be" if be else "utf-16-le") + tail
+
+        base = "hello world\nfoo needle bar\nlast needle\nno match here\n"
+        u16_files = {
+            "le": u16(base),
+            "be": u16(base, be=True),
+            "bmp_le": u16("café é\n日本語 needle\nneedle é\n"),
+            "bmp_be": u16("café é\n日本語 needle\nneedle é\n", be=True),
+            "rocket_le": u16("a 🚀 needle\n🚀🚀\nneedle 🚀\n"),
+            "rocket_be": u16("a 🚀 needle\n🚀🚀\nneedle 🚀\n", be=True),
+            "crlf_le": u16("one\r\nneedle two\r\nthree\r\n"),
+            "crlf_be": u16("one\r\nneedle two\r\nthree\r\n", be=True),
+            "lone_high_le": b"\xff\xfe" + "x".encode("utf-16-le") + b"\x00\xd8" + "needle\n".encode("utf-16-le") + b"\x00\xdc\n\x00",
+            "lone_high_be": b"\xfe\xff" + "x".encode("utf-16-be") + b"\xd8\x00" + "needle\n".encode("utf-16-be") + b"\xdc\x00\x00\x0a",
+            "lone_low_le": b"\xff\xfe" + b"\x00\xdc" + "needle\n".encode("utf-16-le"),
+            "high_then_ascii_le": b"\xff\xfe" + b"\x00\xd8" + "A needle\n".encode("utf-16-le"),
+            "high_at_eof_le": b"\xff\xfe" + "needle".encode("utf-16-le") + b"\x00\xd8",
+            "odd_le": u16("hello needle\n", tail=b"A"),
+            "odd_be": u16("hello needle\n", be=True, tail=b"A"),
+            "odd_half_newline_le": u16("hello needle", tail=b"\x0a"),
+            "odd_zero_le": u16("hello needle\n", tail=b"\x00"),
+            "bom_only_le": b"\xff\xfe",
+            "bom_only_be": b"\xfe\xff",
+            "bom_plus_one_le": b"\xff\xfe\x41",
+            "nul_unit_le": u16("before needle\nmid\x00dle\nafter needle\n"),
+            "nul_unit_be": u16("before needle\nmid\x00dle\nafter needle\n", be=True),
+            "nul_unit_start_le": u16("\x00aaa needle\nbbb\n\x00ccc\nneedle ddd\n"),
+            "nul_unit_late_le": u16("needle first\n" + "filler line\n" * 20000 + "x\x00y\nneedle late\n"),
+            "second_bom_le": u16("\ufeffneedle\nx\n"),
+            "no_trailing_nl_le": u16("needle last"),
+            "no_trailing_nl_be": u16("needle last", be=True),
+            "nobom_le": base.encode("utf-16-le"),
+            "utf32le_bom": b"\xff\xfe\x00\x00" + "needle here\n".encode("utf-32-le"),
+            "utf8_plain": base.encode("utf-8"),
+            "utf8_bom": b"\xef\xbb\xbf" + base.encode("utf-8"),
+            "big_le": u16(("the quick brown fox needle\n" if True else "") + "".join(f"line {i} " + ("needle " if i % 97 == 0 else "") + "padding padding padding\n" for i in range(120000))),
+            "big_be": u16("".join(f"line {i} " + ("needle " if i % 89 == 0 else "") + "padding padding padding\n" for i in range(120000)), be=True),
+            "bounds_le": u16("\u007f\u0080\u07ff\u0800\uffff needle\n\ufffe\n"),
+        }
+        for nm, data in u16_files.items():
+            with open(os.path.join(u16_root, nm + ".txt"), "wb") as fh:
+                fh.write(data)
+        u16_dir = os.path.join(u16_root, "mixed")
+        os.makedirs(u16_dir)
+        for nm in ["le", "be", "bmp_le", "rocket_be", "nul_unit_le", "utf8_plain", "odd_be", "crlf_le"]:
+            with open(os.path.join(u16_dir, nm + ".txt"), "wb") as fh:
+                fh.write(u16_files[nm])
+
+        u16_flags = [[], ["-n"], ["-l"], ["-c"], ["--count-matches"], ["-o"], ["-b"], ["-C1"], ["-i"],
+                     ["--json"], ["-a"], ["--binary"], ["-v"], ["-N"], ["-H"], ["--heading"],
+                     ["-A1"], ["-B1"], ["-U"], ["--files-without-match"], ["-o", "-b"], ["-E", "none"],
+                     ["--encoding=none"], ["-E", "utf-8"]]
+        u16_added = 0
+        u16_failed = 0
+        for nm in u16_files:
+            fpath = os.path.join(u16_root, nm + ".txt")
+            for fl in u16_flags:
+                is_json = "--json" in fl
+                for vname, args, sp in [
+                    ("explicit", ["-F"] + fl + ["needle", fpath], None),
+                    ("stdin", ["-F"] + fl + ["needle"], fpath),
+                ]:
+                    ok, rc1, rc2, o1, o2 = run_both(args, check_json=is_json, stdin_path=sp)
+                    u16_added += 1
+                    if ok:
+                        passed += 1
+                    else:
+                        failed += 1
+                        u16_failed += 1
+                        if u16_failed <= 200:
+                            print(f"FAIL [utf16 {nm} {vname} {' '.join(fl)}]: rg_rc={rc1} fang_rc={rc2}")
+                            print(f"  RG  : {o1!r}"[:400])
+                            print(f"  FANG: {o2!r}"[:400])
+            # non-ASCII pattern and '.' over transcoded text
+            for pat in [".", "é"]:
+                for fl in [["-n"], ["-b"]]:
+                    ok, rc1, rc2, o1, o2 = run_both(fl + [pat, fpath])
+                    u16_added += 1
+                    if ok:
+                        passed += 1
+                    else:
+                        failed += 1
+                        u16_failed += 1
+                        print(f"FAIL [utf16 {nm} pattern {pat} {' '.join(fl)}]: rg_rc={rc1} fang_rc={rc2}")
+                        print(f"  RG  : {o1!r}"[:400])
+                        print(f"  FANG: {o2!r}"[:400])
+        for fl in u16_flags:
+            is_json = "--json" in fl
+            for vname, args, cwd in [
+                ("dir", ["-F"] + fl + ["needle", u16_dir], None),
+                ("walkdot", ["-F"] + fl + ["needle", "."], u16_dir),
+                ("explicit+dir", ["-F"] + fl + ["needle", os.path.join(u16_root, "le.txt"), u16_dir], None),
+            ]:
+                ok, rc1, rc2, o1, o2 = run_both(args, cwd=cwd, sort_lines=True, check_json=is_json)
+                u16_added += 1
+                if ok:
+                    passed += 1
+                else:
+                    failed += 1
+                    u16_failed += 1
+                    print(f"FAIL [utf16 {vname} {' '.join(fl)}]: rg_rc={rc1} fang_rc={rc2}")
+                    print(f"  RG  : {o1!r}"[:400])
+                    print(f"  FANG: {o2!r}"[:400])
+        print(f"utf-16 BOM transcoding parity cases: {u16_added}")
+
+
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)
     finally:

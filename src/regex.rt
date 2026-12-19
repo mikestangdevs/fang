@@ -1735,6 +1735,8 @@ pub struct NfaScratch {
     pub bytes_read: usize,
     /// Copy of the bytes read from the current file (only while stop_on_nul).
     pub file_cache: Vec<u8>,
+    /// UTF-16 transcoded files: decoded byte length of each transcoder read (empty otherwise).
+    pub utf16_chunks: Vec<usize>,
 }
 
 impl NfaScratch {
@@ -1756,6 +1758,7 @@ impl NfaScratch {
             nul_off: 0,
             bytes_read: 0,
             file_cache: Vec::new(),
+            utf16_chunks: Vec::new(),
         }
     }
 

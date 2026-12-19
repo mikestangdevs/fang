@@ -128,12 +128,57 @@ pub fn simulate_fills(
     let mut reads = 0usize;
     let mut last_sunk = 0usize;
     let mut after_left = 0usize;
+    let chunked = !scratch.utf16_chunks.is_empty();
+    let mut chunk_idx = 0usize;
+    let mut src_pos = 0usize; // decoded bytes delivered by the transcoder so far
     loop {
         let fill_start = pos_abs;
         let mut binary: Option<usize> = None;
         let mut eof = false;
         loop {
             let free = cap - buf_len;
+            if chunked {
+                // one underlying read == one transcoder read
+                while chunk_idx < scratch.utf16_chunks.len() && scratch.utf16_chunks[chunk_idx] == 0 {
+                    chunk_idx += 1;
+                }
+                if chunk_idx >= scratch.utf16_chunks.len() || src_pos >= n {
+                    eof = true;
+                    break;
+                }
+                let want = scratch.utf16_chunks[chunk_idx];
+                chunk_idx += 1;
+                let start = src_pos;
+                let end = if start + want < n { start + want } else { n };
+                src_pos = end;
+                reads += 1;
+                while buf_len + (end - start) > cap {
+                    cap *= 2;
+                }
+                let oldend = buf_len;
+                // place the read bytes into the line buffer (capacity grows as needed)
+                let piece = &data[start..end];
+                let _ = oldend;
+                let _ = piece;
+                if quit {
+                    if let Some(i) = find_nul(&data[start..end]) {
+                        binary = Some(start + i);
+                        buf_len = oldend + i;
+                        break;
+                    }
+                    buf_len += end - start;
+                } else {
+                    if let Some(i) = find_nul(&data[start..end]) {
+                        binary = Some(start + i);
+                    }
+                    buf_len += end - start;
+                }
+                let has_nl = memchr_nl(&data[start..end]) || (!quit && binary.is_some());
+                if has_nl {
+                    break;
+                }
+                continue;
+            }
             if free == 0 {
                 cap *= 2;
                 continue;

@@ -8,6 +8,7 @@ mod search;
 mod types;
 mod walk;
 mod binary;
+mod encoding;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -218,6 +219,7 @@ fn main() -> ExitCode {
     let mut hidden = false;
     let mut search_binary = false;
     let mut binary_flag = false;
+    let mut no_encoding = false;
     let mut follow_symlinks = false;
     let mut max_depth: Option<usize> = None;
     let mut sort_mode: u8 = 0; // 0=none, 1=path, 2=modified, 3=accessed, 4=created
@@ -444,14 +446,16 @@ fn main() -> ExitCode {
         if a == "-E" || a == "--encoding" {
             if i + 1 >= args.len() { return fail("--encoding requires a value"); }
             match args[i + 1].as_str() {
-                "none" | "auto" | "utf-8" | "utf8" | "UTF-8" => {}
+                "none" => no_encoding = true,
+                "auto" | "utf-8" | "utf8" | "UTF-8" => no_encoding = false,
                 _ => return fail("unsupported --encoding (supported: none, auto, utf-8)"),
             }
             i += 2; continue;
         }
         if a.starts_with("--encoding=") {
             match &a[11..] {
-                "none" | "auto" | "utf-8" | "utf8" | "UTF-8" => {}
+                "none" => no_encoding = true,
+                "auto" | "utf-8" | "utf8" | "UTF-8" => no_encoding = false,
                 _ => return fail("unsupported --encoding (supported: none, auto, utf-8)"),
             }
             i += 1; continue;
@@ -724,6 +728,7 @@ fn main() -> ExitCode {
         search_binary,
         binary_flag,
         explicit_mmap,
+        no_encoding,
         follow_symlinks,
         max_depth,
         sort_mode,

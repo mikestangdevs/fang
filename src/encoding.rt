@@ -1,0 +1,391 @@
+// fang - ripgrep 16.0.0 compatible UTF-16LE / UTF-16BE BOM auto-transcoding
+#![dialect(Rust)]
+
+use std::simd::prelude::*;
+
+/// 0 = no UTF-16 BOM, 1 = UTF-16LE (FF FE), 2 = UTF-16BE (FE FF).
+#[inline]
+pub fn bom_kind(b0: u8, b1: u8) -> u8 {
+    if b0 == 0xFF && b1 == 0xFE {
+        1
+    } else if b0 == 0xFE && b1 == 0xFF {
+        2
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    let ol = out.len();
+    if ol + bytes.len() <= out.capacity() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().add(ol), bytes.len());
+            out.set_len(ol + bytes.len());
+        }
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+#[inline(always)]
+fn push_cp(out: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        put(out, &[cp as u8]);
+    } else if cp < 0x800 {
+        put(out, &[(0xC0 | (cp >> 6)) as u8, (0x80 | (cp & 0x3F)) as u8]);
+    } else if cp < 0x10000 {
+        put(out, &[
+            (0xE0 | (cp >> 12)) as u8,
+            (0x80 | ((cp >> 6) & 0x3F)) as u8,
+            (0x80 | (cp & 0x3F)) as u8,
+        ]);
+    } else {
+        put(out, &[
+            (0xF0 | (cp >> 18)) as u8,
+            (0x80 | ((cp >> 12) & 0x3F)) as u8,
+            (0x80 | ((cp >> 6) & 0x3F)) as u8,
+            (0x80 | (cp & 0x3F)) as u8,
+        ]);
+    }
+}
+
+/// Transcodes the body of a UTF-16 file (BOM already removed) and records, in
+/// `chunks`, the decoded byte length produced by each read of ripgrep's
+/// transcoder (encoding_rs_io DecodeReaderBytes with an 8 KiB internal buffer:
+/// the first underlying read is 8 KiB including the 2 BOM bytes, later reads are
+/// 8 KiB; a trailing odd byte or leading half of a surrogate pair at the end of
+/// a non-final read is carried over to the next read).
+/// Transcodes without recording transcoder read boundaries.
+pub fn transcode_utf16(src: &[u8], be: bool) -> Vec<u8> {
+    transcode_utf16_plain(src, be)
+}
+
+/// Records decoded lengths of ripgrep transcoder reads (see transcode_utf16_chunks).
+pub fn utf16_chunk_lengths(src: &[u8], be: bool, chunks: &mut Vec<usize>) {
+    let mut sink = transcode_utf16_chunks(src, be, chunks);
+    sink.clear();
+}
+
+pub fn transcode_utf16_chunks(src: &[u8], be: bool, chunks: &mut Vec<usize>) -> Vec<u8> {
+    let n = src.len();
+    chunks.clear();
+    let mut ps = 0usize; // piece start
+    let mut re = if n < 8190 { n } else { 8190 }; // end of bytes read so far
+    loop {
+        let last = re >= n;
+        let mut e = re;
+        if !last {
+            if (e - ps) % 2 == 1 {
+                e -= 1;
+            } else if e - ps >= 2 {
+                let u = unit_at(src, e - 2, be);
+                if u >= 0xD800 && u < 0xDC00 {
+                    e -= 2;
+                }
+            }
+        }
+        chunks.push(decoded_len(&src[ps..e], be, last));
+        if last {
+            break;
+        }
+        let carry = re - e;
+        ps = e;
+        let add = 8192 - carry;
+        re = if re + add < n { re + add } else { n };
+        if re <= ps {
+            re = n;
+        }
+    }
+    transcode_utf16_plain(src, be)
+}
+
+#[inline]
+fn unit_at(src: &[u8], i: usize, be: bool) -> u32 {
+    if be {
+        ((src[i] as u32) << 8) | (src[i + 1] as u32)
+    } else {
+        (src[i] as u32) | ((src[i + 1] as u32) << 8)
+    }
+}
+
+/// Length in bytes of the UTF-8 produced by decoding one transcoder read.
+fn decoded_len(piece: &[u8], be: bool, last: bool) -> usize {
+    let n = piece.len();
+    let mut i = 0usize;
+    let mut len = 0usize;
+    while i < n {
+        if i + 1 >= n {
+            if last {
+                len += 3;
+            }
+            break;
+        }
+        let u = unit_at(piece, i, be);
+        if u < 0x80 {
+            len += 1;
+            i += 2;
+        } else if u < 0x800 {
+            len += 2;
+            i += 2;
+        } else if u >= 0xD800 && u < 0xDC00 && i + 3 < n {
+            let lo = unit_at(piece, i + 2, be);
+            if lo >= 0xDC00 && lo < 0xE000 {
+                len += 4;
+                i += 4;
+            } else {
+                len += 3;
+                i += 2;
+            }
+        } else {
+            len += 3;
+            i += 2;
+        }
+    }
+    len
+}
+
+fn transcode_utf16_plain(src: &[u8], be: bool) -> Vec<u8> {
+    let n = src.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n / 2 + n / 4 + 16);
+    let mut i = 0usize;
+    let even_idx = Simd::<u8, 32>::from_array([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let odd_idx = Simd::<u8, 32>::from_array([
+        1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let pack_idx = if be { odd_idx } else { even_idx };
+    let non_ascii_mask = if be { 0x80FFu16 } else { 0xFF80u16 };
+    let limit = Simd::<u16, 16>::splat(non_ascii_mask);
+    let zero16 = Simd::<u16, 16>::splat(0);
+    while i + 32 <= n {
+        let v = Simd::<u8, 32>::from_slice(&src[i..i + 32]);
+        let w: Simd<u16, 16> = unsafe { std::mem::transmute(v) };
+        if (w & limit) == zero16 {
+            let ol = out.len();
+            unsafe {
+                pack_ascii32(src.as_ptr().add(i), be, out.as_mut_ptr().add(ol));
+                out.set_len(ol + 16);
+            }
+            i += 32;
+            continue;
+        }
+        // Non-ASCII block: decode 16 code units scalar.
+        let stop = i + 32;
+        while i < stop {
+            i = decode_one(src, i, be, &mut out);
+        }
+    }
+    while i < n {
+        i = decode_one(src, i, be, &mut out);
+    }
+    out
+}
+
+/// Decodes one UTF-16 code unit (or surrogate pair) at byte offset i.
+/// Returns the next byte offset.
+#[inline]
+fn decode_one(src: &[u8], i: usize, be: bool, out: &mut Vec<u8>) -> usize {
+    let n = src.len();
+    if i + 1 >= n {
+        // trailing odd byte
+        put(out, &[0xEF, 0xBF, 0xBD]);
+        return n;
+    }
+    let u = if be {
+        ((src[i] as u32) << 8) | (src[i + 1] as u32)
+    } else {
+        (src[i] as u32) | ((src[i + 1] as u32) << 8)
+    };
+    if u < 0xD800 || u >= 0xE000 {
+        push_cp(out, u);
+        return i + 2;
+    }
+    if u < 0xDC00 && i + 3 < n {
+        let lo = if be {
+            ((src[i + 2] as u32) << 8) | (src[i + 3] as u32)
+        } else {
+            (src[i + 2] as u32) | ((src[i + 3] as u32) << 8)
+        };
+        if lo >= 0xDC00 && lo < 0xE000 {
+            let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+            push_cp(out, cp);
+            return i + 4;
+        }
+    }
+    put(out, &[0xEF, 0xBF, 0xBD]);
+    i + 2
+}
+
+/// Streaming UTF-16 -> UTF-8 transcoder state (carries an odd trailing byte or a
+/// trailing high surrogate across input chunks).
+pub struct Utf16Stream {
+    pub be: bool,
+    pend: [u8; 4],
+    pend_len: usize,
+}
+
+/// Appends one packed 16-byte ASCII block.
+#[inline(always)]
+/// Packs the ASCII bytes of 16 UTF-16 code units (32 bytes at `src`) into 16
+/// bytes at `dst` using SWAR compaction. Caller guarantees all units are ASCII.
+#[inline(always)]
+unsafe fn pack_ascii32(src: *const u8, be: bool, dst: *mut u8) {
+    let mut k = 0usize;
+    while k < 4 {
+        let mut x = std::ptr::read_unaligned(src.add(k * 8) as *const u64);
+        if be {
+            x = (x >> 8) & 0x00FF00FF00FF00FFu64;
+        } else {
+            x = x & 0x00FF00FF00FF00FFu64;
+        }
+        x = (x | (x >> 8)) & 0x0000FFFF0000FFFFu64;
+        x = (x | (x >> 16)) & 0x00000000FFFFFFFFu64;
+        std::ptr::write_unaligned(dst.add(k * 4) as *mut u32, x as u32);
+        k += 1;
+    }
+}
+
+fn append16(out: &mut Vec<u8>, packed: &[u8; 32]) {
+    let ol = out.len();
+    if ol + 16 <= out.capacity() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(packed.as_ptr(), out.as_mut_ptr().add(ol), 16);
+            out.set_len(ol + 16);
+        }
+    } else {
+        out.extend_from_slice(&packed[..16]);
+    }
+}
+
+impl Utf16Stream {
+    pub fn new(be: bool) -> Utf16Stream {
+        Utf16Stream { be, pend: [0u8; 4], pend_len: 0 }
+    }
+
+    /// Decodes units from `buf`, stopping before an incomplete trailing unit
+    /// unless `last`. Returns the number of bytes consumed.
+    fn decode_region(&self, buf: &[u8], last: bool, out: &mut Vec<u8>) -> usize {
+        let be = self.be;
+        let n = buf.len();
+        let mut i = 0usize;
+        let even_idx = Simd::<u8, 32>::from_array([
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let odd_idx = Simd::<u8, 32>::from_array([
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let pack_idx = if be { odd_idx } else { even_idx };
+        let limit = Simd::<u16, 16>::splat(if be { 0x80FFu16 } else { 0xFF80u16 });
+        let zero16 = Simd::<u16, 16>::splat(0);
+        while i + 32 <= n {
+            let v = Simd::<u8, 32>::from_slice(&buf[i..i + 32]);
+            let w: Simd<u16, 16> = unsafe { std::mem::transmute(v) };
+            if (w & limit) == zero16 {
+                let ol = out.len();
+                if ol + 16 <= out.capacity() {
+                    unsafe {
+                        pack_ascii32(buf.as_ptr().add(i), be, out.as_mut_ptr().add(ol));
+                        out.set_len(ol + 16);
+                    }
+                } else {
+                    out.reserve(16);
+                    let ol = out.len();
+                    unsafe {
+                        pack_ascii32(buf.as_ptr().add(i), be, out.as_mut_ptr().add(ol));
+                        out.set_len(ol + 16);
+                    }
+                }
+                i += 32;
+                continue;
+            }
+            let stop = i + 32;
+            while i < stop {
+                if !last && i + 4 > n {
+                    let u = unit_at(buf, i, be);
+                    if u >= 0xD800 && u < 0xDC00 {
+                        return i;
+                    }
+                }
+                i = decode_one(buf, i, be, out);
+            }
+        }
+        while i + 1 < n {
+            if !last && i + 4 > n {
+                let u = unit_at(buf, i, be);
+                if u >= 0xD800 && u < 0xDC00 {
+                    return i;
+                }
+            }
+            i = decode_one(buf, i, be, out);
+        }
+        if last {
+            while i < n {
+                i = decode_one(buf, i, be, out);
+            }
+        }
+        i
+    }
+
+    /// Transcodes `src` (plus carried bytes) into `out`, holding back an
+    /// incomplete trailing unit. `last` flushes carries as U+FFFD.
+    pub fn push(&mut self, src: &[u8], last: bool, out: &mut Vec<u8>) {
+        out.reserve(src.len() / 2 + src.len() / 4 + 16);
+        let mut s = src;
+        if self.pend_len > 0 {
+            // Fill the carry up to 4 bytes and decode it.
+            let mut tmp = [0u8; 8];
+            let mut tl = 0usize;
+            let mut k = 0usize;
+            while k < self.pend_len {
+                tmp[tl] = self.pend[k];
+                tl += 1;
+                k += 1;
+            }
+            let mut take = 0usize;
+            while tl < 4 && take < s.len() {
+                tmp[tl] = s[take];
+                tl += 1;
+                take += 1;
+            }
+            s = &s[take..];
+            let carry_last = last && s.is_empty();
+            let used = self.decode_region(&tmp[..tl], carry_last, out);
+            if used < tl {
+                // still incomplete: keep tmp[used..tl]
+                let mut m = used;
+                let mut np = 0usize;
+                while m < tl {
+                    self.pend[np] = tmp[m];
+                    np += 1;
+                    m += 1;
+                }
+                self.pend_len = np;
+                if s.is_empty() {
+                    return;
+                }
+                // there is more input but carry did not progress: impossible unless
+                // the carry is a high surrogate and fewer than 4 bytes; fall through
+                // by prepending? handled below only if pend emptied.
+                if self.pend_len > 0 {
+                    return;
+                }
+            }
+            self.pend_len = 0;
+        }
+        let used = self.decode_region(s, last, out);
+        if !last {
+            let mut k = used;
+            while k < s.len() && self.pend_len < 4 {
+                self.pend[self.pend_len] = s[k];
+                self.pend_len += 1;
+                k += 1;
+            }
+        }
+    }
+}

@@ -21,6 +21,7 @@ use crate::search::{
     count_newlines, find_line_end, find_line_start, is_binary_chunk, memchr_byte, push_usize,
 };
 use crate::types::TypeMatcher;
+use crate::encoding::{bom_kind, transcode_utf16, transcode_utf16_chunks, utf16_chunk_lengths, Utf16Stream};
 use crate::binary::{find_nul, memfd_with, read_all_pread, read_all_stream, simulate_fills, fd_has_nul, line_index_of, line_start_of, line_end_of};
 
 const AT_FDCWD: u32 = 0xffffff9cu32;
@@ -95,6 +96,8 @@ pub struct Config {
     pub binary_flag: bool,
     /// Explicit file args use ripgrep's mmap (slice) strategy: only <= 10 path args, all regular files.
     pub explicit_mmap: bool,
+    /// -E none: disable BOM sniffing (no UTF-8 BOM stripping, no UTF-16 transcoding).
+    pub no_encoding: bool,
 }
 
 pub struct RunStats {
@@ -567,9 +570,21 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
             found_any.store(true, Ordering::Relaxed);
             continue;
         }
-        let can_parallel_huge = *size >= HUGE_FILE_THRESHOLD
+        let mut can_parallel_huge = *size >= HUGE_FILE_THRESHOLD
             && cfg.threads > 1
             && can_use_fast_huge_parallel(cfg);
+        if can_parallel_huge && !cfg.no_encoding {
+            // A UTF-16 BOM file must be transcoded first (sequential path).
+            let pfd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+            if pfd >= 0 {
+                let mut hdr = [0u8; 2];
+                let pn = linux::pread64(pfd as u32, &mut hdr, 0usize);
+                unsafe { linux::close(pfd as u32); }
+                if pn >= 2 && bom_kind(hdr[0], hdr[1]) != 0 {
+                    can_parallel_huge = false;
+                }
+            }
+        }
         if can_parallel_huge {
             let (mut matched, par_nul) = search_huge_file_parallel(disp, cpath, *size, cfg, &out_lock, &stats, &had_error);
             if par_nul {
@@ -1729,8 +1744,8 @@ fn worker_loop(
 
 
 #[inline]
-fn strip_leading_utf8_bom(buf: &mut [u8], total: usize) -> usize {
-    if total >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+fn strip_leading_utf8_bom(buf: &mut [u8], total: usize, no_encoding: bool) -> usize {
+    if !no_encoding && total >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
         buf.copy_within(3..total, 0);
         total - 3
     } else {
@@ -1837,7 +1852,7 @@ fn search_fd_fast(
             continue;
         }
         if first_chunk {
-            total = strip_leading_utf8_bom(read_buf, total);
+            total = strip_leading_utf8_bom(read_buf, total, cfg.no_encoding);
             if total == 0 {
                 break;
             }
@@ -2236,7 +2251,7 @@ fn search_fd_general(
             continue;
         }
         if first_chunk {
-            total = strip_leading_utf8_bom(read_buf, total);
+            total = strip_leading_utf8_bom(read_buf, total, cfg.no_encoding);
             if total == 0 {
                 break;
             }
@@ -2660,7 +2675,7 @@ fn search_fd_multiline(
         }
         data.extend_from_slice(&tmp[..n as usize]);
     }
-    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+    if !cfg.no_encoding && data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
         data.drain(..3);
     }
     stats.files_searched.fetch_add(1, Ordering::Relaxed);
@@ -2803,7 +2818,7 @@ fn search_huge_file_parallel(
                 let end = bounds[ci + 1];
                 let tc_ref = &total_count;
                 s.spawn(move || {
-                    let c = count_range_pread(ufd, start, end, &cfg.matcher, cfg.invert_match);
+                    let c = count_range_pread(ufd, start, end, &cfg.matcher, cfg.invert_match, cfg.no_encoding);
                     tc_ref.fetch_add(c, Ordering::Relaxed);
                     let _ = (start, end);
                 });
@@ -3038,7 +3053,7 @@ fn count_matching_lines_in_chunk(chunk: &[u8], matcher: &Matcher, scratch: &mut 
     }
 }
 
-fn count_range_pread(fd: u32, start: usize, end: usize, matcher: &Matcher, invert_match: bool) -> usize {
+fn count_range_pread(fd: u32, start: usize, end: usize, matcher: &Matcher, invert_match: bool, no_encoding: bool) -> usize {
     let mut buf = vec![0u8; 256 * 1024];
     let mut check_bom = start == 0;
     let mut scratch = NfaScratch::new(matcher.prog.len());
@@ -3070,7 +3085,7 @@ fn count_range_pread(fd: u32, start: usize, end: usize, matcher: &Matcher, inver
             continue;
         }
         if check_bom {
-            total = strip_leading_utf8_bom(&mut buf, total);
+            total = strip_leading_utf8_bom(&mut buf, total, no_encoding);
             check_bom = false;
             if total == 0 {
                 break;
@@ -3204,7 +3219,7 @@ fn emit_range_pread_single_pass(
             continue;
         }
         if check_bom {
-            total = strip_leading_utf8_bom(&mut buf, total);
+            total = strip_leading_utf8_bom(&mut buf, total, cfg.no_encoding);
             check_bom = false;
             if total == 0 {
                 break;
@@ -3511,7 +3526,7 @@ fn search_fd_fast_multi(
             continue;
         }
         if first_chunk {
-            total = strip_leading_utf8_bom(read_buf, total);
+            total = strip_leading_utf8_bom(read_buf, total, cfg.no_encoding);
             if total == 0 {
                 break;
             }
@@ -3778,7 +3793,7 @@ fn search_fd_fast_json(
             continue;
         }
         if first_chunk {
-            total = strip_leading_utf8_bom(read_buf, total);
+            total = strip_leading_utf8_bom(read_buf, total, cfg.no_encoding);
             if total == 0 {
                 break;
             }
@@ -3962,7 +3977,7 @@ fn search_fd_fast_dfa_count(
             continue;
         }
         if first_chunk {
-            total = strip_leading_utf8_bom(read_buf, total);
+            total = strip_leading_utf8_bom(read_buf, total, cfg.no_encoding);
             if total == 0 {
                 break;
             }
@@ -4513,7 +4528,368 @@ fn filter_captured_json(cap: &[u8], keep_before: usize, out: &mut Vec<u8>) {
 
 /// Top-level binary-aware search of one already-opened input.
 /// `mode` is one of BIN_*.
+/// Streaming UTF-16 search for the fast literal path when the decoded text has
+/// no NUL: reads the file in small chunks, transcodes incrementally and searches
+/// completed lines, never materialising the whole decoded file. Returns None if
+/// a NUL was decoded or the file is not seekable (caller falls back to the
+/// full transcode path, which implements binary semantics).
+fn search_utf16_streaming(
+    fd: u32,
+    kind: u8,
+    display_path: &[u8],
+    cfg: &Config,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    is_stdin: bool,
+) -> Option<bool> {
+    if cfg.search_binary || !can_use_fast_buffer_scan(cfg) || cfg.matcher.buffer_multi_prefilter().is_some() {
+        return None;
+    }
+    if cfg.matcher.buffer_literal_prefilter().is_none() {
+        return None;
+    }
+    // Only seekable inputs can be re-read by the fallback path.
+    if linux::lseek(fd, 0usize, 1u32) < 0 {
+        return None;
+    }
+    let _ = linux::lseek(fd, 0usize, 0u32);
+    let pre = cfg.matcher.buffer_literal_prefilter().unwrap();
+    let is_exact = cfg.matcher.is_exact_literal;
+    let mut stream = Utf16Stream::new(kind == 2);
+    let mut inbuf = vec![0u8; 256 * 1024];
+    let mut dec: Vec<u8> = Vec::with_capacity(512 * 1024);
+    let mut local_out: Vec<u8> = Vec::new();
+    let mut first_read = true;
+    let mut bom_checked = false;
+    let mut carry = 0usize; // bytes of incomplete line at front of dec
+    let mut line_num = 1usize;
+    let mut match_count = 0usize;
+    let mut total_lines = 0usize;
+    let mut bytes_searched = 0usize;
+    let mut any_match = false;
+    let prev_capture = scratch.capture_no_flush;
+    scratch.capture_no_flush = true;
+    let mut result: Option<bool> = None;
+    loop {
+        let n = linux::read(fd, &mut inbuf);
+        if n < 0 {
+            break;
+        }
+        let nread = n as usize;
+        let eof = nread == 0;
+        let mut src = &inbuf[..nread];
+        if first_read {
+            if src.len() < 2 && !eof {
+                // tiny read; just handle normally
+            }
+            if src.len() >= 2 {
+                src = &src[2..];
+            }
+            first_read = false;
+        }
+        let before = dec.len();
+        stream.push(src, eof, &mut dec);
+        let _ = before;
+        if !bom_checked && (dec.len() >= 3 || eof) {
+            bom_checked = true;
+            if !cfg.no_encoding && dec.len() >= 3 && dec[0] == 0xEF && dec[1] == 0xBB && dec[2] == 0xBF {
+                dec.drain(..3);
+            }
+        }
+        if !bom_checked {
+            if eof { break; }
+            continue;
+        }
+        if find_nul(&dec[carry..]).is_some() {
+            scratch.capture_no_flush = prev_capture;
+            let _ = linux::lseek(fd, 0usize, 0u32);
+            return None;
+        }
+        let total = dec.len();
+        let search_end = if eof {
+            total
+        } else {
+            let mut last_nl = total;
+            while last_nl > carry && dec[last_nl - 1] != b'\n' {
+                last_nl -= 1;
+            }
+            if last_nl == carry && total - carry > 0 && dec[total - 1] != b'\n' {
+                // no complete line yet
+                if eof { total } else {
+                    if dec.len() > 8 * 1024 * 1024 {
+                        // very long line: fall back
+                        scratch.capture_no_flush = prev_capture;
+                        let _ = linux::lseek(fd, 0usize, 0u32);
+                        return None;
+                    }
+                    continue;
+                }
+            } else {
+                last_nl
+            }
+        };
+        let chunk = &dec[..search_end];
+        if cfg.quiet {
+            let hit = if is_exact { pre.find(chunk).is_some() } else { fast_chunk_has_match(chunk, pre, &cfg.matcher, scratch) };
+            if hit {
+                stop_early.store(true, Ordering::Relaxed);
+                any_match = true;
+                result = Some(true);
+                break;
+            }
+        } else if cfg.files_with_matches {
+            let hit = if is_exact { pre.find(chunk).is_some() } else { fast_chunk_has_match(chunk, pre, &cfg.matcher, scratch) };
+            if hit {
+                local_out.extend_from_slice(display_path);
+                local_out.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                any_match = true;
+                result = Some(true);
+                break;
+            }
+        } else if cfg.count_only {
+            bytes_searched += search_end;
+            if cfg.invert_match {
+                total_lines += count_newlines(chunk);
+                if eof && search_end > 0 && chunk[search_end - 1] != b'\n' {
+                    total_lines += 1;
+                }
+            }
+            match_count += fast_count_matching_lines(chunk, pre, is_exact, &cfg.matcher, scratch);
+        } else {
+            let m = fast_emit_matching_lines(
+                chunk,
+                display_path,
+                pre,
+                is_exact,
+                &cfg.matcher,
+                cfg.out.with_filename,
+                cfg.out.line_number,
+                cfg.out.column,
+                cfg.out.null_sep,
+                &mut line_num,
+                &mut local_out,
+                scratch,
+            );
+            if m > 0 {
+                any_match = true;
+            }
+        }
+        if eof {
+            break;
+        }
+        let rem = total - search_end;
+        if rem > 0 {
+            dec.copy_within(search_end..total, 0);
+        }
+        dec.truncate(rem);
+        carry = 0;
+    }
+    scratch.capture_no_flush = prev_capture;
+    let _ = is_stdin;
+    if cfg.count_only && result.is_none() {
+        let final_count = if cfg.invert_match {
+            if total_lines >= match_count { total_lines - match_count } else { 0 }
+        } else {
+            match_count
+        };
+        if cfg.stats {
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            stats.bytes_searched.fetch_add(bytes_searched, Ordering::Relaxed);
+            if final_count > 0 {
+                stats.files_with_match.fetch_add(1, Ordering::Relaxed);
+                stats.matched_lines.fetch_add(final_count, Ordering::Relaxed);
+                stats.total_matches.fetch_add(final_count, Ordering::Relaxed);
+            }
+        }
+        if final_count > 0 {
+            if cfg.out.with_filename {
+                local_out.extend_from_slice(display_path);
+                local_out.push(if cfg.out.null_sep { 0 } else { b':' });
+            }
+            push_usize(&mut local_out, final_count);
+            local_out.push(b'\n');
+            any_match = true;
+        }
+    } else if result.is_none() {
+        stats.files_searched.fetch_add(1, Ordering::Relaxed);
+    }
+    if !local_out.is_empty() {
+        out_buf.extend_from_slice(&local_out);
+    }
+    Some(any_match)
+}
+
+/// Reads a whole regular file with pread64, sizing the buffer from the file
+/// length (via lseek SEEK_END) so large UTF-16 files are not copied repeatedly.
+fn read_all_pread_sized(fd: u32) -> Vec<u8> {
+    let end = linux::lseek(fd, 0usize, 2u32);
+    if end > 0 {
+        let size = end as usize;
+        let mut data: Vec<u8> = Vec::with_capacity(size + 1);
+        let mut got = 0usize;
+        loop {
+            let spare = data.capacity() - got;
+            if spare == 0 {
+                data.reserve(1024 * 1024);
+                continue;
+            }
+            let buf = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().add(got), spare) };
+            let n = linux::pread64(fd, buf, got);
+            if n <= 0 {
+                break;
+            }
+            got += n as usize;
+            unsafe { data.set_len(got); }
+        }
+        return data;
+    }
+    read_all_pread(fd, 0)
+}
+
+/// Reads a stream fully, keeping the bytes read first in prefix.
+fn read_rest_stream(fd: u32, prefix: &[u8]) -> Vec<u8> {
+    let mut data: Vec<u8> = prefix.to_vec();
+    let mut tmp = vec![0u8; 256 * 1024];
+    loop {
+        let n = linux::read(fd, &mut tmp);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&tmp[..n as usize]);
+    }
+    data
+}
+
+/// Entry point for every searched file / stdin: detects a UTF-16LE/BE BOM and
+/// transcodes to UTF-8 (into a memfd) before any binary detection or search, so
+/// the existing searchers see exactly what ripgrep's encoding layer produces.
+/// Files without a UTF-16 BOM take the unchanged path.
 fn search_binary_aware(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    mode: u8,
+    is_stdin: bool,
+    short_read_is_eof: bool,
+) -> bool {
+    if cfg.no_encoding || cfg.files_list_only {
+        return search_binary_aware_raw(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof);
+    }
+    if !is_stdin {
+        let mut hdr = [0u8; 2];
+        let n = linux::pread64(fd, &mut hdr, 0usize);
+        if n < 2 {
+            return search_binary_aware_raw(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof);
+        }
+        let kind = bom_kind(hdr[0], hdr[1]);
+        if kind == 0 {
+            return search_binary_aware_raw(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof);
+        }
+        if let Some(m) = search_utf16_streaming(fd, kind, display_path, cfg, out_buf, scratch, out_lock, stats, stop_early, false) {
+            return m;
+        }
+        if let Some(m) = search_utf16_streaming(fd, kind, display_path, cfg, out_buf, scratch, out_lock, stats, stop_early, true) {
+            return m;
+        }
+        let data = read_all_pread_sized(fd);
+        let text = transcode_utf16(&data[2..], kind == 2);
+        let mut chunks: Vec<usize> = Vec::new();
+        if find_nul(&text).is_some() {
+            utf16_chunk_lengths(&data[2..], kind == 2, &mut chunks);
+        }
+        return search_transcoded(&text, chunks, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, false);
+    }
+    // stdin: regular-file stdin can be peeked with pread without consuming.
+    let mut hdr = [0u8; 2];
+    let pn = linux::pread64(fd, &mut hdr, 0usize);
+    if pn >= 0 {
+        if pn < 2 || bom_kind(hdr[0], hdr[1]) == 0 {
+            return search_binary_aware_raw(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof);
+        }
+        let kind = bom_kind(hdr[0], hdr[1]);
+        let data = read_all_pread_sized(fd);
+        let text = transcode_utf16(&data[2..], kind == 2);
+        let mut chunks: Vec<usize> = Vec::new();
+        if find_nul(&text).is_some() {
+            utf16_chunk_lengths(&data[2..], kind == 2, &mut chunks);
+        }
+        return search_transcoded(&text, chunks, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, true);
+    }
+    // Piped stdin: read the first bytes; only a UTF-16 BOM diverts from the normal path.
+    let mut prefix: Vec<u8> = Vec::with_capacity(2);
+    let mut tmp = [0u8; 2];
+    while prefix.len() < 2 {
+        let want = 2 - prefix.len();
+        let n = linux::read(fd, &mut tmp[..want]);
+        if n <= 0 {
+            break;
+        }
+        prefix.extend_from_slice(&tmp[..n as usize]);
+    }
+    if prefix.len() == 2 && bom_kind(prefix[0], prefix[1]) != 0 {
+        let kind = bom_kind(prefix[0], prefix[1]);
+        let data = read_rest_stream(fd, &prefix);
+        let text = transcode_utf16(&data[2..], kind == 2);
+        let mut chunks: Vec<usize> = Vec::new();
+        if find_nul(&text).is_some() {
+            utf16_chunk_lengths(&data[2..], kind == 2, &mut chunks);
+        }
+        return search_transcoded(&text, chunks, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, true);
+    }
+    if prefix.is_empty() {
+        return search_binary_aware_raw(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof);
+    }
+    // Not UTF-16: replay the consumed prefix in front of the rest through a memfd.
+    let data = read_rest_stream(fd, &prefix);
+    let mfd = memfd_with(&data);
+    if mfd < 0 {
+        return false;
+    }
+    let m = search_binary_aware_raw(mfd as u32, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, true, short_read_is_eof);
+    unsafe { linux::close(mfd as u32); }
+    m
+}
+
+/// Searches transcoded UTF-8 text held in a memfd with the usual binary logic.
+fn search_transcoded(
+    text: &[u8],
+    chunks: Vec<usize>,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    mode: u8,
+    is_stdin: bool,
+) -> bool {
+    let mfd = memfd_with(text);
+    if mfd < 0 {
+        return false;
+    }
+    // ripgrep searches transcoded contents with its buffered reader, never mmap:
+    // explicit UTF-16 files therefore get convert-mode binary semantics.
+    let tmode = if mode == BIN_EXPLICIT_MMAP { BIN_CONVERT } else { mode };
+    let prev_chunks = std::mem::take(&mut scratch.utf16_chunks);
+    scratch.utf16_chunks = chunks;
+    let m = search_binary_aware_raw(mfd as u32, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, tmode, is_stdin, false);
+    scratch.utf16_chunks = prev_chunks;
+    unsafe { linux::close(mfd as u32); }
+    m
+}
+
+fn search_binary_aware_raw(
     fd: u32,
     display_path: &[u8],
     cfg: &Config,
