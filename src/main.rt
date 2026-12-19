@@ -7,6 +7,7 @@ mod regex;
 mod search;
 mod types;
 mod walk;
+mod binary;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -216,6 +217,7 @@ fn main() -> ExitCode {
     let mut no_ignore = false;
     let mut hidden = false;
     let mut search_binary = false;
+    let mut binary_flag = false;
     let mut follow_symlinks = false;
     let mut max_depth: Option<usize> = None;
     let mut sort_mode: u8 = 0; // 0=none, 1=path, 2=modified, 3=accessed, 4=created
@@ -286,7 +288,9 @@ fn main() -> ExitCode {
         if a == "--no-heading" { force_heading = Some(false); i += 1; continue; }
         if a == "--no-ignore" { no_ignore = true; i += 1; continue; }
         if a == "--hidden" { hidden = true; i += 1; continue; }
-        if a == "--text" || a == "-a" { search_binary = true; i += 1; continue; }
+        if a == "--text" || a == "-a" { search_binary = true; binary_flag = false; i += 1; continue; }
+        if a == "--binary" { binary_flag = true; i += 1; continue; }
+        if a == "--no-binary" || a == "--no-text" { binary_flag = false; i += 1; continue; }
         if a == "--follow" { follow_symlinks = true; i += 1; continue; }
         if a == "--no-follow" { follow_symlinks = false; i += 1; continue; }
         if a == "--no-hidden" { hidden = false; i += 1; continue; }
@@ -671,6 +675,22 @@ fn main() -> ExitCode {
         None => stdout_is_tty && !json && !vimgrep,
     };
 
+    // ripgrep mmaps only when at most 10 path args are given and all of them are regular files.
+    let mut explicit_mmap = !paths.is_empty() && paths.len() <= 10;
+    if explicit_mmap {
+        for p in &paths {
+            let cp = walk::make_cstr(p);
+            match walk::stat_full(&cp) {
+                Some((_, _, mode, _)) => {
+                    if mode & 0o170000 != 0o100000 {
+                        explicit_mmap = false;
+                    }
+                }
+                None => explicit_mmap = false,
+            }
+        }
+    }
+
     let cfg = Config {
         matcher,
         out: OutputOpts {
@@ -702,6 +722,8 @@ fn main() -> ExitCode {
         no_ignore,
         hidden,
         search_binary,
+        binary_flag,
+        explicit_mmap,
         follow_symlinks,
         max_depth,
         sort_mode,

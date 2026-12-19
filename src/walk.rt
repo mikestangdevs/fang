@@ -21,6 +21,7 @@ use crate::search::{
     count_newlines, find_line_end, find_line_start, is_binary_chunk, memchr_byte, push_usize,
 };
 use crate::types::TypeMatcher;
+use crate::binary::{find_nul, memfd_with, read_all_pread, read_all_stream, simulate_fills, fd_has_nul, line_index_of, line_start_of, line_end_of};
 
 const AT_FDCWD: u32 = 0xffffff9cu32;
 const O_RDONLY: u32 = 0;
@@ -90,11 +91,16 @@ pub struct Config {
     pub threads: usize,
     pub globs: GlobFilter,
     pub types: TypeMatcher,
+    /// --binary: implicit (recursive) searches use convert semantics instead of quit.
+    pub binary_flag: bool,
+    /// Explicit file args use ripgrep's mmap (slice) strategy: only <= 10 path args, all regular files.
+    pub explicit_mmap: bool,
 }
 
 pub struct RunStats {
     pub files_searched: AtomicUsize,
     pub printed_context_file: AtomicBool,
+    pub printed_heading_file: AtomicBool,
     pub files_with_match: AtomicUsize,
     pub matched_lines: AtomicUsize,
     pub total_matches: AtomicUsize,
@@ -106,6 +112,7 @@ impl RunStats {
         RunStats {
             files_searched: AtomicUsize::new(0),
             printed_context_file: AtomicBool::new(false),
+            printed_heading_file: AtomicBool::new(false),
             files_with_match: AtomicUsize::new(0),
             matched_lines: AtomicUsize::new(0),
             total_matches: AtomicUsize::new(0),
@@ -147,7 +154,7 @@ pub fn write_all_stdout(buf: &[u8]) {
     }
 }
 
-fn make_cstr(s: &[u8]) -> Vec<u8> {
+pub fn make_cstr(s: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(s.len() + 1);
     v.extend_from_slice(s);
     v.push(0);
@@ -202,7 +209,7 @@ fn stat_timestamp(cpath: &[u8], sort_mode: u8) -> (i64, i64) {
 }
 
 /// Returns (st_dev, st_ino, st_mode, st_size)
-fn stat_full(cpath: &[u8]) -> Option<(u64, u64, u32, usize)> {
+pub fn stat_full(cpath: &[u8]) -> Option<(u64, u64, u32, usize)> {
     let mut st = [0u8; 144];
     let rc = linux::stat(cpath, &mut st);
     if rc < 0 {
@@ -537,7 +544,7 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
         let mut rbuf = vec![0u8; READ_BUF_SIZE];
         let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
         let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
-        let matched = search_fd(0, b"<stdin>", cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early);
+        let matched = search_binary_aware(0, b"<stdin>", cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early, BIN_CONVERT, true, false);
         if matched {
             found_any.store(true, Ordering::Relaxed);
         }
@@ -564,7 +571,26 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
             && cfg.threads > 1
             && can_use_fast_huge_parallel(cfg);
         if can_parallel_huge {
-            if search_huge_file_parallel(disp, cpath, *size, cfg, &out_lock, &stats, &had_error) {
+            let (mut matched, par_nul) = search_huge_file_parallel(disp, cpath, *size, cfg, &out_lock, &stats, &had_error);
+            if par_nul {
+                let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
+                let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+                let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+                if fd >= 0 {
+                    let mode = if cfg.explicit_mmap { BIN_EXPLICIT_MMAP } else { BIN_CONVERT };
+                    let data = read_all_pread(fd as u32, *size);
+                    unsafe { linux::close(fd as u32); }
+                    matched = handle_binary_file(&data, disp, cfg, &mut scratch, &stats, mode, false, &mut obuf);
+                    if !obuf.is_empty() && !cfg.quiet {
+                        let _g = out_lock.lock().unwrap();
+                        write_all_stdout(&obuf);
+                    }
+                } else {
+                    report_io_err(disp, fd as isize);
+                    had_error.store(true, Ordering::Relaxed);
+                }
+            }
+            if matched {
                 found_any.store(true, Ordering::Relaxed);
                 if cfg.quiet {
                     stop_early.store(true, Ordering::Relaxed);
@@ -579,7 +605,8 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
                 if *size >= HUGE_FILE_THRESHOLD {
                     let _ = linux::fadvise64(fd as u32, 0, 0, POSIX_FADV_SEQUENTIAL);
                 }
-                let matched = search_fd_explicit(fd as u32, disp, cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early);
+                let mode = if cfg.explicit_mmap { BIN_EXPLICIT_MMAP } else { BIN_CONVERT };
+                let matched = search_binary_aware(fd as u32, disp, cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early, mode, false, false);
                 unsafe { linux::close(fd as u32); }
                 if matched {
                     found_any.store(true, Ordering::Relaxed);
@@ -648,7 +675,8 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
                     let cpath = make_cstr(f);
                     let fd = linux::openat(AT_FDCWD, &cpath, O_RDONLY | O_CLOEXEC, 0);
                     if fd >= 0 {
-                        let matched = search_fd(fd as u32, f, cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early);
+                        let imode = if cfg.binary_flag { BIN_CONVERT } else { BIN_QUIT };
+                        let matched = search_binary_aware(fd as u32, f, cfg, &mut rbuf, &mut obuf, &mut scratch, &out_lock, &stats, &stop_early, imode, false, false);
                         unsafe { linux::close(fd as u32); }
                         if matched {
                             found_any.store(true, Ordering::Relaxed);
@@ -1107,6 +1135,94 @@ fn collect_files_sorted(
     }
 }
 
+fn search_deferred_files(
+    dfd: u32,
+    files: &[(Vec<u8>, Vec<u8>)],
+    cfg: &Config,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    had_error: &AtomicBool,
+    local_fs: bool,
+) -> bool {
+    let nthreads = if cfg.threads < 1 { 1 } else { cfg.threads };
+    let n = files.len();
+    let workers = if nthreads > n { n } else { nthreads };
+    let next = AtomicUsize::new(0);
+    let found = AtomicBool::new(false);
+    thread::scope(|s| {
+        let mut w = 0usize;
+        while w < workers {
+            let next_ref = &next;
+            let found_ref = &found;
+            s.spawn(move || {
+                let _ = linux::close_range_cloexec(u32::MAX, u32::MAX, 2 | 4);
+                let mut read_buf = vec![0u8; WALK_READ_BUF_SIZE];
+                let mut out_buf: Vec<u8> = Vec::with_capacity(OUT_FLUSH_THRESHOLD + 4096);
+                let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+                let mut use_noatime = true;
+                loop {
+                    if stop_early.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let (disp, name) = &files[i];
+                    let mut name_cstr = name.clone();
+                    name_cstr.push(0);
+                    let mut ffd = if use_noatime {
+                        linux::openat(dfd, &name_cstr, O_RDONLY | O_CLOEXEC | O_NOATIME, 0)
+                    } else {
+                        linux::openat(dfd, &name_cstr, O_RDONLY | O_CLOEXEC, 0)
+                    };
+                    if ffd == -1 && use_noatime {
+                        use_noatime = false;
+                        ffd = linux::openat(dfd, &name_cstr, O_RDONLY | O_CLOEXEC, 0);
+                    }
+                    if ffd >= 0 {
+                        let imode = if cfg.binary_flag { BIN_CONVERT } else { BIN_QUIT };
+                        let matched = search_binary_aware(
+                            ffd as u32,
+                            disp,
+                            cfg,
+                            &mut read_buf,
+                            &mut out_buf,
+                            &mut scratch,
+                            out_lock,
+                            stats,
+                            stop_early,
+                            imode,
+                            false,
+                            local_fs,
+                        );
+                        unsafe { linux::close(ffd as u32); }
+                        if matched {
+                            found_ref.store(true, Ordering::Relaxed);
+                        }
+                        if out_buf.len() >= OUT_FLUSH_THRESHOLD && !cfg.quiet {
+                            let _g = out_lock.lock().unwrap();
+                            write_all_stdout(&out_buf);
+                            out_buf.clear();
+                        }
+                    } else {
+                        report_io_err(disp, ffd as isize);
+                        had_error.store(true, Ordering::Relaxed);
+                    }
+                }
+                if !out_buf.is_empty() && !cfg.quiet {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(&out_buf);
+                    out_buf.clear();
+                }
+            });
+            w += 1;
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
 fn process_dents_slice(
     dfd: u32,
     dents: &[u8],
@@ -1127,6 +1243,8 @@ fn process_dents_slice(
     scratch: &mut NfaScratch,
     use_noatime: &mut bool,
     had_error: &AtomicBool,
+    deferred: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    defer_files: bool,
 ) {
     let nbytes = dents.len();
     let check_ignores = !cfg.no_ignore && !dir.ignores.rules.is_empty();
@@ -1266,7 +1384,7 @@ fn process_dents_slice(
                 out_buf.extend_from_slice(name);
                 out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
                 *local_found = true;
-                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
                     let _g = out_lock.lock().unwrap();
                     write_all_stdout(out_buf);
                     out_buf.clear();
@@ -1276,6 +1394,10 @@ fn process_dents_slice(
             path_buf.clear();
             push_child_prefix(path_buf, &dir.display_path);
             path_buf.extend_from_slice(name);
+            if defer_files && cfg.before_context == 0 && cfg.after_context == 0 && !cfg.out.heading {
+                deferred.push((path_buf.clone(), name.to_vec()));
+                continue;
+            }
             name_cstr.clear();
             name_cstr.extend_from_slice(name);
             name_cstr.push(0);
@@ -1289,7 +1411,8 @@ fn process_dents_slice(
                 ffd = linux::openat(dfd, name_cstr, O_RDONLY | O_CLOEXEC, 0);
             }
             if ffd >= 0 {
-                let matched = search_fd_walk(
+                let imode = if cfg.binary_flag { BIN_CONVERT } else { BIN_QUIT };
+                let matched = search_binary_aware(
                     ffd as u32,
                     path_buf,
                     cfg,
@@ -1299,6 +1422,8 @@ fn process_dents_slice(
                     out_lock,
                     stats,
                     stop_early,
+                    imode,
+                    false,
                     dir.local_fs,
                 );
                 unsafe { linux::close(ffd as u32); }
@@ -1345,6 +1470,10 @@ fn worker_loop(
     let mut ign_scratch: Vec<u8> = Vec::with_capacity(512);
     let mut local_subdirs: Vec<DirTask> = Vec::new();
     let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+    let mut deferred_files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut defer_files = cfg.threads > 1
+        && !cfg.files_list_only
+        && cfg.sort_mode == 0;
 
     let (lock, cvar) = &*queue;
 
@@ -1383,6 +1512,14 @@ fn worker_loop(
             dir_fd = linux::openat(AT_FDCWD, &cur_dir.cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
         }
         local_subdirs.clear();
+        deferred_files.clear();
+        if cfg.threads > 1 && !cfg.files_list_only && cfg.sort_mode == 0 {
+            let wq = lock.lock().unwrap();
+            // Only fan files out to extra threads when no other worker is busy walking.
+            defer_files = wq.dirs.is_empty() && wq.active_workers <= 1;
+        } else {
+            defer_files = false;
+        }
 
         if dir_fd >= 0 {
             let dfd = dir_fd as u32;
@@ -1412,6 +1549,8 @@ fn worker_loop(
                         &mut scratch,
                         &mut use_noatime,
                         had_error,
+                        &mut deferred_files,
+                        defer_files,
                     );
                 }
             } else {
@@ -1444,11 +1583,69 @@ fn worker_loop(
                         &mut scratch,
                         &mut use_noatime,
                         had_error,
+                        &mut deferred_files,
+                        defer_files,
                     );
                     if cur_dir.local_fs && nr < 65536 - 512 {
                         break;
                     }
                 }
+            }
+            if !deferred_files.is_empty() && deferred_files.len() < 48 {
+                for (disp, name) in deferred_files.iter() {
+                    if stop_early.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    name_cstr.clear();
+                    name_cstr.extend_from_slice(name);
+                    name_cstr.push(0);
+                    let mut ffd = if use_noatime {
+                        linux::openat(dfd, &name_cstr, O_RDONLY | O_CLOEXEC | O_NOATIME, 0)
+                    } else {
+                        linux::openat(dfd, &name_cstr, O_RDONLY | O_CLOEXEC, 0)
+                    };
+                    if ffd == -1 && use_noatime {
+                        use_noatime = false;
+                        ffd = linux::openat(dfd, &name_cstr, O_RDONLY | O_CLOEXEC, 0);
+                    }
+                    if ffd >= 0 {
+                        let imode = if cfg.binary_flag { BIN_CONVERT } else { BIN_QUIT };
+                        let matched = search_binary_aware(
+                            ffd as u32,
+                            disp,
+                            cfg,
+                            &mut read_buf,
+                            &mut out_buf,
+                            &mut scratch,
+                            out_lock,
+                            stats,
+                            stop_early,
+                            imode,
+                            false,
+                            cur_dir.local_fs,
+                        );
+                        unsafe { linux::close(ffd as u32); }
+                        if matched {
+                            local_found = true;
+                        }
+                        if out_buf.len() >= OUT_FLUSH_THRESHOLD && !cfg.quiet {
+                            let _g = out_lock.lock().unwrap();
+                            write_all_stdout(&out_buf);
+                            out_buf.clear();
+                        }
+                    } else {
+                        report_io_err(disp, ffd as isize);
+                        had_error.store(true, Ordering::Relaxed);
+                    }
+                }
+                deferred_files.clear();
+            }
+            if !deferred_files.is_empty() && deferred_files.len() >= 48 {
+                let par_found = search_deferred_files(dfd, &deferred_files, cfg, out_lock, stats, stop_early, had_error, cur_dir.local_fs);
+                if par_found {
+                    local_found = true;
+                }
+                deferred_files.clear();
             }
             unsafe { linux::close(dfd); }
         } else {
@@ -1601,6 +1798,7 @@ fn search_fd_fast(
     let pre = cfg.matcher.buffer_literal_prefilter().unwrap();
     let is_exact = cfg.matcher.is_exact_literal;
     let mut carry = 0usize;
+    let mut shifted = false;
     let mut first_chunk = true;
     let mut line_num = 1usize;
     let mut match_count = 0usize;
@@ -1619,6 +1817,16 @@ fn search_fd_fast(
             break;
         }
         let nread = n as usize;
+        if nread > 0 && !cfg.search_binary {
+            if !scratch.saw_nul {
+                if let Some(ni) = find_nul(&read_buf[carry..carry + nread]) {
+                    scratch.saw_nul = true;
+                    scratch.nul_off = scratch.bytes_read + ni;
+                }
+            }
+            scratch.bytes_read += nread;
+            // The cache is only needed if a NUL shows up; copy lazily below.
+        }
         let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
         let mut total = carry + nread;
         if total == 0 {
@@ -1666,6 +1874,15 @@ fn search_fd_fast(
             last_nl
         };
 
+        if scratch.stop_on_nul && scratch.saw_nul {
+            // Quit mode never searches the buffer that contains the NUL; everything
+            // printed so far is exactly what rg prints before the warning.
+            if !shifted {
+                scratch.file_cache.clear();
+                scratch.file_cache.extend_from_slice(&read_buf[..total]);
+            }
+            break;
+        }
         let chunk = &read_buf[..search_end];
 
         if cfg.quiet {
@@ -1715,7 +1932,7 @@ fn search_fd_fast(
             );
             if m > 0 {
                 any_match = true;
-                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
                     let _g = out_lock.lock().unwrap();
                     write_all_stdout(out_buf);
                     out_buf.clear();
@@ -1729,6 +1946,7 @@ fn search_fd_fast(
         let rem = total - search_end;
         if rem > 0 {
             read_buf.copy_within(search_end..total, 0);
+            shifted = true;
         }
         carry = rem;
     }
@@ -2007,6 +2225,7 @@ fn search_fd_general(
             break;
         }
         let nread = n as usize;
+        if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
         let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
         let mut total = carry + nread;
         if total == 0 {
@@ -2345,7 +2564,12 @@ fn search_fd_general(
         let need_inter_file_sep = (cfg.before_context > 0 || cfg.after_context > 0)
             && !cfg.out.json
             && !cfg.out.heading;
-        if need_inter_file_sep {
+        if need_inter_file_sep && scratch.capture_no_flush {
+            if stats.printed_context_file.swap(true, Ordering::Relaxed) {
+                out_buf.extend_from_slice(b"--\n");
+            }
+            out_buf.extend_from_slice(&file_out);
+        } else if need_inter_file_sep {
             let _g = out_lock.lock().unwrap();
             if !out_buf.is_empty() {
                 write_all_stdout(out_buf);
@@ -2356,8 +2580,15 @@ fn search_fd_general(
             }
             write_all_stdout(&file_out);
         } else {
+            // rg separates --heading groups with a blank line
+            if cfg.out.heading && cfg.out.with_filename && !cfg.out.json && emitted_header {
+                if stats.printed_heading_file.swap(true, Ordering::Relaxed) {
+                    out_buf.push(b'
+');
+                }
+            }
             out_buf.extend_from_slice(&file_out);
-            if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+            if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
                 let _g = out_lock.lock().unwrap();
                 write_all_stdout(out_buf);
                 out_buf.clear();
@@ -2420,6 +2651,9 @@ fn search_fd_multiline(
         let n = linux::read(fd, &mut tmp);
         if n <= 0 {
             break;
+        }
+        if !scratch.saw_nul && find_nul(&tmp[..n as usize]).is_some() {
+            scratch.saw_nul = true;
         }
         if data.is_empty() && !cfg.search_binary && is_binary_chunk(&tmp[..n as usize]) {
             return false;
@@ -2504,6 +2738,8 @@ struct ChunkEmitResult {
     raw: Vec<u8>,
     metas: Vec<(usize, usize, usize)>,
     total_newlines: usize,
+    saw_nul: bool,
+    nul_offs: Vec<usize>,
 }
 
 fn search_huge_file_parallel(
@@ -2514,22 +2750,16 @@ fn search_huge_file_parallel(
     out_lock: &Mutex<()>,
     stats: &RunStats,
     had_error: &AtomicBool,
-) -> bool {
+) -> (bool, bool) {
     let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
     if fd < 0 {
         report_io_err(display_path, fd as isize);
         had_error.store(true, Ordering::Relaxed);
-        return false;
+        return (false, false);
     }
     let ufd = fd as u32;
     let _ = linux::fadvise64(ufd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
-    let mut head = [0u8; 8192];
-    let hn = linux::pread64(ufd, &mut head, 0);
-    if hn > 0 && !cfg.search_binary && is_binary_chunk(&head[..hn as usize]) {
-        unsafe { linux::close(ufd); }
-        return false;
-    }
 
     let nthreads = if cfg.threads < 1 { 1 } else { cfg.threads };
     let mut bounds: Vec<usize> = Vec::with_capacity(nthreads + 1);
@@ -2575,11 +2805,20 @@ fn search_huge_file_parallel(
                 s.spawn(move || {
                     let c = count_range_pread(ufd, start, end, &cfg.matcher, cfg.invert_match);
                     tc_ref.fetch_add(c, Ordering::Relaxed);
+                    let _ = (start, end);
                 });
                 ci += 1;
             }
         });
+        let mut cnt_nul = false;
+        if !cfg.search_binary {
+            let mut nbuf = vec![0u8; 512 * 1024];
+            cnt_nul = fd_has_nul(ufd, &mut nbuf);
+        }
         unsafe { linux::close(ufd); }
+        if cnt_nul {
+            return (false, true);
+        }
         let c = total_count.load(Ordering::Relaxed);
         if c > 0 {
             let mut obuf = Vec::with_capacity(64);
@@ -2591,9 +2830,9 @@ fn search_huge_file_parallel(
             obuf.push(b'\n');
             let _g = out_lock.lock().unwrap();
             write_all_stdout(&obuf);
-            return true;
+            return (true, false);
         }
-        return false;
+        return (false, false);
     }
 
     // Single-pass parallel search & emit (even for -n line numbers!)
@@ -2604,6 +2843,8 @@ fn search_huge_file_parallel(
                 raw: Vec::new(),
                 metas: Vec::new(),
                 total_newlines: 0,
+                saw_nul: false,
+                nul_offs: Vec::new(),
             })
         })
         .collect();
@@ -2625,6 +2866,44 @@ fn search_huge_file_parallel(
 
     unsafe { linux::close(ufd); }
 
+    let mut par_nul = false;
+    if !cfg.search_binary {
+        for slot in &results {
+            if slot.lock().unwrap().saw_nul {
+                par_nul = true;
+            }
+        }
+    }
+    if par_nul {
+        // Explicit mmap: a NUL after the first 64 KiB only matters if it sits on a
+        // sunk (printed) line. Otherwise rg prints exactly the plain-text output,
+        // which the parallel pass already produced.
+        let mut reuse = false;
+        if cfg.explicit_mmap {
+            let mut offs: Vec<usize> = Vec::new();
+            for slot in &results {
+                offs.extend_from_slice(&slot.lock().unwrap().nul_offs);
+            }
+            let mut head = false;
+            for &o in &offs {
+                if o < 65536 {
+                    head = true;
+                }
+            }
+            if !head && !offs.is_empty() {
+                let fd2 = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+                if fd2 >= 0 {
+                    let mut sc = NfaScratch::new(cfg.matcher.prog.len());
+                    reuse = !nul_lines_sunk_pread(fd2 as u32, file_size, &offs, cfg, &mut sc);
+                    unsafe { linux::close(fd2 as u32); }
+                }
+            }
+        }
+        if !reuse {
+            return (false, true);
+        }
+    }
+
     if cfg.out.line_number {
         let mut start_lines: Vec<usize> = vec![1usize; num_chunks];
         let mut acc = 1usize;
@@ -2638,7 +2917,7 @@ fn search_huge_file_parallel(
             ci += 1;
         }
         if total_hits == 0 {
-            return false;
+            return (false, false);
         }
         // Format line-numbered outputs (in parallel when many hits)
         if total_hits > 1024 && num_chunks > 1 {
@@ -2700,7 +2979,7 @@ fn search_huge_file_parallel(
             let _g = out_lock.lock().unwrap();
             write_all_stdout(&ob);
         }
-        return true;
+        return (true, false);
     }
 
     let mut any = false;
@@ -2712,7 +2991,7 @@ fn search_huge_file_parallel(
             write_all_stdout(&g.out);
         }
     }
-    any
+    (any, false)
 }
 
 #[inline]
@@ -2880,6 +3159,8 @@ fn emit_range_pread_single_pass(
     let mut metas: Vec<(usize, usize, usize)> = Vec::new();
     let mut off = start;
     let mut carry = 0usize;
+    let mut saw_nul = false;
+    let mut nul_offs: Vec<usize> = Vec::new();
     let mut rel_line_base = 0usize;
     let need_nl = cfg.out.line_number;
     let wf = cfg.out.with_filename;
@@ -2901,6 +3182,18 @@ fn emit_range_pread_single_pass(
             0
         };
         off += nread;
+        if nread > 0 {
+            let base = off - nread;
+            let mut q = 0usize;
+            while let Some(i) = find_nul(&buf[carry + q..carry + nread]) {
+                saw_nul = true;
+                nul_offs.push(base + q + i);
+                q += i + 1;
+                if q >= nread {
+                    break;
+                }
+            }
+        }
         let mut total = carry + nread;
         if total == 0 {
             break;
@@ -3121,6 +3414,8 @@ fn emit_range_pread_single_pass(
     }
 
     ChunkEmitResult {
+        saw_nul,
+        nul_offs,
         out,
         raw,
         metas,
@@ -3207,6 +3502,7 @@ fn search_fd_fast_multi(
         let n = linux::read(fd, &mut read_buf[carry..cap]);
         if n < 0 { break; }
         let nread = n as usize;
+        if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
         let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
         let mut total = carry + nread;
         if total == 0 { break; }
@@ -3390,7 +3686,7 @@ fn search_fd_fast_multi(
             }
             if m > 0 {
                 any_match = true;
-                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
                     let _g = out_lock.lock().unwrap();
                     write_all_stdout(out_buf);
                     out_buf.clear();
@@ -3473,6 +3769,7 @@ fn search_fd_fast_json(
         let n = linux::read(fd, &mut read_buf[carry..cap]);
         if n < 0 { break; }
         let nread = n as usize;
+        if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
         let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
         let mut total = carry + nread;
         if total == 0 { break; }
@@ -3593,7 +3890,7 @@ fn search_fd_fast_json(
                 );
                 matched_lines += 1;
                 total_matches += spans.len();
-                if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
                     let _g = out_lock.lock().unwrap();
                     write_all_stdout(out_buf);
                     out_buf.clear();
@@ -3622,7 +3919,7 @@ fn search_fd_fast_json(
         stats.files_with_match.fetch_add(1, Ordering::Relaxed);
         stats.matched_lines.fetch_add(matched_lines, Ordering::Relaxed);
         stats.total_matches.fetch_add(total_matches, Ordering::Relaxed);
-        if out_buf.len() >= OUT_FLUSH_THRESHOLD {
+        if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
             let _g = out_lock.lock().unwrap();
             write_all_stdout(out_buf);
             out_buf.clear();
@@ -3656,6 +3953,7 @@ fn search_fd_fast_dfa_count(
         let n = linux::read(fd, &mut read_buf[carry..cap]);
         if n < 0 { break; }
         let nread = n as usize;
+        if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
         let eof = nread == 0 || (short_read_is_eof && nread < (cap - carry));
         let mut total = carry + nread;
         if total == 0 { break; }
@@ -3738,4 +4036,989 @@ fn search_fd_fast_dfa_count(
         return true;
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// ripgrep 16.0.0 compatible binary detection
+// ---------------------------------------------------------------------------
+
+const BIN_EXPLICIT_MMAP: u8 = 1;
+const BIN_QUIT: u8 = 2;
+const BIN_CONVERT: u8 = 3;
+
+/// Search `data` as text (binary detection disabled) through a memfd, capturing
+/// the output in `cap` instead of writing to the shared `out_buf`.
+fn search_mem_capture(
+    data: &[u8],
+    display_path: &[u8],
+    cfg: &Config,
+    cap: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    stats: &RunStats,
+) -> bool {
+    let fd = memfd_with(data);
+    if fd < 0 {
+        return false;
+    }
+    let mut tcfg = cfg.clone();
+    tcfg.search_binary = true;
+    scratch.capture_no_flush = true;
+    let mut rbuf = vec![0u8; READ_BUF_SIZE];
+    let lock = Mutex::new(());
+    let stop = AtomicBool::new(false);
+    let m = search_fd_walk(fd as u32, display_path, &tcfg, &mut rbuf, cap, scratch, &lock, stats, &stop, false);
+    unsafe { linux::close(fd as u32); }
+    m
+}
+
+/// Like search_mem_capture but only asks whether there is a match.
+fn search_mem_has_match(data: &[u8], cfg: &Config, scratch: &mut NfaScratch) -> bool {
+    let fd = memfd_with(data);
+    if fd < 0 {
+        return false;
+    }
+    let mut tcfg = cfg.clone();
+    tcfg.search_binary = true;
+    tcfg.quiet = true;
+    tcfg.count_only = false;
+    tcfg.count_matches = false;
+    tcfg.files_with_matches = false;
+    tcfg.files_without_match = false;
+    tcfg.out.json = false;
+    tcfg.stats = false;
+    tcfg.invert_match = cfg.invert_match;
+    let mut rbuf = vec![0u8; READ_BUF_SIZE];
+    let mut cap = Vec::new();
+    let lock = Mutex::new(());
+    let stop = AtomicBool::new(false);
+    let stats = RunStats::new();
+    let m = search_fd_walk(fd as u32, b"", &tcfg, &mut rbuf, &mut cap, scratch, &lock, &stats, &stop, false);
+    unsafe { linux::close(fd as u32); }
+    m
+}
+
+fn append_binary_message(out_buf: &mut Vec<u8>, display_path: &[u8], cfg: &Config, nul_off: usize, quit: bool) {
+    if cfg.quiet || cfg.count_only || cfg.count_matches || cfg.files_with_matches || cfg.files_without_match || cfg.out.json {
+        return;
+    }
+    if cfg.out.with_filename {
+        out_buf.extend_from_slice(display_path);
+        out_buf.extend_from_slice(b": ");
+    }
+    let msg = if quit {
+        format!("WARNING: stopped searching binary file after match (found \"\\0\" byte around offset {})\n", nul_off)
+    } else {
+        format!("binary file matches (found \"\\0\" byte around offset {})\n", nul_off)
+    };
+    out_buf.extend_from_slice(msg.as_bytes());
+}
+
+/// Byte offset just past the line terminator ending the line that contains `off`.
+fn line_after(data: &[u8], off: usize) -> usize {
+    line_end_of(data, line_start_of(data, off))
+}
+
+fn is_summary_mode(cfg: &Config) -> bool {
+    cfg.count_only || cfg.count_matches || cfg.files_with_matches || cfg.files_without_match
+}
+
+/// Skip ANSI escape sequences starting at `i`; returns new index.
+fn skip_ansi(line: &[u8], mut i: usize) -> usize {
+    while i + 1 < line.len() && line[i] == 0x1b && line[i + 1] == b'[' {
+        i += 2;
+        while i < line.len() && !(line[i] >= 0x40 && line[i] <= 0x7e) {
+            i += 1;
+        }
+        if i < line.len() {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Finds the 1-based line number printed in a standard output line, and the byte
+/// range of the number plus its trailing separator (for stripping).
+/// `numbered` says whether line numbers are present in this output.
+fn parse_printed_line_number(line: &[u8], display_path: &[u8], cfg: &Config) -> Option<(usize, usize, usize)> {
+    let mut i = 0usize;
+    if cfg.out.with_filename && !cfg.out.heading {
+        i = skip_ansi(line, i);
+        if line.len() < i + display_path.len() + 1 {
+            return None;
+        }
+        if &line[i..i + display_path.len()] != display_path {
+            return None;
+        }
+        i += display_path.len();
+        i = skip_ansi(line, i);
+        if i >= line.len() {
+            return None;
+        }
+        i += 1;
+    }
+    i = skip_ansi(line, i);
+    let start = i;
+    let mut n = 0usize;
+    while i < line.len() && line[i] >= b'0' && line[i] <= b'9' {
+        n = n * 10 + (line[i] - b'0') as usize;
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let mut j = skip_ansi(line, i);
+    if j < line.len() {
+        j += 1;
+    }
+    Some((n, start, j))
+}
+
+/// Filters captured standard output, keeping only printed lines whose source line
+/// number is < `keep_before_line` (1-based). `forced_numbers` means line numbers were
+/// forced on for filtering and must be stripped from kept lines.
+fn filter_captured_standard(
+    cap: &[u8],
+    display_path: &[u8],
+    cfg: &Config,
+    keep_before_line: usize,
+    forced_numbers: bool,
+    out: &mut Vec<u8>,
+) -> (usize, usize) {
+    let mut kept = 0usize;
+    let mut last_kept = 0usize;
+    let mut pending_sep: Option<Vec<u8>> = None;
+    let mut idx = 0usize;
+    let mut first_kept = true;
+    let n = cap.len();
+    // heading: first line is the path header
+    let mut header: Option<Vec<u8>> = None;
+    let mut pos = 0usize;
+    if cfg.out.heading && cfg.out.with_filename && n > 0 {
+        let mut e = 0usize;
+        while e < n && cap[e] != b'\n' {
+            e += 1;
+        }
+        header = Some(cap[..e + 1].to_vec());
+        pos = if e < n { e + 1 } else { n };
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while pos < n {
+        let mut e = pos;
+        while e < n && cap[e] != b'\n' {
+            e += 1;
+        }
+        let line = &cap[pos..e];
+        let has_nl = e < n;
+        pos = if has_nl { e + 1 } else { n };
+        idx += 1;
+        if line == b"--" {
+            pending_sep = Some(b"--\n".to_vec());
+            continue;
+        }
+        if let Some((ln, s, e2)) = parse_printed_line_number(line, display_path, cfg) {
+            if ln < keep_before_line {
+                if let Some(sep) = pending_sep.take() {
+                    if !first_kept {
+                        body.extend_from_slice(&sep);
+                    }
+                }
+                if forced_numbers {
+                    body.extend_from_slice(&line[..s]);
+                    body.extend_from_slice(&line[e2..]);
+                } else {
+                    body.extend_from_slice(line);
+                }
+                if has_nl {
+                    body.push(b'\n');
+                }
+                kept += 1;
+                last_kept = ln;
+                first_kept = false;
+            }
+        }
+    }
+    if kept > 0 {
+        if let Some(h) = header {
+            out.extend_from_slice(&h);
+        }
+        out.extend_from_slice(&body);
+    }
+    (kept, last_kept)
+}
+
+/// Simulates ripgrep's mmap (slice) searcher binary detection for explicit files,
+/// for standard (non-JSON) output. Returns (cutoff_line_1based or 0 if none,
+/// suppressed_before_any_output, ).
+/// The cutoff line is the first sunk line containing a NUL (after the first 64 KiB check).
+/// Returns true if any line containing one of `offs` (NUL offsets) is sunk by the
+/// explicit-mmap searcher: it matches, or lies within after-context after a match,
+/// or within before-context before a match. Reads only small windows around NULs.
+fn nul_lines_sunk_pread(fd: u32, file_size: usize, offs: &[usize], cfg: &Config, scratch: &mut NfaScratch) -> bool {
+    let before = cfg.before_context;
+    let after = cfg.after_context;
+    let mut win = vec![0u8; 0];
+    for &o in offs {
+        // window: generous span around the NUL, expanded to line boundaries
+        let span = 64 * 1024usize;
+        let mut ws = if o > span { o - span } else { 0 };
+        let mut we = if o + span < file_size { o + span } else { file_size };
+        win.resize(we - ws, 0);
+        let n = linux::pread64(fd, &mut win, ws);
+        if n <= 0 {
+            return true;
+        }
+        let w = &win[..n as usize];
+        let rel = o - ws;
+        // line containing NUL
+        let mut ls = rel;
+        while ls > 0 && w[ls - 1] != b'
+' {
+            ls -= 1;
+        }
+        let mut le = rel;
+        while le < w.len() && w[le] != b'
+' {
+            le += 1;
+        }
+        let is_m = |line: &[u8], scratch: &mut NfaScratch| -> bool {
+            let mut m = cfg.matcher.is_match_line(line, scratch);
+            if cfg.invert_match {
+                m = !m;
+            }
+            m
+        };
+        if is_m(&w[ls..le], scratch) {
+            return true;
+        }
+        // previous `after` lines
+        let mut p = ls;
+        let mut k = 0usize;
+        while k < after && p > 0 {
+            let pe = p - 1;
+            let mut ps = pe;
+            while ps > 0 && w[ps - 1] != b'
+' {
+                ps -= 1;
+            }
+            if is_m(&w[ps..pe], scratch) {
+                return true;
+            }
+            p = ps;
+            k += 1;
+        }
+        // next `before` lines
+        let mut p2 = if le < w.len() { le + 1 } else { w.len() };
+        let mut k2 = 0usize;
+        while k2 < before && p2 < w.len() {
+            let mut e = p2;
+            while e < w.len() && w[e] != b'
+' {
+                e += 1;
+            }
+            if is_m(&w[p2..e], scratch) {
+                return true;
+            }
+            p2 = e + 1;
+            k2 += 1;
+        }
+        let _ = (&mut ws, &mut we);
+    }
+    false
+}
+
+fn explicit_mmap_cutoff(data: &[u8], cfg: &Config, scratch: &mut NfaScratch) -> Option<usize> {
+    // Only lines containing a NUL can be the cutoff. Locate those lines first;
+    // a line is sunk if it matches, is within after-context after a match, or is
+    // within before-context before a match.
+    let n = data.len();
+    let before = cfg.before_context;
+    let after = cfg.after_context;
+    let mut nul_lines: Vec<(usize, usize)> = Vec::new(); // (line_start, line_end_excl_nl)
+    let mut scan = 0usize;
+    while scan < n {
+        match find_nul(&data[scan..]) {
+            Some(i) => {
+                let pos = scan + i;
+                let ls = line_start_of(data, pos);
+                let le_full = line_end_of(data, ls);
+                let le = if le_full > ls && data[le_full - 1] == b'
+' { le_full - 1 } else { le_full };
+                nul_lines.push((ls, le));
+                scan = if le_full > pos { le_full } else { pos + 1 };
+            }
+            None => break,
+        }
+    }
+    if nul_lines.is_empty() {
+        return None;
+    }
+    // line matcher helper via closure not available; inline below
+    for &(ls, le) in &nul_lines {
+        let mut m = cfg.matcher.is_match_line(&data[ls..le], scratch);
+        if cfg.invert_match {
+            m = !m;
+        }
+        if m {
+            return Some(line_index_of(data, ls, false) + 1);
+        }
+        // after-context: a match within the previous `after` lines sinks this line
+        if after > 0 {
+            let mut p = ls;
+            let mut k = 0usize;
+            while k < after && p > 0 {
+                let ps = line_start_of(data, p - 1);
+                let pe = p - 1; // newline before p
+                let mut mm = cfg.matcher.is_match_line(&data[ps..pe], scratch);
+                if cfg.invert_match {
+                    mm = !mm;
+                }
+                if mm {
+                    return Some(line_index_of(data, ls, false) + 1);
+                }
+                p = ps;
+                k += 1;
+            }
+        }
+        // before-context: a match within the next `before` lines sinks this line
+        if before > 0 {
+            let mut p = line_end_of(data, ls);
+            let mut k = 0usize;
+            while k < before && p < n {
+                let e = line_end_of(data, p);
+                let ee = if e > p && data[e - 1] == b'
+' { e - 1 } else { e };
+                let mut mm = cfg.matcher.is_match_line(&data[p..ee], scratch);
+                if cfg.invert_match {
+                    mm = !mm;
+                }
+                if mm {
+                    return Some(line_index_of(data, ls, false) + 1);
+                }
+                p = e;
+                k += 1;
+            }
+        }
+    }
+    return None;
+    #[allow(unreachable_code)]
+    // split into lines
+    let mut starts: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let n = data.len();
+    while i < n {
+        starts.push(i);
+        i = line_end_of(data, i);
+    }
+    let nl = starts.len();
+    let before = cfg.before_context;
+    let after = cfg.after_context;
+    let mut emitted = vec![false; nl];
+    let mut after_left = 0usize;
+    let mut li = 0usize;
+    while li < nl {
+        let s = starts[li];
+        let e = line_end_of(data, s);
+        let mut line = &data[s..e];
+        if line.last() == Some(&b'\n') {
+            line = &line[..line.len() - 1];
+        }
+        let mut m = cfg.matcher.is_match_line(line, scratch);
+        if cfg.invert_match {
+            m = !m;
+        }
+        if m {
+            // before context
+            if before > 0 {
+                let bs = if li > before { li - before } else { 0 };
+                let mut b = bs;
+                while b < li {
+                    if !emitted[b] {
+                        let s2 = starts[b];
+                        let e2 = line_end_of(data, s2);
+                        if find_nul(&data[s2..e2]).is_some() {
+                            return Some(b + 1);
+                        }
+                        emitted[b] = true;
+                    }
+                    b += 1;
+                }
+            }
+            if !emitted[li] {
+                if find_nul(&data[s..e]).is_some() {
+                    return Some(li + 1);
+                }
+                emitted[li] = true;
+            }
+            after_left = after;
+        } else if after_left > 0 {
+            if !emitted[li] {
+                if find_nul(&data[s..e]).is_some() {
+                    return Some(li + 1);
+                }
+                emitted[li] = true;
+            }
+            after_left -= 1;
+        }
+        li += 1;
+    }
+    None
+}
+
+fn json_line_number(line: &[u8]) -> Option<usize> {
+    let key = b"\"line_number\":";
+    let mut i = 0usize;
+    while i + key.len() <= line.len() {
+        if &line[i..i + key.len()] == key {
+            let mut j = i + key.len();
+            let mut n = 0usize;
+            let mut any = false;
+            while j < line.len() && line[j] >= b'0' && line[j] <= b'9' {
+                n = n * 10 + (line[j] - b'0') as usize;
+                j += 1;
+                any = true;
+            }
+            if any {
+                return Some(n);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Filters captured JSON output: drops match/context records with line_number >= keep_before.
+fn filter_captured_json(cap: &[u8], keep_before: usize, out: &mut Vec<u8>) {
+    let mut pos = 0usize;
+    let n = cap.len();
+    while pos < n {
+        let mut e = pos;
+        while e < n && cap[e] != b'\n' {
+            e += 1;
+        }
+        let line = &cap[pos..e];
+        pos = if e < n { e + 1 } else { n };
+        let is_rec = line.starts_with(b"{\"type\":\"match\"") || line.starts_with(b"{\"type\":\"context\"");
+        if is_rec {
+            if let Some(ln) = json_line_number(line) {
+                if ln >= keep_before {
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+}
+
+/// Top-level binary-aware search of one already-opened input.
+/// `mode` is one of BIN_*.
+fn search_binary_aware(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    mode: u8,
+    is_stdin: bool,
+    short_read_is_eof: bool,
+) -> bool {
+    if cfg.search_binary || cfg.files_list_only {
+        return search_fd_walk(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+    }
+    if !is_stdin {
+        // Scan for NUL bytes inside the normal read loop; only binary files pay for
+        // the slower buffer-boundary emulation.
+        let start_len = out_buf.len();
+        let prev_ctx_file = stats.printed_context_file.load(Ordering::Relaxed);
+        let prev_heading_file = stats.printed_heading_file.load(Ordering::Relaxed);
+        let ccfg = cfg;
+        scratch.capture_no_flush = true;
+        scratch.saw_nul = false;
+        scratch.bytes_read = 0;
+        scratch.file_cache.clear();
+        let quit_stop = mode == BIN_QUIT
+            && cfg.before_context == 0
+            && cfg.after_context == 0
+            && !cfg.out.json
+            && !cfg.count_only
+            && !cfg.count_matches
+            && !cfg.files_with_matches
+            && !cfg.files_without_match
+            && !cfg.quiet
+            && !cfg.invert_match
+            && !cfg.matcher.multiline
+            && !cfg.out.only_matching
+            && cfg.max_count.is_none()
+            && cfg.out.replace.is_none()
+            && can_use_fast_buffer_scan(cfg)
+            && cfg.matcher.buffer_multi_prefilter().is_none();
+        scratch.stop_on_nul = quit_stop;
+        let m = search_fd_walk(fd, display_path, &ccfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+        scratch.stop_on_nul = false;
+        if quit_stop && scratch.saw_nul {
+            let cached = if scratch.file_cache.is_empty() {
+                let _ = linux::lseek(fd, 0usize, 0u32);
+                read_all_pread(fd, 0)
+            } else {
+                scratch.file_cache.clone()
+            };
+            let fs = simulate_fills(&cached, 1usize << 30, true, 0, 0, &cfg.matcher, scratch, false);
+            out_buf.truncate(start_len);
+            stats.printed_context_file.store(prev_ctx_file, Ordering::Relaxed);
+            stats.printed_heading_file.store(prev_heading_file, Ordering::Relaxed);
+            let mut m = false;
+            if fs.found && fs.fill_start > 0 {
+                let prefix = cached[..fs.fill_start].to_vec();
+                if let Some(pre) = cfg.matcher.buffer_literal_prefilter() {
+                    if !cfg.out.column {
+                        let mut ln = 1usize;
+                        let cnt = fast_emit_matching_lines(&prefix, display_path, pre, cfg.matcher.is_exact_literal, &cfg.matcher, cfg.out.with_filename, cfg.out.line_number, cfg.out.column, cfg.out.null_sep, &mut ln, out_buf, scratch);
+                        m = cnt > 0;
+                        stats.files_searched.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let mut cap = Vec::new();
+                        m = search_mem_capture(&prefix, display_path, cfg, &mut cap, scratch, stats);
+                        if m {
+                            out_buf.extend_from_slice(&cap);
+                        }
+                    }
+                } else {
+                    let mut cap = Vec::new();
+                    m = search_mem_capture(&prefix, display_path, cfg, &mut cap, scratch, stats);
+                    if m {
+                        out_buf.extend_from_slice(&cap);
+                    }
+                }
+            } else {
+                stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            }
+            if m {
+                append_binary_message(out_buf, display_path, cfg, fs.nul_off, true);
+            }
+            if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
+                let _g = out_lock.lock().unwrap();
+                write_all_stdout(out_buf);
+                out_buf.clear();
+            }
+            return m;
+        }
+        if !scratch.saw_nul && cfg.files_without_match {
+            // --files-without-match stops at the first match, possibly before a late NUL;
+            // rg still treats such a quit-mode file as binary (prints nothing, exits 0).
+            let _ = linux::lseek(fd, 0usize, 0u32);
+            if fd_has_nul(fd, read_buf) {
+                scratch.saw_nul = true;
+            }
+        }
+        if !scratch.saw_nul {
+            if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
+                let _g = out_lock.lock().unwrap();
+                write_all_stdout(out_buf);
+                out_buf.clear();
+            }
+            return m;
+        }
+        // Quit-mode fast path: the speculative pass already searched the whole file.
+        // If nothing at or after the start of the fill that hit the NUL matches, rg
+        // prints exactly the speculative output plus the warning (when it matched).
+        if mode == BIN_QUIT
+            && cfg.before_context == 0
+            && cfg.after_context == 0
+            && !cfg.out.json
+            && !cfg.count_only
+            && !cfg.count_matches
+            && !cfg.files_with_matches
+            && !cfg.files_without_match
+            && !cfg.quiet
+            && !cfg.invert_match
+            && !cfg.matcher.multiline
+            && !cfg.out.only_matching
+            && cfg.max_count.is_none()
+            && cfg.out.replace.is_none()
+        {
+            let _ = linux::lseek(fd, 0usize, 0u32);
+            let data = read_all_pread(fd, 0);
+            let fs = simulate_fills(&data, 1usize << 30, true, 0, 0, &cfg.matcher, scratch, false);
+            if fs.found && fs.fill_start > 0 && !slice_has_match(&data[fs.fill_start..], cfg, scratch) {
+                if m {
+                    append_binary_message(out_buf, display_path, cfg, fs.nul_off, true);
+                }
+                if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
+                    let _g = out_lock.lock().unwrap();
+                    write_all_stdout(out_buf);
+                    out_buf.clear();
+                }
+                return m;
+            }
+            out_buf.truncate(start_len);
+            stats.printed_context_file.store(prev_ctx_file, Ordering::Relaxed);
+            stats.printed_heading_file.store(prev_heading_file, Ordering::Relaxed);
+            return handle_binary_file(&data, display_path, cfg, scratch, stats, mode, false, out_buf);
+        }
+        out_buf.truncate(start_len);
+        stats.printed_context_file.store(prev_ctx_file, Ordering::Relaxed);
+        stats.printed_heading_file.store(prev_heading_file, Ordering::Relaxed);
+        let _ = linux::lseek(fd, 0usize, 0u32);
+        let data = read_all_pread(fd, 0);
+        return handle_binary_file(&data, display_path, cfg, scratch, stats, mode, false, out_buf);
+    }
+    let data = if is_stdin { read_all_stream(fd) } else { read_all_pread(fd, 0) };
+    if find_nul(&data).is_none() {
+        if is_stdin {
+            let mfd = memfd_with(&data);
+            if mfd < 0 {
+                return false;
+            }
+            let m = search_fd_walk(mfd as u32, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, false);
+            unsafe { linux::close(mfd as u32); }
+            return m;
+        }
+        return search_fd_walk(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+    }
+    handle_binary_file(&data, display_path, cfg, scratch, stats, mode, is_stdin, out_buf)
+}
+
+/// Whether `data` contains any matching line (literal prefilter when available).
+fn slice_has_match(data: &[u8], cfg: &Config, scratch: &mut NfaScratch) -> bool {
+    if let Some(pre) = cfg.matcher.buffer_literal_prefilter() {
+        if cfg.matcher.is_exact_literal {
+            return pre.find(data).is_some();
+        }
+    }
+    let mut p = 0usize;
+    while p < data.len() {
+        let e = line_end_of(data, p);
+        let le = if e > p && data[e - 1] == b'
+' { e - 1 } else { e };
+        if cfg.matcher.is_match_line(&data[p..le], scratch) {
+            return true;
+        }
+        p = e;
+    }
+    false
+}
+
+fn handle_binary_file(
+    data: &[u8],
+    display_path: &[u8],
+    cfg: &Config,
+    scratch: &mut NfaScratch,
+    stats: &RunStats,
+    mode: u8,
+    is_stdin: bool,
+    out_buf: &mut Vec<u8>,
+) -> bool {
+    let summary = is_summary_mode(cfg);
+    if mode == BIN_QUIT {
+                let fs = simulate_fills(data, 1usize << 30, true, cfg.before_context, cfg.after_context, &cfg.matcher, scratch, cfg.invert_match);
+        let prefix = &data[..fs.fill_start];
+        if cfg.count_only || cfg.count_matches {
+            // quit mode squashes counts for binary files
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if cfg.files_without_match {
+            // ripgrep never lists (nor counts) a quit-mode binary file for --files-without-match,
+            // but still exits 0.
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            return true;
+            #[allow(unreachable_code)]
+            let m = if prefix.is_empty() { false } else { search_mem_has_match(prefix, cfg, scratch) };
+            if !m && !cfg.quiet {
+                out_buf.extend_from_slice(display_path);
+                out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
+                return true;
+            }
+            return false;
+        }
+        if prefix.is_empty() {
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut cap = Vec::new();
+        let m = search_mem_capture(prefix, display_path, cfg, &mut cap, scratch, stats);
+        if m {
+            out_buf.extend_from_slice(&cap);
+            if !summary && !cfg.out.json && !cfg.quiet {
+                // max-count: if the search stopped early because of -m, rg never reached the NUL
+                let mut warn = true;
+                if let Some(mc) = cfg.max_count {
+                    let mut c2 = cfg.clone();
+                    c2.max_count = None;
+                    let mut cap2 = Vec::new();
+                    let st2 = RunStats::new();
+                    let mut sc2 = NfaScratch::new(cfg.matcher.prog.len());
+                    search_mem_capture(prefix, display_path, &c2, &mut cap2, &mut sc2, &st2);
+                    let _ = mc;
+                    if cap2.len() != cap.len() {
+                        warn = false;
+                    }
+                }
+                if warn {
+                    append_binary_message(out_buf, display_path, cfg, fs.nul_off, true);
+                }
+            }
+        }
+        return m;
+    }
+
+    if mode == BIN_CONVERT {
+        let maxread = if is_stdin { 8192 } else { 1usize << 30 };
+                let fs = simulate_fills(data, maxread, false, cfg.before_context, cfg.after_context, &cfg.matcher, scratch, cfg.invert_match);
+        let mut conv = data.to_vec();
+        let mut k = 0usize;
+        while k < conv.len() {
+            if conv[k] == 0 {
+                conv[k] = b'\n';
+            }
+            k += 1;
+        }
+        if summary || cfg.out.json {
+            let mut cap = Vec::new();
+            let m = search_mem_capture(&conv, display_path, cfg, &mut cap, scratch, stats);
+            out_buf.extend_from_slice(&cap);
+            return m;
+        }
+        let full_match = search_mem_has_match(&conv, cfg, scratch);
+        let mut m = false;
+        if fs.fill_start > 0 {
+            let mut cap = Vec::new();
+            m = search_mem_capture(&conv[..fs.fill_start], display_path, cfg, &mut cap, scratch, stats);
+            if m {
+                out_buf.extend_from_slice(&cap);
+            }
+        } else {
+            stats.files_searched.fetch_add(1, Ordering::Relaxed);
+        }
+        // Context separator before the binary message: when a later match is
+        // suppressed and its context group starts after a gap, rg prints `--`.
+        let ctx_on = cfg.before_context > 0 || cfg.after_context > 0;
+        let mut sep_before_msg = false;
+        if ctx_on && m && fs.fill_start < conv.len() {
+            let mut later = false;
+            let mut first_later_line = 0usize;
+            let mut p0 = fs.fill_start;
+            let mut lno = line_index_of(&conv, fs.fill_start, false);
+            while p0 < conv.len() {
+                let e0 = line_end_of(&conv, p0);
+                let mut ln = &conv[p0..e0];
+                if ln.last() == Some(&b'
+') {
+                    ln = &ln[..ln.len() - 1];
+                }
+                let mut is_m = cfg.matcher.is_match_line(ln, scratch);
+                if cfg.invert_match {
+                    is_m = !is_m;
+                }
+                if is_m {
+                    later = true;
+                    first_later_line = lno + 1;
+                    break;
+                }
+                p0 = e0;
+                lno += 1;
+            }
+            if later {
+                let mut fcfg = cfg.clone();
+                fcfg.out.line_number = true;
+                let mut capn = Vec::new();
+                search_mem_capture(&conv[..fs.fill_start], display_path, &fcfg, &mut capn, scratch, stats);
+                let mut last_kept = 0usize;
+                let mut pos = 0usize;
+                while pos < capn.len() {
+                    let mut e = pos;
+                    while e < capn.len() && capn[e] != b'
+' {
+                        e += 1;
+                    }
+                    let line = &capn[pos..e];
+                    pos = if e < capn.len() { e + 1 } else { capn.len() };
+                    if line == b"--" {
+                        continue;
+                    }
+                    if let Some((n, _, _)) = parse_printed_line_number(line, display_path, &fcfg) {
+                        last_kept = n;
+                    }
+                }
+                let group_start = if first_later_line > cfg.before_context { first_later_line - cfg.before_context } else { 1 };
+                if last_kept > 0 && group_start > last_kept + 1 {
+                    sep_before_msg = true;
+                }
+            }
+        }
+        if full_match && !m && cfg.before_context > 0 && !cfg.invert_match && !cfg.matcher.multiline {
+            // Every match is in or after the binary fill. With before-context, the
+            // before-context line of the first suppressed match is sunk first and
+            // suppressed, so the match is never counted unless it is on line 1.
+            let mut p0 = 0usize;
+            let mut first_match_line = usize::MAX;
+            let mut lno = 0usize;
+            while p0 < conv.len() {
+                let e0 = line_end_of(&conv, p0);
+                let mut ln = &conv[p0..e0];
+                if ln.last() == Some(&b'
+') {
+                    ln = &ln[..ln.len() - 1];
+                }
+                if cfg.matcher.is_match_line(ln, scratch) {
+                    first_match_line = lno;
+                    break;
+                }
+                p0 = e0;
+                lno += 1;
+            }
+            if first_match_line != 0 {
+                return false;
+            }
+        }
+        if full_match && !cfg.quiet {
+            if sep_before_msg {
+                out_buf.extend_from_slice(b"--\n");
+            }
+            append_binary_message(out_buf, display_path, cfg, fs.nul_off, false);
+        }
+        return full_match;
+    }
+
+    // BIN_EXPLICIT_MMAP
+    let head_end = if data.len() < 65536 { data.len() } else { 65536 };
+    let head_nul = find_nul(&data[..head_end]);
+    if summary {
+        let mut cap = Vec::new();
+        let m = search_mem_capture(data, display_path, cfg, &mut cap, scratch, stats);
+        out_buf.extend_from_slice(&cap);
+        return m;
+    }
+    if cfg.out.json {
+        let mut cap = Vec::new();
+        let m = search_mem_capture(data, display_path, cfg, &mut cap, scratch, stats);
+        out_buf.extend_from_slice(&cap);
+        return m;
+    }
+    if let Some(off) = head_nul {
+        stats.files_searched.fetch_add(1, Ordering::Relaxed);
+        if cfg.before_context > 0 && !cfg.invert_match && !cfg.matcher.multiline {
+            // If a before-context line precedes the first match, it is sunk first and
+            // suppressed, so the match itself is never counted.
+            let mut p0 = 0usize;
+            let mut first_match_line = usize::MAX;
+            let mut lno = 0usize;
+            while p0 < data.len() {
+                let e0 = line_end_of(data, p0);
+                let mut ln = &data[p0..e0];
+                if ln.last() == Some(&b'\n') {
+                    ln = &ln[..ln.len() - 1];
+                }
+                if cfg.matcher.is_match_line(ln, scratch) {
+                    first_match_line = lno;
+                    break;
+                }
+                p0 = e0;
+                lno += 1;
+            }
+            if first_match_line != 0 {
+                return false;
+            }
+        }
+        let m = search_mem_has_match(data, cfg, scratch);
+        if m && !cfg.quiet {
+            append_binary_message(out_buf, display_path, cfg, off, false);
+        }
+        return m;
+    }
+    let cutoff = if cfg.matcher.multiline {
+        explicit_mmap_multiline_cutoff(data, cfg, scratch)
+    } else {
+        explicit_mmap_cutoff(data, cfg, scratch)
+    };
+    let Some(cut_line) = cutoff else {
+        let mut cap = Vec::new();
+        let m = search_mem_capture(data, display_path, cfg, &mut cap, scratch, stats);
+        out_buf.extend_from_slice(&cap);
+        return m;
+    };
+    // find NUL offset within cutoff line
+    let mut s = 0usize;
+    let mut ln = 1usize;
+    while ln < cut_line {
+        s = line_end_of(data, s);
+        ln += 1;
+    }
+    let e = line_end_of(data, s);
+    let nul_off = s + find_nul(&data[s..e]).unwrap_or(0);
+
+    // run search with line numbers to allow filtering
+    let mut fcfg = cfg.clone();
+    let forced = !cfg.out.line_number;
+    fcfg.out.line_number = true;
+    let mut cap = Vec::new();
+    let m_all = search_mem_capture(data, display_path, &fcfg, &mut cap, scratch, stats);
+    let _ = m_all;
+    let mut filtered = Vec::new();
+    let (kept, last_kept) = filter_captured_standard(&cap, display_path, &fcfg, cut_line, forced, &mut filtered);
+    // Did any match occur before the cutoff? Determine whether the cutoff line itself is a match line
+    // and whether any earlier match was printed.
+    let mut ls = s;
+    let le = e;
+    let mut cl = &data[ls..le];
+    if cl.last() == Some(&b'\n') {
+        cl = &cl[..cl.len() - 1];
+    }
+    let mut cut_is_match = cfg.matcher.is_match_line(cl, scratch);
+    if cfg.invert_match {
+        cut_is_match = !cut_is_match;
+    }
+    ls = 0;
+    // earlier match?
+    let mut earlier = false;
+    if s > 0 {
+        earlier = search_mem_has_match(&data[..s], cfg, scratch);
+    }
+    let _ = kept;
+    out_buf.extend_from_slice(&filtered);
+    if earlier || cut_is_match {
+        if !cfg.quiet {
+            if kept > 0 && (cfg.before_context > 0 || cfg.after_context > 0) && cut_line > last_kept + 1 {
+                out_buf.extend_from_slice(b"--\n");
+            }
+            append_binary_message(out_buf, display_path, cfg, nul_off, false);
+        }
+        return true;
+    }
+    // before-context triggered before any match: exit status reflects earlier matches only
+    !filtered.is_empty() && false
+}
+
+fn explicit_file_has_nul(cpath: &[u8]) -> bool {
+    let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; 512 * 1024];
+    let has = fd_has_nul(fd as u32, &mut buf);
+    unsafe { linux::close(fd as u32); }
+    has
+}
+
+/// Multiline explicit mmap: binary is detected when a sunk match (expanded to full
+/// lines) contains a NUL.
+fn explicit_mmap_multiline_cutoff(data: &[u8], cfg: &Config, scratch: &mut NfaScratch) -> Option<usize> {
+    let mut spans = Vec::new();
+    cfg.matcher.find_all_in_line(data, scratch, &mut spans);
+    for &(s, e) in &spans {
+        let ls = line_start_of(data, s);
+        let end_pos = if e > s { e - 1 } else { s };
+        let le = line_end_of(data, if end_pos < data.len() { end_pos } else { data.len().saturating_sub(1) });
+        if let Some(n) = find_nul(&data[ls..le]) {
+            let noff = ls + n;
+            let lstart = line_start_of(data, noff);
+            return Some(line_index_of(data, lstart, false) + 1);
+        }
+    }
+    None
 }

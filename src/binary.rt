@@ -1,0 +1,317 @@
+// fang - ripgrep 16.0.0 compatible binary (NUL byte) detection
+#![dialect(Rust)]
+
+use std::os::linux;
+use std::simd::prelude::*;
+use crate::regex::{Matcher, NfaScratch};
+use crate::search::memchr_byte;
+
+/// Index of the first NUL byte in `buf`, or None. AVX2-width scan (4x16B per step).
+#[inline]
+pub fn find_nul(buf: &[u8]) -> Option<usize> {
+    memchr_byte(buf, 0)
+}
+
+/// Scans a regular file for NUL bytes with pread64 into `scratch_buf`, without
+/// keeping the contents. Returns true if a NUL was seen. Leaves nothing assumed
+/// about the fd offset; caller rewinds with lseek before searching.
+pub fn fd_has_nul(fd: u32, scratch_buf: &mut Vec<u8>) -> bool {
+    if scratch_buf.len() < 512 * 1024 {
+        scratch_buf.resize(512 * 1024, 0);
+    }
+    let mut off = 0usize;
+    loop {
+        let n = linux::pread64(fd, scratch_buf, off);
+        if n <= 0 {
+            return false;
+        }
+        let n = n as usize;
+        if find_nul(&scratch_buf[..n]).is_some() {
+            return true;
+        }
+        off += n;
+    }
+}
+
+/// Reads a whole regular file with pread64 (leaves the fd offset untouched).
+pub fn read_all_pread(fd: u32, size_hint: usize) -> Vec<u8> {
+    let mut data: Vec<u8> = Vec::with_capacity(if size_hint > 0 { size_hint + 1 } else { 256 * 1024 });
+    loop {
+        if data.len() == data.capacity() {
+            data.reserve(data.capacity().max(256 * 1024));
+        }
+        let len = data.len();
+        let spare = data.capacity() - len;
+        // read straight into the spare capacity
+        let n = {
+            let spare = spare;
+            let mut tmp = vec![0u8; 0];
+            let _ = &mut tmp;
+            let buf = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().add(len), spare) };
+            linux::pread64(fd, buf, len)
+        };
+        if n <= 0 {
+            break;
+        }
+        unsafe { data.set_len(len + n as usize); }
+    }
+    data
+}
+
+/// Reads a stream (stdin) to EOF. Also reports whether any NUL was seen.
+pub fn read_all_stream(fd: u32) -> Vec<u8> {
+    let mut data: Vec<u8> = Vec::new();
+    let mut tmp = vec![0u8; 256 * 1024];
+    loop {
+        let n = linux::read(fd, &mut tmp);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&tmp[..n as usize]);
+    }
+    data
+}
+
+/// Creates an anonymous in-memory file holding `data`, positioned at 0.
+pub fn memfd_with(data: &[u8]) -> isize {
+    let fd = linux::memfd_create(b"fang\0", 0u32);
+    if fd < 0 {
+        return fd;
+    }
+    let mut off = 0usize;
+    while off < data.len() {
+        let w = linux::write(fd as u32, &data[off..]);
+        if w <= 0 {
+            break;
+        }
+        off += w as usize;
+    }
+    let _ = linux::lseek(fd as u32, 0usize, 0u32);
+    fd
+}
+
+/// Result of simulating ripgrep's line buffer fills.
+pub struct FillScan {
+    /// Absolute offset where the fill that first contained a NUL started.
+    pub fill_start: usize,
+    /// Absolute offset of the first NUL.
+    pub nul_off: usize,
+    pub found: bool,
+}
+
+/// Simulate ripgrep's line buffer (`grep-searcher` LineBuffer) fill boundaries.
+///
+/// * `first_read_cap` caps only the very first read. For stdin, ripgrep's BOM
+///   sniffer makes StdinLock's 8 KiB BufReader fill 8 KiB first, so the first
+///   buffer fill sees at most 8 KiB; later reads take the whole free buffer.
+///   Pass a huge value for regular files.
+/// * `quit` selects quit mode (recursive search) vs convert mode (stdin / --binary).
+///   In convert mode NUL bytes act as line terminators.
+/// * `keep_lines`: when context is enabled, ripgrep rolls the buffer keeping the
+///   last `before_context + 1` complete lines (plus the trailing partial line);
+///   with no context only the trailing partial line is kept. Pass 0 for no context.
+pub fn simulate_fills(
+    data: &[u8],
+    first_read_cap: usize,
+    quit: bool,
+    before: usize,
+    after: usize,
+    matcher: &Matcher,
+    scratch: &mut NfaScratch,
+    invert: bool,
+) -> FillScan {
+    let n = data.len();
+    let ctx = before > 0 || after > 0;
+    let mut cap = 65536usize;
+    let mut buf_len = 0usize;
+    let mut pos_abs = 0usize;
+    let mut reads = 0usize;
+    let mut last_sunk = 0usize;
+    let mut after_left = 0usize;
+    loop {
+        let fill_start = pos_abs;
+        let mut binary: Option<usize> = None;
+        let mut eof = false;
+        loop {
+            let free = cap - buf_len;
+            if free == 0 {
+                cap *= 2;
+                continue;
+            }
+            let mut want = free;
+            if reads == 0 && want > first_read_cap {
+                want = first_read_cap;
+            }
+            let start = pos_abs + buf_len;
+            if start >= n {
+                eof = true;
+                break;
+            }
+            reads += 1;
+            let end = if start + want < n { start + want } else { n };
+            let chunk = &data[start..end];
+            let oldend = buf_len;
+            if quit {
+                if let Some(i) = find_nul(chunk) {
+                    binary = Some(pos_abs + oldend + i);
+                    buf_len = oldend + i;
+                    break;
+                }
+                buf_len += chunk.len();
+            } else {
+                if let Some(i) = find_nul(chunk) {
+                    binary = Some(pos_abs + oldend + i);
+                }
+                buf_len += chunk.len();
+            }
+            let nb = &data[start..end];
+            let has_nl = memchr_nl(nb) || (!quit && binary.is_some());
+            if has_nl {
+                break;
+            }
+        }
+        if let Some(b) = binary {
+            return FillScan { fill_start, nul_off: b, found: true };
+        }
+        if eof {
+            return FillScan { fill_start: 0, nul_off: 0, found: false };
+        }
+        let buf_end = pos_abs + buf_len;
+        // searched portion ends at the last line terminator
+        let mut term_end = pos_abs;
+        let mut found_term = false;
+        let mut k = buf_end;
+        while k > pos_abs {
+            k -= 1;
+            let c = data[k];
+            if c == b'\n' || (!quit && c == 0) {
+                term_end = k + 1;
+                found_term = true;
+                break;
+            }
+        }
+        let _ = found_term;
+        // track sunk (printed) lines for context retention
+        let mut sunk_end = if last_sunk > pos_abs { last_sunk } else { pos_abs };
+        if ctx {
+            let mut ls = pos_abs;
+            while ls < term_end {
+                let mut le = ls;
+                while le < term_end && !(data[le] == b'\n' || (!quit && data[le] == 0)) {
+                    le += 1;
+                }
+                let line = &data[ls..le];
+                let mut is_m = matcher.is_match_line(line, scratch);
+                if invert {
+                    is_m = !is_m;
+                }
+                let lend = if le < term_end { le + 1 } else { le };
+                if is_m {
+                    sunk_end = lend;
+                    after_left = after;
+                } else if after_left >= 1 {
+                    sunk_end = lend;
+                    after_left -= 1;
+                }
+                ls = lend;
+            }
+        }
+        last_sunk = sunk_end;
+        let mut consumed_abs = term_end;
+        if ctx && term_end > pos_abs {
+            // start of the last complete line
+            let mut cs = pos_abs;
+            let mut q = term_end - 1; // terminator
+            let mut j = q;
+            while j > pos_abs {
+                j -= 1;
+                let c = data[j];
+                if c == b'\n' || (!quit && c == 0) {
+                    cs = j + 1;
+                    break;
+                }
+            }
+            let mut cnt = before;
+            while cnt > 0 && cs > pos_abs {
+                let mut j2 = cs - 1; // terminator before cs
+                let mut prev = pos_abs;
+                while j2 > pos_abs {
+                    j2 -= 1;
+                    let c = data[j2];
+                    if c == b'\n' || (!quit && c == 0) {
+                        prev = j2 + 1;
+                        break;
+                    }
+                }
+                cs = prev;
+                cnt -= 1;
+            }
+            let _ = q;
+            consumed_abs = if cs > last_sunk { cs } else { last_sunk };
+            if consumed_abs > term_end {
+                consumed_abs = term_end;
+            }
+            if consumed_abs < pos_abs {
+                consumed_abs = pos_abs;
+            }
+        }
+        if consumed_abs <= pos_abs && term_end <= pos_abs {
+            // no progress possible; avoid infinite loop
+            consumed_abs = buf_end;
+        }
+        buf_len = buf_end - consumed_abs;
+        pos_abs = consumed_abs;
+    }
+}
+
+#[inline]
+fn memchr_nl(b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\n' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Line index (0-based) of byte offset `off` in `data`, counting `extra_term` as a
+/// line terminator too (convert mode turns NUL into '\n').
+pub fn line_index_of(data: &[u8], off: usize, nul_is_term: bool) -> usize {
+    let mut c = 0usize;
+    let mut i = 0usize;
+    let end = if off < data.len() { off } else { data.len() };
+    while i < end {
+        let b = data[i];
+        if b == b'\n' || (nul_is_term && b == 0) {
+            c += 1;
+        }
+        i += 1;
+    }
+    c
+}
+
+/// Start offset of the line containing `off`.
+pub fn line_start_of(data: &[u8], off: usize) -> usize {
+    let mut i = if off < data.len() { off } else { data.len() };
+    while i > 0 {
+        if data[i - 1] == b'\n' {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+/// End offset (exclusive, including newline) of the line starting at `start`.
+pub fn line_end_of(data: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < data.len() {
+        if data[i] == b'\n' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    data.len()
+}

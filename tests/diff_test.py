@@ -7,9 +7,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RG = os.environ.get("RG_BIN") or os.environ.get("RG") or shutil.which("rg") or "rg"
 FANG = os.environ.get("FANG_BIN") or os.environ.get("FANG") or os.path.join(os.path.dirname(HERE), "fang")
 
-def run_both(args, stdin_data=None, cwd=None, sort_lines=False, check_json=False):
-    p1 = subprocess.run([RG] + args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
-    p2 = subprocess.run([FANG] + args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+def run_both(args, stdin_data=None, cwd=None, sort_lines=False, check_json=False, stdin_path=None):
+    if stdin_path is not None:
+        # Regular-file stdin: deterministic read buffers for both tools (pipes chunk by scheduling).
+        with open(stdin_path, "rb") as fh1:
+            p1 = subprocess.run([RG] + args, stdin=fh1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+        with open(stdin_path, "rb") as fh2:
+            p2 = subprocess.run([FANG] + args, stdin=fh2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+    else:
+        p1 = subprocess.run([RG] + args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+        p2 = subprocess.run([FANG] + args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
     o1, o2 = p1.stdout, p2.stdout
     if check_json:
         # Compare parsed JSON records (begin/match/context/end) ignoring timing fields
@@ -968,6 +975,88 @@ def main():
                 print(f"  FANG: {pp_norm(args, p2.stdout)[:8]!r}")
             pp_added += 1
         print(f"path-prefix parity cases: {pp_added}")
+
+
+        # ---- Full-file binary detection (NUL bytes anywhere, not just the first 8 KiB) ----
+        bin_root = tempfile.mkdtemp(prefix="fang_bin_")
+        extra_tmp.append(bin_root)
+
+        def mk_lines(size, nuls=(), matches=(), line=100):
+            b = bytearray(b"x" * size)
+            for i in range(line - 1, size, line):
+                b[i] = 10
+            for m in matches:
+                b[m:m + 6] = b"needle"
+            for n in nuls:
+                b[n] = 0
+            return bytes(b)
+
+        bin_cases = []  # (name, bytes)
+        offsets = [0, 8191, 8193, 65536, 524288, 2097152]
+        for off in offsets:
+            bin_cases.append((f"nul_{off}_match_before", mk_lines(off + 200000, [off], [105])))
+            bin_cases.append((f"nul_{off}_match_after", mk_lines(off + 200000, [off], [off + 5005])))
+            bin_cases.append((f"nul_{off}_match_both", mk_lines(off + 300000, [off], [105, off + 5005])))
+            bin_cases.append((f"nul_{off}_nomatch", mk_lines(off + 100000, [off], [])))
+        # matches near ripgrep's stdin 8 KiB first-fill boundary and 64 KiB buffer boundaries
+        for m in [7105, 8105, 73005, 73405, 73505, 73605, 74105, 90005]:
+            bin_cases.append((f"stdin_boundary_m{m}", mk_lines(400000, [100000], [m])))
+        bin_cases.append(("longline_nul", b"needle" + b"y" * 100000 + b"\0" + b"y" * 1000 + b"\n"))
+        bin_cases.append(("nul_at_eof", mk_lines(200000, [], [105])[:-1] + b"\0"))
+        bin_cases.append(("clean", mk_lines(300000, [], [105, 150005])))
+
+        bin_flags = [[], ["-n"], ["-a"], ["--text"], ["--binary"], ["-l"], ["-c"], ["--count-matches"],
+                     ["-o"], ["-v"], ["-A1"], ["-B1"], ["-C2"], ["-A3"], ["-B3"], ["--json"],
+                     ["--files-without-match"], ["-H"], ["--heading"], ["-n", "-A1"], ["-b"]]
+        bin_added = 0
+        bin_failed = 0
+        for name, data in bin_cases:
+            fpath = os.path.join(bin_root, name + ".txt")
+            with open(fpath, "wb") as fh:
+                fh.write(data)
+            ddir = os.path.join(bin_root, "d_" + name)
+            os.makedirs(ddir)
+            with open(os.path.join(ddir, name + ".txt"), "wb") as fh:
+                fh.write(data)
+            with open(os.path.join(ddir, "clean_other.txt"), "wb") as fh:
+                fh.write(mk_lines(5000, [], [205]))
+            for fl in bin_flags:
+                is_json = "--json" in fl
+                variants = [
+                    ("explicit", ["-F"] + fl + ["needle", fpath], None, None),
+                    ("dir", ["-F"] + fl + ["needle", ddir], None, None),
+                    ("walkdot", ["-F"] + fl + ["needle", "."], None, ddir),
+                    ("stdin", ["-F"] + fl + ["needle"], None, None),
+                ]
+                for vname, args, inp, cwd in variants:
+                    ok, rc1, rc2, o1, o2 = run_both(args, stdin_data=inp, cwd=cwd, sort_lines=(vname in ("dir", "walkdot")), check_json=is_json, stdin_path=(fpath if vname == "stdin" else None))
+                    bin_added += 1
+                    if ok:
+                        passed += 1
+                    else:
+                        failed += 1
+                        bin_failed += 1
+                        if bin_failed <= 200:
+                            print(f"FAIL [binary {name} {vname} {' '.join(fl)}]: rg_rc={rc1} fang_rc={rc2}")
+                            print(f"  RG  : {o1!r}"[:400])
+                            print(f"  FANG: {o2!r}"[:400])
+        # several explicit files (>10 disables rg's mmap path) and explicit file + directory
+        many = []
+        for i in range(11):
+            pth = os.path.join(bin_root, f"many_{i}.txt")
+            with open(pth, "wb") as fh:
+                fh.write(mk_lines(300000, [100000], [105, 90005]))
+            many.append(pth)
+        for fl in [[], ["-n"], ["-c"], ["-l"], ["-B1"], ["-a"]]:
+            for args in (["-F"] + fl + ["needle"] + many, ["-F"] + fl + ["needle", many[0], os.path.join(bin_root, "d_clean")]):
+                ok, rc1, rc2, o1, o2 = run_both(args, sort_lines=True)
+                bin_added += 1
+                if ok:
+                    passed += 1
+                else:
+                    failed += 1
+                    print(f"FAIL [binary many/explicit+dir {' '.join(fl)}]: rg_rc={rc1} fang_rc={rc2}")
+        print(f"binary-detection parity cases: {bin_added}")
 
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)

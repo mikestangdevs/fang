@@ -1723,6 +1723,18 @@ pub struct NfaScratch {
     starts_next: Vec<usize>,
     pub dfa_unanchored: DfaTable,
     pub dfa_anchored: DfaTable,
+    /// Set when a NUL byte was seen in data read while searching the current file.
+    pub saw_nul: bool,
+    /// When capturing a single file's output in memory, never flush to stdout.
+    pub capture_no_flush: bool,
+    /// Quit-mode fast path: stop reading/searching once a NUL is seen.
+    pub stop_on_nul: bool,
+    /// Absolute offset of the first NUL seen.
+    pub nul_off: usize,
+    /// Bytes read so far from the current file.
+    pub bytes_read: usize,
+    /// Copy of the bytes read from the current file (only while stop_on_nul).
+    pub file_cache: Vec<u8>,
 }
 
 impl NfaScratch {
@@ -1738,6 +1750,12 @@ impl NfaScratch {
             starts_next: vec![0usize; cap],
             dfa_unanchored: DfaTable::new(),
             dfa_anchored: DfaTable::new(),
+            saw_nul: false,
+            capture_no_flush: false,
+            stop_on_nul: false,
+            nul_off: 0,
+            bytes_read: 0,
+            file_cache: Vec::new(),
         }
     }
 
