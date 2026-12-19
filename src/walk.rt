@@ -266,6 +266,23 @@ fn path_exists_cstr(cpath: &[u8]) -> bool {
     linux::stat(cpath, &mut st) >= 0
 }
 
+/// Append a directory's display prefix plus the '/' separator in front of a child name.
+///
+/// The implicit current directory is stored as "." and is omitted entirely, matching
+/// rg, which strips the "./" prefix only when the cwd was chosen implicitly.
+/// A prefix that already ends in '/' (e.g. "./", ".//", "sub//") gets no extra
+/// separator, so the path the user typed is preserved byte-for-byte like rg.
+#[inline(always)]
+fn push_child_prefix(buf: &mut Vec<u8>, display_path: &[u8]) {
+    if display_path.len() == 1 && display_path[0] == b'.' {
+        return;
+    }
+    buf.extend_from_slice(display_path);
+    if display_path.last() != Some(&b'/') {
+        buf.push(b'/');
+    }
+}
+
 fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(dir.len() + 1 + name.len());
     p.extend_from_slice(dir);
@@ -450,7 +467,9 @@ fn report_loop_err(path: &[u8]) {
 }
 
 /// Returns (found_any, had_error)
-pub fn run_search(paths: &[Vec<u8>], cfg: &Config) -> (bool, bool) {
+/// `implicit_cwd` is true when no path was given and the cwd is searched implicitly;
+/// in that case rg (and fang) print paths without a leading `./`.
+pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool, bool) {
     let t_start = Instant::now();
     let found_any = AtomicBool::new(false);
     let stop_early = AtomicBool::new(false);
@@ -473,9 +492,11 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config) -> (bool, bool) {
             Some((dev, ino, mode, size)) => {
                 let ftype = mode & S_IFMT;
                 if ftype == S_IFDIR {
+                    // Keep the argument as typed (trailing '/' included) so printed
+                    // paths match rg byte-for-byte; only the implicit cwd is ".".
                     let mut disp = p.clone();
-                    while disp.len() > 1 && disp[disp.len() - 1] == b'/' {
-                        disp.pop();
+                    if !implicit_cwd && disp == b"." {
+                        disp.push(b'/');
                     }
                     let (base_ignores, has_git) = if cfg.no_ignore {
                         (IgnoreStack::new(), false)
@@ -996,10 +1017,7 @@ fn collect_files_sorted(
                             let ino = u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]]);
                             if !visited_dirs.lock().unwrap().insert((dev, ino)) {
                                 path_buf.clear();
-                                if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
-                                    path_buf.extend_from_slice(&dir.display_path);
-                                    path_buf.push(b'/');
-                                }
+                                push_child_prefix(&mut path_buf, &dir.display_path);
                                 path_buf.extend_from_slice(name);
                                 report_loop_err(&path_buf);
                                 had_error.store(true, Ordering::Relaxed);
@@ -1010,10 +1028,7 @@ fn collect_files_sorted(
                     }
                 } else if dtype == DT_LNK && cfg.follow_symlinks {
                     path_buf.clear();
-                    if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
-                        path_buf.extend_from_slice(&dir.display_path);
-                        path_buf.push(b'/');
-                    }
+                    push_child_prefix(&mut path_buf, &dir.display_path);
                     path_buf.extend_from_slice(name);
                     report_io_err(&path_buf, sret as isize);
                     had_error.store(true, Ordering::Relaxed);
@@ -1059,10 +1074,7 @@ fn collect_files_sorted(
             }
 
             path_buf.clear();
-            if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
-                path_buf.extend_from_slice(&dir.display_path);
-                path_buf.push(b'/');
-            }
+            push_child_prefix(&mut path_buf, &dir.display_path);
             path_buf.extend_from_slice(name);
 
             if is_dir {
@@ -1163,10 +1175,7 @@ fn process_dents_slice(
                         let ino = u64::from_le_bytes([st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]]);
                         if !visited_dirs.lock().unwrap().insert((dev, ino)) {
                             path_buf.clear();
-                            if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
-                                path_buf.extend_from_slice(&dir.display_path);
-                                path_buf.push(b'/');
-                            }
+                            push_child_prefix(path_buf, &dir.display_path);
                             path_buf.extend_from_slice(name);
                             report_loop_err(path_buf);
                             had_error.store(true, Ordering::Relaxed);
@@ -1177,10 +1186,7 @@ fn process_dents_slice(
                 }
             } else if dtype == DT_LNK && cfg.follow_symlinks {
                 path_buf.clear();
-                if !(dir.display_path.len() == 1 && dir.display_path[0] == b'.') {
-                    path_buf.extend_from_slice(&dir.display_path);
-                    path_buf.push(b'/');
-                }
+                push_child_prefix(path_buf, &dir.display_path);
                 path_buf.extend_from_slice(name);
                 report_io_err(path_buf, sret as isize);
                 had_error.store(true, Ordering::Relaxed);
@@ -1227,8 +1233,6 @@ fn process_dents_slice(
             }
         }
 
-        let is_dot_root = dir.display_path.len() == 1 && dir.display_path[0] == b'.';
-
         if is_dir {
             if let Some(md) = cfg.max_depth {
                 if dir.depth + 1 >= md {
@@ -1236,10 +1240,7 @@ fn process_dents_slice(
                 }
             }
             path_buf.clear();
-            if !is_dot_root {
-                path_buf.extend_from_slice(&dir.display_path);
-                path_buf.push(b'/');
-            }
+            push_child_prefix(path_buf, &dir.display_path);
             path_buf.extend_from_slice(name);
             let mut cpath = Vec::with_capacity(path_buf.len() + 1);
             cpath.extend_from_slice(path_buf);
@@ -1261,10 +1262,7 @@ fn process_dents_slice(
                 continue;
             }
             if cfg.files_list_only {
-                if !is_dot_root {
-                    out_buf.extend_from_slice(&dir.display_path);
-                    out_buf.push(b'/');
-                }
+                push_child_prefix(out_buf, &dir.display_path);
                 out_buf.extend_from_slice(name);
                 out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
                 *local_found = true;
@@ -1276,10 +1274,7 @@ fn process_dents_slice(
                 continue;
             }
             path_buf.clear();
-            if !is_dot_root {
-                path_buf.extend_from_slice(&dir.display_path);
-                path_buf.push(b'/');
-            }
+            push_child_prefix(path_buf, &dir.display_path);
             path_buf.extend_from_slice(name);
             name_cstr.clear();
             name_cstr.extend_from_slice(name);

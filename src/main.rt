@@ -609,6 +609,7 @@ fn main() -> ExitCode {
         positional
     };
 
+    let implicit_cwd = raw_paths.is_empty();
     let paths: Vec<Vec<u8>> = if raw_paths.is_empty() {
         if !files_list_only && !stdin_is_tty {
             vec![b"-".to_vec()]
@@ -710,7 +711,7 @@ fn main() -> ExitCode {
         types,
     };
 
-    let (found, had_err) = run_search(&paths, &cfg);
+    let (found, had_err) = run_search(&paths, &cfg, implicit_cwd);
     if had_err {
         ExitCode::from(2)
     } else if found {

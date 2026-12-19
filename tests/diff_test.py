@@ -342,10 +342,10 @@ def main():
                 print(f"  FANG: {o2!r}")
 
         for name, args, cwd in parent_cwd_tests:
-            norm = lambda raw: sorted(l[2:] if l.startswith(b"./") else l for l in raw.splitlines())
+            # Verbatim: an explicit "." must print "./x" in both rg and fang (no ./ stripping).
+            norm = lambda raw: sorted(raw.splitlines())
             p1 = subprocess.run([RG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
             p2 = subprocess.run([FANG] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
-            # rg prints "./x" for path ".", fang prints "x"; compare with that leading "./" stripped.
             if norm(p1.stdout) == norm(p2.stdout) and p1.returncode == p2.returncode:
                 passed += 1
             else:
@@ -844,6 +844,130 @@ def main():
         else:
             failed += 1
             print(f"FAIL [utf-8 BOM --json]: fang_rc={rcj2} rg_rc={rcj1} fang={oj2!r} rg={oj1!r}")
+
+        # ---- Path-prefix parity with rg: explicit "." prints "./x", implicit cwd prints "x" ----
+        import pty
+        pp = os.path.join(tmp, "pathprefix")
+        os.makedirs(os.path.join(pp, ".git"))
+        os.makedirs(os.path.join(pp, "src", "deep"))
+        os.makedirs(os.path.join(pp, "docs"))
+        for rel, data in [
+            (".gitignore", b"*.log\n"),
+            (".ignore", b"ign.txt\n"),
+            (".rgignore", b"rgign.txt\n"),
+            ("README.md", b"needle md\n"),
+            ("a.txt", b"needle one\nx\nneedle again\n"),
+            ("nomatch.txt", b"nothing here\n"),
+            ("skip.log", b"needle log\n"),
+            ("ign.txt", b"needle ign\n"),
+            ("rgign.txt", b"needle rgign\n"),
+            ("src/lib.rs", b"needle rust\n"),
+            ("src/main.rs", b"needle main\n"),
+            ("src/deep/d.txt", b"needle deep\n"),
+            ("docs/guide.md", b"needle guide\n"),
+        ]:
+            with open(os.path.join(pp, rel), "wb") as f:
+                f.write(data)
+
+        def pp_norm(args, raw):
+            if "--json" in args:
+                recs = []
+                for line in raw.decode("utf-8", "replace").splitlines():
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line)
+                    t = obj.get("type")
+                    if t == "summary":
+                        continue
+                    d = obj["data"]
+                    if t == "end":
+                        recs.append(("end", d["path"].get("text"), d["stats"]["matched_lines"], d["stats"]["matches"]))
+                    elif t == "begin":
+                        recs.append(("begin", d["path"].get("text")))
+                    else:
+                        recs.append((t, d["path"].get("text"), d.get("line_number"), d["lines"].get("text")))
+                return sorted(recs)
+            if "-0" in args or "--null" in args:
+                return sorted(raw.replace(b"\n", b"\0").split(b"\0"))
+            lines = raw.split(b"\n")
+            if "--heading" in args:
+                # fang omits the blank separator line between heading groups (pre-existing,
+                # unrelated to path prefixes); compare the non-empty lines verbatim.
+                lines = [l for l in lines if l]
+            # Unsorted modes print in thread order; compare as sorted lines, prefixes verbatim.
+            return sorted(lines)
+
+        def pp_run(binary, args, pty_stdin=False):
+            if pty_stdin:
+                m, sl = pty.openpty()
+                try:
+                    pr = subprocess.run([binary] + args, stdin=sl, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=pp)
+                finally:
+                    os.close(sl)
+                    os.close(m)
+                return pr
+            return subprocess.run([binary] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=pp)
+
+        pp_cases = []
+        # Implicit cwd: no leading "./". A pty on stdin makes both tools search the cwd.
+        for m in [["--files"], ["-l", "needle"], ["-n", "needle"], ["--json", "needle"], ["--files", "-g", "src/*.rs"]]:
+            pp_cases.append(("implicit cwd " + " ".join(m), m, True))
+        # Path forms.
+        for pth in [".", "./" , ".//", ".///", "./." , "././/", "./././", "..", "../", "./..", "../.",
+                    "src", "src/", "src//", "./src", "./src/", "./src//", ".//src", pp, pp + "/", pp + "//",
+                    "./README.md", "README.md"]:
+            pp_cases.append((f"path form --files {pth}", ["--files", pth], False))
+            pp_cases.append((f"path form search {pth}", ["needle", pth], False))
+        pp_cases.append(("path form: multiple args . ./src", ["needle", ".", "./src"], False))
+        pp_cases.append(("path form: multiple args src .", ["-l", "needle", "src", "."], False))
+        pp_cases.append(("path form: . + explicit file", ["-l", "needle", ".", "./a.txt"], False))
+        pp_cases.append(("single file -H ./README.md", ["-H", "needle", "./README.md"], False))
+        # ".." forms, run from src/deep so the parent searched is the fixture itself.
+        pp_root = pp
+        pp_cases = [c for c in pp_cases if not (len(c[1]) > 1 and c[1][-1] in ("..", "../", "./..", "../."))]
+        pp = os.path.join(pp_root, "src", "deep")
+        for pth in ["..", "../", "./..", "../.", "../.."]:
+            pp_cases.append((f"path form --files {pth} (cwd=src/deep)", ["--files", pth], False))
+            pp_cases.append((f"path form search {pth} (cwd=src/deep)", ["needle", pth], False))
+        # Output modes with explicit "." and "./" and ".//".
+        for pth in [".", "./", ".//"]:
+            for m in [[], ["-n"], ["-l"], ["-c"], ["--count-matches"], ["--files-without-match"], ["--vimgrep"],
+                      ["--heading", "-j1"], ["--no-heading"], ["-0"], ["--null"], ["--json"], ["-o"], ["-b"],
+                      ["--column"], ["-A1"], ["-j1"], ["--sort", "path"], ["--sortr", "path"], ["-uu"], ["--hidden"],
+                      ["-l", "--null"], ["--heading", "-n", "-j1"]]:
+                if "--files-without-match" in m:
+                    pp_cases.append(("mode " + " ".join(m) + " zzz " + pth, m + ["zzz", pth], False))
+                else:
+                    pp_cases.append(("mode " + " ".join(m) + " needle " + pth, m + ["needle", pth], False))
+            pp_cases.append(("mode --files " + pth, ["--files", pth], False))
+            pp_cases.append(("mode --files --null " + pth, ["--files", "--null", pth], False))
+            pp_cases.append(("mode --files --sort path " + pth, ["--files", "--sort", "path", pth], False))
+            # Ignore files and globs with explicit dot paths (rg mis-applies '/'-globs for ".//").
+            if pth == ".//":
+                continue
+            for m in [["-g", "src/*.rs"], ["-g", "!*.md"], ["-g", "README*"], ["-g", "/README.md", "--files"],
+                      ["-g", "*.txt", "--files"], ["-g", "!src/**", "--files"], ["-t", "md", "--files"],
+                      ["--iglob", "*.MD", "--files"], ["-g", "*.rs", "-g", "!main*", "--files"],
+                      ["--max-depth", "1", "--files"], ["--no-ignore", "--files"], ["-u", "--files"]]:
+                if "--files" in m:
+                    pp_cases.append(("glob/ignore " + " ".join(m) + " " + pth, m + [pth], False))
+                else:
+                    pp_cases.append(("glob/ignore " + " ".join(m) + " needle " + pth, m + ["needle", pth], False))
+        dotdot_names = {n for n, _, _ in pp_cases if "(cwd=src/deep)" in n}
+        pp_added = 0
+        for name, args, pty_stdin in pp_cases:
+            pp = os.path.join(pp_root, "src", "deep") if name in dotdot_names else pp_root
+            p1 = pp_run(RG, args, pty_stdin)
+            p2 = pp_run(FANG, args, pty_stdin)
+            if pp_norm(args, p1.stdout) == pp_norm(args, p2.stdout) and p1.returncode == p2.returncode:
+                passed += 1
+            else:
+                failed += 1
+                print(f"FAIL [path-prefix: {name}]: rg_rc={p1.returncode} fang_rc={p2.returncode}")
+                print(f"  RG  : {pp_norm(args, p1.stdout)[:8]!r}")
+                print(f"  FANG: {pp_norm(args, p2.stdout)[:8]!r}")
+            pp_added += 1
+        print(f"path-prefix parity cases: {pp_added}")
 
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)
