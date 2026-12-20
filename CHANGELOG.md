@@ -4,6 +4,40 @@ All notable changes to fang are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+Major ripgrep parity and performance release. Closes all 7 user-facing parity gaps from v0.1.0 while staying ahead of `ripgrep 16.0.0` across core, multi-literal, Unicode, and PCRE2 workloads.
+
+### Added
+
+- **Pure-Rattle PCRE2 engine (`-P/--pcre2`, `--no-pcre2`, `--engine=default|pcre2|auto`, `--auto-hybrid-regex`, `--no-auto-hybrid-regex`, `--pcre2-unicode`, `--no-pcre2-unicode`, `--pcre2-version`):** Bytecode VM supporting lookahead, lookbehind, numbered and named backreferences, atomic groups, possessive quantifiers, and `\K`, with SIMD prefilter extraction and fast-path routing for non-PCRE2 patterns. Up to **30.42x** faster than `rg 16.0.0` (PCRE2 10.45 JIT) on lookbehind queries on `torvalds/linux`.
+- **Full Unicode `\w`, `\b`, `\d`, `\s`, `-i`, and `-S` parity (`--unicode`, `--no-unicode`):** 100% parity with `rg 16.0.0` across all 1,112,064 Unicode scalar values and 2,938 case-folding codepoints, with an ASCII-fast-path `UniClassRun` scanner (**3.94x** faster than `rg` on Sherlock `\b\w{10,}\b`, **6.39x** on multilingual `-i café`, **2.55x** on multilingual `\d+`).
+- **Pure-Rattle `-z/--search-zip` (`--no-search-zip`):** In-process decompression for `.gz`, `.bz2`, `.zst`, `.xz`, `.lzma`, `.br`, `.lz4`, and `.Z` with full CRC/xxHash checksum verification (including LZ4 `xxh32` block checksums) and zero external CLI dependencies.
+- **16-bucket 256-bit AVX2 Fat Teddy:** True 256-bit `vpshufb %ymm` multi-literal search with 2B/3B/4B fingerprints (`FatTeddy4`), 2x unrolled in-loop bucket verification, and fingerprint-clustered buckets. Flips 16–32 literal `torvalds/linux` queries to **1.04x–1.87x** faster than `rg 16.0.0` (32 literals: **179.3 ms** vs `rg` **240.7 ms**, **1.34x**).
+- **UTF-16 LE/BE BOM auto-transcoding:** Automatic detection and transcoding matching `rg 16.0.0` (1,840 differential tests).
+- **Full-file SIMD binary (NUL) detection (`--binary`, `--no-binary`, `--no-text`):** Scans every read buffer instead of only the first 8 KiB, matching `rg 16.0.0` across implicit recursive quit, explicit mmap, stdin/`--binary`, `--json` `binary_offset`, and `--stats` (2,952 differential tests).
+- **`./file` path-prefix parity:** Explicit `.` search arguments now print `./file` and preserve typed trailing slashes, matching `rg 16.0.0` byte-for-byte (159 differential tests).
+
+### Changed
+
+- Differential test suite expanded from **193/193** to **8,666/8,666** passing tests against `ripgrep 16.0.0` (0 failed), including 79 cross-feature interaction tests.
+- Statically linked (`static-pie`) Linux x86-64 binary size is now **1,731,936 bytes** (~1.65 MiB) vs `rg 16.0.0` at 5,220,648 bytes (5.22 MB).
+- 19/19 core search functions in `kernel/` remain proved `#![total]` by AnTT.
+
+### Fixed
+
+- `--json` `binary_offset` on quit-mode binary files (previously emitted `null`).
+- `--json` and `--stats` double-counting when speculative binary search fell back on a late NUL byte.
+- Missing `xxh32` block checksum verification in LZ4 decompression.
+- Zero-width boundary edge cases (`\b`, `\B`, `\w*`, `--json`/`-o`) on lines without trailing newlines.
+
+### Known limitations
+
+- Linux x86-64 with AVX2 only. No macOS, ARM or other builds yet.
+- Unicode property escapes (`\p{...}`) are not yet implemented.
+- PCRE2 recursive subpatterns (`(?R)`), conditional groups, and backtracking verbs are not yet implemented.
+- Single-file 50 MB `.zst`, `.xz`, and `.br` decompression in pure Rattle trails `rg -z` where `rg` shells out to external C/asm tools (while fang wins `.bz2`, multi-file `.gz` directories, mixed archive directories, and 50 MB `.gz`).
+
 ## [0.1.0] - 2026-12-19
 
 Initial public release of fang, a ripgrep-style search tool written in Rattle.
@@ -32,4 +66,5 @@ Initial public release of fang, a ripgrep-style search tool written in Rattle.
 - Binary detection checks the first 8 KiB for NUL bytes; ripgrep checks every read buffer.
 - When the search path is `.`, ripgrep prints `./file` and fang prints `file`.
 
+[0.2.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.1.0

@@ -1,5 +1,5 @@
-# fish completion for fang 0.1.0
-# Flags are taken from the fang 0.1.0 argument parser.
+# fish completion for fang 0.2.0
+# Flags are taken from the fang 0.2.0 argument parser.
 
 set -l fang_types c cpp css csv docker elisp go graphql haskell html java js json kotlin log lua make md nix ocaml php proto py rattle ruby rust scala sh sql swift tf toml ts txt vim xml yaml zig
 
@@ -12,6 +12,16 @@ complete -c fang -s s -l case-sensitive -f -d 'Case-sensitive search'
 complete -c fang -s S -l smart-case -f -d 'Case-insensitive if pattern is all lowercase'
 complete -c fang -s w -l word-regexp -f -d 'Only show matches surrounded by word boundaries'
 complete -c fang -s x -l line-regexp -f -d 'Only show matches that match the entire line'
+complete -c fang -l unicode -f -d 'Enable Unicode mode for \w, \b, \d, \s and case folding'
+complete -c fang -l no-unicode -f -d 'Disable Unicode mode (ASCII-only \w, \b, \d, \s)'
+complete -c fang -s P -l pcre2 -f -d 'Enable PCRE2 matching (lookaround, backreferences, etc.)'
+complete -c fang -l no-pcre2 -f -d 'Disable PCRE2 matching'
+complete -c fang -l engine -r -f -a "default pcre2 auto" -d 'Specify regex engine: default, pcre2, or auto'
+complete -c fang -l auto-hybrid-regex -f -d 'Automatically use PCRE2 when pattern needs it'
+complete -c fang -l no-auto-hybrid-regex -f -d 'Disable automatic PCRE2 fallback'
+complete -c fang -l pcre2-unicode -f -d 'Enable Unicode mode for PCRE2 engine'
+complete -c fang -l no-pcre2-unicode -f -d 'Disable Unicode mode for PCRE2 engine'
+complete -c fang -l pcre2-version -f -d 'Print PCRE2 compatibility version and exit'
 complete -c fang -s U -l multiline -f -d 'Enable matching across multiple lines'
 complete -c fang -l multiline-dotall -f -d 'Allow \'.\' to match newline in multiline mode'
 complete -c fang -l no-multiline -f -d 'Disable multiline matching'
@@ -25,7 +35,12 @@ complete -c fang -l type-list -f -d 'Show all built-in file types'
 complete -c fang -l no-ignore -f -d 'Do not respect ignore files'
 complete -c fang -o . -l hidden -f -d 'Search hidden files and directories'
 complete -c fang -l no-hidden -f -d 'Do not search hidden files'
+complete -c fang -s z -l search-zip -f -d 'Search compressed files (gz, bz2, zst, xz, lzma, br, lz4, Z)'
+complete -c fang -l no-search-zip -f -d 'Do not search compressed files'
 complete -c fang -s a -l text -f -d 'Search binary files as text'
+complete -c fang -l no-text -f -d 'Do not search binary files as text'
+complete -c fang -l binary -f -d 'Search binary files without printing binary data'
+complete -c fang -l no-binary -f -d 'Stop searching binary files on NUL byte'
 complete -c fang -s u -l unrestricted -f -d 'Reduce filtering (-u, -uu, -uuu)'
 complete -c fang -s L -l follow -f -d 'Follow symbolic links'
 complete -c fang -l no-follow -f -d 'Do not follow symbolic links'

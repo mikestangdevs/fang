@@ -1,4 +1,4 @@
-// fang 0.1.0 - high-speed parallel regex & literal search CLI written in Rattle
+// fang 0.2.0 - high-speed parallel regex & literal search CLI written in Rattle
 #![dialect(Rust)]
 
 mod ignore;
@@ -25,9 +25,9 @@ use regex::{Matcher, RegexOptions};
 use types::TypeMatcher;
 use walk::{Config, run_search};
 
-const VERSION: &str = "fang 0.1.0 (rattle)\n";
+const VERSION: &str = "fang 0.2.0 (rattle)\n";
 
-const HELP: &str = "fang 0.1.0 - fast parallel regex & literal search written in Rattle
+const HELP: &str = "fang 0.2.0 - fast parallel regex & literal search written in Rattle
 
 USAGE:
     fang [OPTIONS] <PATTERN> [PATH...]

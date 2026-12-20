@@ -1,6 +1,6 @@
 #compdef fang
-# zsh completion for fang 0.1.0
-# Flags are taken from the fang 0.1.0 argument parser.
+# zsh completion for fang 0.2.0
+# Flags are taken from the fang 0.2.0 argument parser.
 
 _fang() {
   _arguments -s -S \
@@ -21,6 +21,17 @@ _fang() {
   '(-w --word-regexp)--word-regexp[Only show matches surrounded by word boundaries]' \
   '(-x --line-regexp)-x[Only show matches that match the entire line]' \
   '(-x --line-regexp)--line-regexp[Only show matches that match the entire line]' \
+  '--unicode[Enable Unicode mode for \w, \b, \d, \s and case folding]' \
+  '--no-unicode[Disable Unicode mode (ASCII-only \w, \b, \d, \s)]' \
+  '(-P --pcre2)-P[Enable PCRE2 matching (lookaround, backreferences, etc.)]' \
+  '(-P --pcre2)--pcre2[Enable PCRE2 matching (lookaround, backreferences, etc.)]' \
+  '--no-pcre2[Disable PCRE2 matching]' \
+  '--engine=[Specify regex engine]:engine:(default pcre2 auto)' \
+  '--auto-hybrid-regex[Automatically use PCRE2 when pattern needs it]' \
+  '--no-auto-hybrid-regex[Disable automatic PCRE2 fallback]' \
+  '--pcre2-unicode[Enable Unicode mode for PCRE2 engine]' \
+  '--no-pcre2-unicode[Disable Unicode mode for PCRE2 engine]' \
+  '--pcre2-version[Print PCRE2 compatibility version and exit]' \
   '(-U --multiline)-U[Enable matching across multiple lines]' \
   '(-U --multiline)--multiline[Enable matching across multiple lines]' \
   '--multiline-dotall[Allow '\''.'\'' to match newline in multiline mode]' \
@@ -41,7 +52,13 @@ _fang() {
   '(-. --hidden)--hidden[Search hidden files and directories]' \
   '--no-hidden[Do not search hidden files]' \
   '(-a --text)-a[Search binary files as text]' \
+  '(-z --search-zip)-z[Search compressed files (gz, bz2, zst, xz, lzma, br, lz4, Z)]' \
+  '(-z --search-zip)--search-zip[Search compressed files (gz, bz2, zst, xz, lzma, br, lz4, Z)]' \
+  '--no-search-zip[Do not search compressed files]' \
   '(-a --text)--text[Search binary files as text]' \
+  '--no-text[Do not search binary files as text]' \
+  '--binary[Search binary files without printing binary data]' \
+  '--no-binary[Stop searching binary files on NUL byte]' \
   '(-u --unrestricted)-u[Reduce filtering (-u, -uu, -uuu)]' \
   '(-u --unrestricted)--unrestricted[Reduce filtering (-u, -uu, -uuu)]' \
   '(-L --follow)-L[Follow symbolic links]' \

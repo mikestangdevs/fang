@@ -1,4 +1,4 @@
-.TH FANG 1 "2026-12-19" "fang 0.1.0" "User Commands"
+.TH FANG 1 "2026-12-20" "fang 0.2.0" "User Commands"
 .SH NAME
 fang \- fast parallel regex and literal search written in Rattle
 .SH SYNOPSIS
@@ -52,7 +52,7 @@ Ignore precedence, lowest to highest, within each directory is
 rules apply only inside a git repository.
 .PP
 .B fang
-0.1.0 runs on Linux x86\-64 processors with AVX2 only.
+0.2.0 runs on Linux x86\-64 processors with AVX2 only.
 .SH PATTERN OPTIONS
 .TP
 .BR \-e ", " \-\-regexp =\fIPATTERN\fR
@@ -100,6 +100,37 @@ to match a newline in multiline mode. Implies
 .B \-\-no\-multiline
 Turn off multiline matching.
 .TP
+.BR \-\-unicode ", " \-\-no\-unicode
+Enable or disable Unicode mode for
+.BR \ew ,
+.BR \eb ,
+.BR \ed ,
+.B \es
+and case folding (enabled by default).
+.TP
+.BR \-P ", " \-\-pcre2
+Enable the pure\-Rattle PCRE2 engine (lookahead, lookbehind, numbered and named backreferences, atomic groups, possessive quantifiers,
+.BR \eK ).
+.TP
+.B \-\-no\-pcre2
+Disable PCRE2 matching and use the default regex engine.
+.TP
+.BR \-\-engine =\fIENGINE\fR
+Select the regex engine:
+.BR default ,
+.BR pcre2 ,
+or
+.BR auto .
+.TP
+.BR \-\-auto\-hybrid\-regex ", " \-\-no\-auto\-hybrid\-regex
+Automatically switch to PCRE2 when a pattern uses PCRE2 features, or disable automatic fallback.
+.TP
+.BR \-\-pcre2\-unicode ", " \-\-no\-pcre2\-unicode
+Enable or disable Unicode mode in the PCRE2 engine (enabled by default).
+.TP
+.B \-\-pcre2\-version
+Print PCRE2 compatibility version and exit.
+.TP
 .BR \-E ", " \-\-encoding =\fIENCODING\fR
 Set the text encoding. Accepted values are
 .BR none ,
@@ -109,8 +140,9 @@ Set the text encoding. Accepted values are
 .B utf8
 and
 .BR UTF\-8 ).
-Other encodings are rejected. Not listed in
-.BR \-\-help .
+In
+.B auto
+mode (the default), UTF\-16 LE/BE files with a BOM are automatically transcoded and a leading UTF\-8 BOM is stripped. Other encodings are rejected.
 .SH FILTERING OPTIONS
 .TP
 .BR \-g ", " \-\-glob =\fIGLOB\fR
@@ -159,8 +191,21 @@ Search hidden files and directories.
 Do not search hidden files and directories. Not listed in
 .BR \-\-help .
 .TP
+.BR \-z ", " \-\-search\-zip
+Search compressed files in\-process without external CLI tools
+(.gz, .bz2, .zst, .xz, .lzma, .br, .lz4, .Z) with full CRC/xxHash verification.
+.TP
+.B \-\-no\-search\-zip
+Disable compressed\-file search.
+.TP
 .BR \-a ", " \-\-text
 Search binary files as if they were text.
+.TP
+.B \-\-no\-text
+Do not search binary files as text.
+.TP
+.BR \-\-binary ", " \-\-no\-binary
+Search binary files without printing binary data, or stop on the first NUL byte.
 .TP
 .BR \-u ", " \-\-unrestricted
 Reduce filtering.
@@ -432,35 +477,20 @@ no file was listed.
 An error occurred, such as an unknown option, an invalid option value or a file that could not be read. An error takes precedence over a match.
 .SH DIFFERENCES FROM RIPGREP
 .IP \(bu 3
-No PCRE2 engine
-.RB ( \-P ):
-no lookaround or backreferences.
-.IP \(bu 3
-No compressed\-file search
-.RB ( \-z ).
-.IP \(bu 3
+Unicode property escapes
+.RB ( \ep{...} )
+are not yet implemented (full Unicode
 .BR \ew ,
 .BR \eb ,
 .BR \ed ,
 .B \es
 and
 .B \-i
-are ASCII\-focused. Bytes >= 128 are treated as word bytes, so
-.B \-w
-can differ from ripgrep next to Unicode punctuation.
+are supported).
 .IP \(bu 3
-No UTF\-16 BOM auto\-transcoding. A leading UTF\-8 BOM is stripped, as ripgrep does.
-.IP \(bu 3
-Binary detection checks the first 8 KiB for NUL bytes; ripgrep checks every read buffer.
-.IP \(bu 3
-When the search path is
-.BR . ,
-ripgrep prints
-.I ./file
-and
-.B fang
-prints
-.IR file .
+PCRE2 recursive subpatterns
+.RB ( (?R) ),
+conditional groups, and backtracking verbs are not yet implemented.
 .IP \(bu 3
 .B fang
 reads its own

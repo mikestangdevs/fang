@@ -1,8 +1,64 @@
 # Benchmarks
 
-fang 0.1.0 vs ripgrep 16.0.0, measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0 on 2026-12-19.
+fang 0.2.0 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
 ![fang vs ripgrep on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+
+## fang 0.2.0 verified benchmarks (2026-12-20)
+
+- **fang 0.2.0 binary:** `1,731,936 bytes` (~1.65 MiB), static-pie Linux x86-64 (AVX2), zero libc dependency.
+- **ripgrep 16.0.0 binary:** `5,220,648 bytes` (5.22 MB), static-pie Linux x86-64.
+- **Parity:** **8,666/8,666** differential tests passing against `rg 16.0.0` (0 failed), plus byte-for-byte SHA-256 parity on all benchmarked `torvalds/linux` and Sherlock workloads.
+
+### Multi-literal Fat Teddy & core regressions (`torvalds/linux`, commit `21d53c6`)
+
+True 256-bit AVX2 `vpshufb %ymm` Fat Teddy with 0 stack spills, 2x unrolled in-loop bucket verification, fingerprint-clustered buckets, and 4-byte `FatTeddy4`:
+
+| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+|---|---:|---:|---:|
+| `PM_RESUME` | — | — | **1.49x** |
+| `-n PM_RESUME` | — | — | **1.73x** |
+| `--files` | — | — | **2.26x** |
+| 16 literals | — | — | **1.20x** |
+| 24 literals | 221.1 ms | 173.0 ms | **1.28x** |
+| 32 literals | 240.7 ms | 179.3 ms | **1.34x** |
+| 32 literals (`-F -e`) | — | — | **1.32x** |
+| 32 literals (`-i`) | — | — | **1.87x** |
+| 32 long literals | 198.7 ms | 191.6 ms | **1.04x** |
+| 48 long literals | — | — | **1.09x** |
+| 48 short literals | 227.7 ms | 235.6 ms | 0.97x (2.46x faster than prior) |
+
+### Pure-Rattle PCRE2 (`-P`) vs `rg 16.0.0` (PCRE2 10.45 JIT)
+
+16/16 `hyperfine` wins (commit `8e74d81`, re-verified on `21d53c6`):
+
+| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+|---|---:|---:|---:|
+| `linux`: `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,039.37 ms | 110.24 ms | **27.57x** (30.42x on `21d53c6`) |
+| `linux`: `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,277.42 ms | 109.06 ms | **11.71x** |
+| `linux`: `-P '(\w+)\s*==\s*\1'` | 671.88 ms | 197.63 ms | **3.40x** |
+| Sherlock: `-P 'Holmes(?= was)'` | 2.02 ms | 0.63 ms | **3.24x** |
+
+### Full Unicode (`\w`, `\b`, `\d`, `\s`, `-i`)
+
+16/16 `hyperfine` wins (commit `614092c`, re-verified on `21d53c6`):
+
+| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+|---|---:|---:|---:|
+| Sherlock: `\b\w{10,}\b` | 29.71 ms | 7.80 ms | **3.81x** (3.94x on `21d53c6`) |
+| Multilingual UTF-8: `-i café` | 111.61 ms | 17.48 ms | **6.39x** |
+| Multilingual UTF-8: `\d+` | 310.60 ms | 121.83 ms | **2.55x** |
+
+### Pure-Rattle compressed-file search (`-z/--search-zip`)
+
+`fang -z` decodes `.gz`, `.bz2`, `.zst`, `.xz`, `.lzma`, `.br`, `.lz4`, and `.Z` completely in-process in pure Rattle with full CRC/xxHash checksum verification and zero external CLI dependencies:
+
+- **Wins vs `rg -z`:** `.bz2` (**3.9x**), 100-file `.gz` directory (**2.0x**), mixed archive directory (**1.13x**), 50 MB `.gz` (**1.1x**).
+- **Trails vs `rg -z`:** single-file 50 MB `.zst`, `.xz`, and `.br` where `rg -z` shells out to native C/assembly CLI decompressors (`zstd`, `xz`, `brotli`).
+
+---
+
+## v0.1.0 baseline (2026-12-19, BurntSushi warm & cold cache)
 
 Raw hyperfine output: [`bench/results/2026-12-19-hyperfine.txt`](bench/results/2026-12-19-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json/`](bench/results/hyperfine-json/).
 
