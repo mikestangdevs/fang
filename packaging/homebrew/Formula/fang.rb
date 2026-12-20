@@ -29,6 +29,6 @@ class Fang < Formula
     (testpath/"test.txt").write("hello needle world\n")
     assert_match "fang 0.2.0", shell_output("#{bin}/fang --version")
     assert_match "1:hello needle world", shell_output("#{bin}/fang -n needle #{testpath}/test.txt")
-    assert_match "needle", shell_output("#{bin}/fang -P '(?<=hello )\w+' #{testpath}/test.txt")
+    assert_match "needle", shell_output("#{bin}/fang -P '(?<=hello )[a-z]+' #{testpath}/test.txt")
   end
 end
