@@ -1,6 +1,6 @@
 # fang
 
-**fang** (`fg`) is a fast, line-oriented search tool written in [Rattle](https://github.com/anthropics/rattle) for searching files and directories with regex, literals, PCRE2, Unicode, and compressed archives. By default, it respects `.gitignore` rules and skips hidden and binary files.
+**fang** (`fg`) recursively searches directories for regex patterns at SIMD speed. Written in [Rattle](https://github.com/anthropics/rattle), it respects `.gitignore` rules and skips hidden and binary files by default.
 
 - **Version:** `0.2.0`
 - **Binary:** 1,731,936 bytes (~1.65 MiB), static-pie Linux x86-64 with AVX2 (no libc dependency). `rg 16.0.0` is 5,220,648 bytes (5.22 MB).

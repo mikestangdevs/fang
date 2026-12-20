@@ -1,5 +1,5 @@
 class Fang < Formula
-  desc "Fast recursive regex and literal search across directories, written in Rattle"
+  desc "Recursively search directories for regex patterns at SIMD speed"
   homepage "https://github.com/mikestangdevs/fang"
   license "MIT"
 
