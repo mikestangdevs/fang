@@ -4,6 +4,22 @@ All notable changes to fang are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+Performance and packaging release.
+
+### Changed
+
+- **Single CLI command `fng`:** the install script and the Homebrew formula install the binary as `fng`. The `fg` symlink and alias notes added after `v0.2.0` were dropped.
+- **Zero-alloc strided `UniClassRun` and `SlimTeddy4` cost model:** on `torvalds/linux`, fang is now faster than `ripgrep 16.0.0` on all 12 benchmark workloads. The two `v0.2.0` losses flipped to wins: `\b\w{10,}\b` is **1.73x** (1,048.66 ms vs 605.17 ms, was 0.70x) and 32 literals is **1.26x** (175.16 ms vs 139.27 ms, was 0.98x). Three independent generalization workloads also win: independent 32 literals **1.51x**, `\b\w{6,12}\b` **2.01x**, `\d{4,}` **1.85x**. See [BENCHMARKS.md](BENCHMARKS.md).
+- Refreshed `torvalds/linux` benchmark tables and chart, now labeled `fang v0.2.1`.
+
+### Verification
+
+- **8,666/8,666** differential tests passing against `ripgrep 16.0.0`.
+- **19/19** `#![total]` kernel proofs in `kernel/` (`rattle-run --proved -O3 ./kernel` exits 0).
+- **12/12** MCP server tests passing.
+
 ## [0.2.0] - 2026-12-20
 
 Major ripgrep parity and performance release. Closes all 7 user-facing parity gaps from v0.1.0 while staying ahead of `ripgrep 16.0.0` across core, multi-literal, Unicode, and PCRE2 workloads.
@@ -66,5 +82,6 @@ Initial public release of fang, a ripgrep-style search tool written in Rattle.
 - Binary detection checks the first 8 KiB for NUL bytes; ripgrep checks every read buffer.
 - When the search path is `.`, ripgrep prints `./file` and fang prints `file`.
 
+[0.2.1]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.1
 [0.2.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.1.0

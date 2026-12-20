@@ -1,8 +1,8 @@
-# Feature Parity Matrix: `fang 0.2.0` vs `ripgrep 16.0.0`
+# Feature Parity Matrix: `fang 0.2.1` vs `ripgrep 16.0.0`
 
-Capability comparison between `fang 0.2.0` (written in Rattle) and `ripgrep 16.0.0`. "1:1 verified" means covered by `tests/diff_test.py`, which passes **8,666/8,666** against `rg 16.0.0`.
+Capability comparison between `fang 0.2.1` (written in Rattle) and `ripgrep 16.0.0`. "1:1 verified" means covered by `tests/diff_test.py`, which passes **8,666/8,666** against `rg 16.0.0`.
 
-| Category | Feature / Flag | `rg 16.0.0` | `fang 0.2.0` | Notes |
+| Category | Feature / Flag | `rg 16.0.0` | `fang 0.2.1` | Notes |
 |---|---|---:|---:|---|
 | **Pattern Matching** | Literal search (`-F`, `--fixed-strings`) | Yes | **Yes** | AVX2 pair/triple byte prefilters + adaptive 3-byte upgrade |
 | | Regex engine (Lazy DFA + PikeVM) | Yes | **Yes** | Byte-class Lazy DFA (512-state cache), `.`, `[...]`, `[^...]`, `\d\w\s`, `\b\B^$\A\z`, `\| * + ? {m,n}`, lazy `*?`, `(?i)`, groups & named groups |

@@ -1,5 +1,5 @@
-# fish completion for fang 0.2.0
-# Flags are taken from the fang 0.2.0 argument parser.
+# fish completion for fang 0.2.1
+# Flags are taken from the fang 0.2.1 argument parser.
 
 set -l fang_types c cpp css csv docker elisp go graphql haskell html java js json kotlin log lua make md nix ocaml php proto py rattle ruby rust scala sh sql swift tf toml ts txt vim xml yaml zig
 
