@@ -76,6 +76,8 @@ chmod 0755 "$staged"
 mv -f "$staged" "$FANG_INSTALL_DIR/fang" || { rm -f "$staged"; die "cannot install to $FANG_INSTALL_DIR/fang"; }
 
 echo "fang install: installed to $FANG_INSTALL_DIR/fang"
+ln -sf fang "$FANG_INSTALL_DIR/fg" || die "cannot create $FANG_INSTALL_DIR/fg symlink"
+echo "fang install: linked $FANG_INSTALL_DIR/fg -> fang"
 "$FANG_INSTALL_DIR/fang" --version
 
 case ":$PATH:" in
@@ -86,3 +88,6 @@ case ":$PATH:" in
         echo "  export PATH=\"$FANG_INSTALL_DIR:\$PATH\""
         ;;
 esac
+
+echo ""
+echo "Note: 'fg' is a shell builtin in bash/zsh/fish — add \"alias fg='fang'\" to your shell config to invoke fang as fg."

@@ -69,4 +69,4 @@ _fang() {
     return 0
 }
 
-complete -o filenames -F _fang fang
+complete -o filenames -F _fang fang fg

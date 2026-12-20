@@ -1,5 +1,5 @@
 class Fang < Formula
-  desc "Fast ripgrep competitor written in Rattle with formally verified SIMD kernels"
+  desc "Fast recursive regex and literal search across directories, written in Rattle"
   homepage "https://github.com/mikestangdevs/fang"
   license "MIT"
 
@@ -12,6 +12,7 @@ class Fang < Formula
 
   def install
     bin.install "fang"
+    bin.install_symlink "fang" => "fg"
     man1.install "doc/fang.1"
     bash_completion.install "completions/fang.bash" => "fang"
     zsh_completion.install "completions/_fang"
@@ -22,6 +23,10 @@ class Fang < Formula
     <<~EOS
       fang v0.2.0 ships a prebuilt static binary for Linux x86-64 with AVX2 only.
       macOS and ARM64 are not supported yet.
+
+      fg is installed as a symlink to fang. fg is a shell builtin in bash, zsh
+      and fish, so add this to your shell config to invoke fang as fg:
+        alias fg='fang'
     EOS
   end
 

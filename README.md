@@ -1,6 +1,6 @@
 # fang
 
-**fang** is a line-oriented search tool that recursively searches the current directory for a regex pattern. By default, fang respects your gitignore rules and automatically skips hidden files/directories and binary files. It is written in [Rattle](https://github.com/anthropics/rattle) and accepts the common `rg` flags.
+**fang** (`fg`) is a fast, line-oriented search tool written in [Rattle](https://github.com/anthropics/rattle) for searching files and directories with regex, literals, PCRE2, Unicode, and compressed archives. By default, it respects `.gitignore` rules and skips hidden and binary files.
 
 - **Version:** `0.2.0`
 - **Binary:** 1,731,936 bytes (~1.65 MiB), static-pie Linux x86-64 with AVX2 (no libc dependency). `rg 16.0.0` is 5,220,648 bytes (5.22 MB).
@@ -53,7 +53,7 @@ fang `v0.2.0` is a static binary for **Linux x86-64 with AVX2**. macOS and ARM64
 curl -fsSL https://raw.githubusercontent.com/mikestangdevs/fang/main/install.sh | sh
 ```
 
-The script checks the OS, CPU (AVX2) and SHA-256 checksum, then installs `fang` to `~/.local/bin` (or `/usr/local/bin` when run as root). Override with `FANG_VERSION`, `FANG_INSTALL_DIR` or `FANG_DOWNLOAD_BASE`.
+The script checks the OS, CPU (AVX2) and SHA-256 checksum, then installs `fang` to `~/.local/bin` (or `/usr/local/bin` when run as root) and adds an `fg` symlink next to it (`fg -> fang`). Override with `FANG_VERSION`, `FANG_INSTALL_DIR` or `FANG_DOWNLOAD_BASE`.
 
 ### Homebrew (Linuxbrew on x86-64)
 
@@ -72,6 +72,7 @@ curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/fang-
 curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 install -m 0755 fang-linux-x86_64 ~/.local/bin/fang
+ln -sf fang ~/.local/bin/fg
 ```
 
 Or unpack the full tarball:
@@ -82,7 +83,10 @@ curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/SHA25
 sha256sum -c --ignore-missing SHA256SUMS.txt
 tar xzf fang-v0.2.0-x86_64-unknown-linux-static.tar.gz
 install -m 0755 fang-v0.2.0-x86_64-unknown-linux-static/fang ~/.local/bin/fang
+ln -sf fang ~/.local/bin/fg
 ```
+
+`fg` is a shell builtin in bash, zsh and fish, so add `alias fg='fang'` to your shell rc (`~/.bashrc`, `~/.zshrc`, or for fish `alias fg='fang'; funcsave fg`) to make `fg` run fang.
 
 ### Build from source
 
@@ -97,19 +101,19 @@ rattle-run --proved -O3 ./kernel
 
 ## Quick start
 
-fang accepts the common `rg` flags, so existing `rg` commands usually work unchanged:
+fg accepts the common `rg` flags, so existing `rg` commands usually work unchanged:
 
 ```bash
-fang needle
-fang -F 'literal text'
-fang -i café
-fang -P '(?<=EXPORT_SYMBOL\()\w+'
-fang -z needle logs/
-fang -n -e alpha -e beta
-fang -C 2 needle
-fang --json needle
-fang -t ts -g '!*test*' needle
-fang --files
+fg needle
+fg -F 'literal text'
+fg -i café
+fg -P '(?<=EXPORT_SYMBOL\()\w+'
+fg -z needle logs/
+fg -n -e alpha -e beta
+fg -C 2 needle
+fg --json needle
+fg -t ts -g '!*test*' needle
+fg --files
 ```
 
 Ignore precedence, lowest to highest, within each directory:
@@ -120,7 +124,7 @@ Ignore precedence, lowest to highest, within each directory:
 
 ## AI coding agents
 
-fang works anywhere an agent would call `rg`, including `--json` output and glob filters such as `fang --files -g '*.py' --sort=modified`. Full docs: [`integrations/README.md`](integrations/README.md).
+fang works anywhere an agent would call `rg`, including `--json` output and glob filters such as `fg --files -g '*.py' --sort=modified`. Full docs: [`integrations/README.md`](integrations/README.md).
 
 **Claude Code skill** (from a clone of this repo):
 

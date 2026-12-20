@@ -81,3 +81,8 @@ complete -c fang -l no-mmap -f -d 'Accepted for ripgrep compatibility (no effect
 complete -c fang -l no-messages -f -d 'Accepted for ripgrep compatibility (no effect)'
 complete -c fang -s V -l version -f -d 'Print version'
 complete -c fang -s h -l help -f -d 'Print help'
+
+# fg is fang's short command name (installed as a symlink fg -> fang).
+# 'fg' is also fish's builtin job-control command; these completions apply when
+# fg resolves to fang, e.g. after: alias fg='fang'
+complete -c fg -w fang
