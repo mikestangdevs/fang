@@ -1711,6 +1711,95 @@ def main():
         print(f"cross-feature parity cases: {xf_added} ({xf_failed} failed)")
 
 
+        # ---- Implicit-path stdin heuristic parity with rg (no PATH argument) ----
+        # rg reads stdin only when it is a pipe, a regular file, or a socket; /dev/null and
+        # other character devices, and a tty, make it search ".". Explicit "-" always reads stdin.
+        import pty as _pty
+        import socket as _socket
+        sd = os.path.join(tmp, "stdin_heuristic")
+        os.makedirs(sd)
+        for rel, data in [("a.txt", b"needle here\nno\n"), ("file.txt", b"needle in file\n"),
+                          ("sub.txt", b"nothing\nneedle again\n")]:
+            with open(os.path.join(sd, rel), "wb") as f:
+                f.write(data)
+
+        def sd_run(binary, args, kind):
+            closers = []
+            kw = {}
+            if kind == "devnull":
+                kw["stdin"] = subprocess.DEVNULL
+            elif kind == "pipe":
+                kw["input"] = b"needle from pipe\n"
+            elif kind == "pipe_empty":
+                kw["input"] = b""
+            elif kind == "file":
+                fh = open(os.path.join(sd, "file.txt"), "rb"); closers.append(fh.close); kw["stdin"] = fh
+            elif kind == "socket":
+                a, b = _socket.socketpair(); a.sendall(b"needle from socket\n"); a.close()
+                closers.append(b.close); kw["stdin"] = b
+            elif kind == "devzero":
+                fh = open("/dev/zero", "rb"); closers.append(fh.close); kw["stdin"] = fh
+            elif kind == "pty":
+                m, sl = _pty.openpty(); closers.extend([lambda: os.close(sl), lambda: os.close(m)]); kw["stdin"] = sl
+            try:
+                return subprocess.run([binary] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      cwd=sd, timeout=10, **kw)
+            finally:
+                for c in closers:
+                    c()
+
+        sd_cases = [
+            ("fng needle < /dev/null searches .", ["needle"], "devnull"),
+            ("echo needle | fng needle reads stdin", ["needle"], "pipe"),
+            ("fng needle < file.txt reads stdin", ["needle"], "file"),
+            ("fng needle - < /dev/null reads stdin", ["needle", "-"], "devnull"),
+            ("fng --files < /dev/null lists .", ["--files"], "devnull"),
+            ("empty pipe reads stdin", ["needle"], "pipe_empty"),
+            ("socket stdin reads stdin", ["needle"], "socket"),
+            ("/dev/zero char device searches .", ["needle"], "devzero"),
+            ("tty stdin searches .", ["needle"], "pty"),
+            ("--files with pipe lists .", ["--files"], "pipe"),
+            ("-n needle < /dev/null searches .", ["-n", "needle"], "devnull"),
+            ("-l needle with socket reads stdin", ["-l", "needle"], "socket"),
+            ("explicit . with pipe searches .", ["needle", "."], "pipe"),
+            ("explicit file with pipe searches file", ["needle", "a.txt"], "pipe"),
+        ]
+        sd_added = 0
+        sd_failed = 0
+        for name, args, kind in sd_cases:
+            p1 = sd_run(RG, args, kind)
+            p2 = sd_run(FANG, args, kind)
+            if p1.returncode == p2.returncode and sorted(p1.stdout.splitlines()) == sorted(p2.stdout.splitlines()):
+                passed += 1
+            else:
+                failed += 1
+                sd_failed += 1
+                print(f"FAIL [stdin heuristic: {name}]: rg_rc={p1.returncode} fang_rc={p2.returncode}")
+                print(f"  RG  : {sorted(p1.stdout.splitlines())[:6]!r}")
+                print(f"  FANG: {sorted(p2.stdout.splitlines())[:6]!r}")
+            sd_added += 1
+        # The five required cases must also behave as specified in absolute terms.
+        sd_expect = [
+            (["needle"], "devnull", 0, True),
+            (["needle"], "pipe", 0, False),
+            (["needle"], "file", 0, False),
+            (["needle", "-"], "devnull", 1, False),
+            (["--files"], "devnull", 0, True),
+        ]
+        for args, kind, rc, from_dir in sd_expect:
+            p2 = sd_run(FANG, args, kind)
+            lines = p2.stdout.splitlines()
+            dir_hit = any(l.startswith(b"a.txt") or l == b"a.txt" for l in lines)
+            if p2.returncode == rc and dir_hit == from_dir:
+                passed += 1
+            else:
+                failed += 1
+                sd_failed += 1
+                print(f"FAIL [stdin heuristic expected: {args} {kind}]: fang_rc={p2.returncode} out={lines[:6]!r}")
+            sd_added += 1
+        print(f"stdin heuristic parity cases: {sd_added} ({sd_failed} failed)")
+
+
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)
     finally:
