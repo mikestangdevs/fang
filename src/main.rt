@@ -11,6 +11,7 @@ mod binary;
 mod encoding;
 mod zip;
 mod unicode;
+mod pcre2;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -43,6 +44,9 @@ PATTERN OPTIONS:
     -S, --smart-case          Case-insensitive if pattern is all lowercase
     -w, --word-regexp         Only show matches surrounded by word boundaries
     -x, --line-regexp         Only show matches that match the entire line
+    -P, --pcre2               Enable PCRE2 matching (lookaround, backreferences, etc.)
+        --engine <ENGINE>     Regex engine: default, pcre2, or auto
+        --pcre2-version       Print PCRE2 compatibility version and exit
     -U, --multiline           Enable matching across multiple lines
         --multiline-dotall    Allow '.' to match '\\n' in multiline mode
 
@@ -367,6 +371,10 @@ fn pattern_literal_case(bytes: &[u8]) -> (bool, bool) {
                 continue;
             }
             if i + 2 < n && bytes[i + 2] == b'<' {
+                if i + 3 < n && (bytes[i + 3] == b'=' || bytes[i + 3] == b'!') {
+                    i += 4;
+                    continue;
+                }
                 i += 3;
                 while i < n && bytes[i] != b'>' {
                     i += 1;
@@ -539,6 +547,8 @@ fn main() -> ExitCode {
     let mut binary_flag = false;
     let mut no_encoding = false;
     let mut no_unicode = false;
+    let mut pcre2_unicode = true;
+    let mut regex_engine: u8 = 0; // 0=default, 1=pcre2, 2=auto
     let mut search_zip = false;
     let mut follow_symlinks = false;
     let mut max_depth: Option<usize> = None;
@@ -575,6 +585,10 @@ fn main() -> ExitCode {
             let _ = io::stdout().write_all(VERSION.as_bytes());
             return ExitCode::SUCCESS;
         }
+        if a == "--pcre2-version" {
+            let _ = io::stdout().write_all(b"PCRE2 10.45 compatible (fang pure-Rattle engine)\n");
+            return ExitCode::SUCCESS;
+        }
         if a == "--type-list" {
             show_type_list = true;
             i += 1;
@@ -588,6 +602,31 @@ fn main() -> ExitCode {
         if a == "--line-regexp" { line_regexp = true; i += 1; continue; }
         if a == "--no-unicode" { no_unicode = true; i += 1; continue; }
         if a == "--unicode" { no_unicode = false; i += 1; continue; }
+        if a == "-P" || a == "--pcre2" { regex_engine = 1; i += 1; continue; }
+        if a == "--no-pcre2" { regex_engine = 0; i += 1; continue; }
+        if a == "--auto-hybrid-regex" { regex_engine = 2; i += 1; continue; }
+        if a == "--no-auto-hybrid-regex" { regex_engine = 0; i += 1; continue; }
+        if a == "--pcre2-unicode" { pcre2_unicode = true; i += 1; continue; }
+        if a == "--no-pcre2-unicode" { pcre2_unicode = false; i += 1; continue; }
+        if a == "--engine" {
+            if i + 1 >= args.len() { return fail("--engine requires a value (default, pcre2, auto)"); }
+            match args[i + 1].as_str() {
+                "default" => regex_engine = 0,
+                "pcre2" => regex_engine = 1,
+                "auto" => regex_engine = 2,
+                other => return fail(&format!("unrecognized regex engine '{}'", other)),
+            }
+            i += 2; continue;
+        }
+        if a.starts_with("--engine=") {
+            match &a[9..] {
+                "default" => regex_engine = 0,
+                "pcre2" => regex_engine = 1,
+                "auto" => regex_engine = 2,
+                other => return fail(&format!("unrecognized regex engine '{}'", other)),
+            }
+            i += 1; continue;
+        }
         if a == "--multiline" { multiline = true; i += 1; continue; }
         if a == "--multiline-dotall" { multiline = true; dotall = true; i += 1; continue; }
         if a == "--count" { count_only = true; i += 1; continue; }
@@ -868,6 +907,7 @@ fn main() -> ExitCode {
                     b'u' => unrestricted += 1,
                     b'a' => search_binary = true,
                     b'z' => search_zip = true,
+                    b'P' => regex_engine = 1,
                     b'j' | b'A' | b'B' | b'C' | b'm' | b'd' | b'e' | b'g' | b't' | b'T' | b'r' | b'f' => {
                         let flag = bytes[k];
                         let rest = &a[k + 1..];
@@ -975,18 +1015,28 @@ fn main() -> ExitCode {
                 return fail("pattern given is not valid UTF-8");
             }
         }
-        match Matcher::compile(
-            &patterns,
-            &RegexOptions {
-                fixed_strings,
-                ignore_case: effective_icase,
-                word_regexp,
-                line_regexp,
-                multiline,
-                dotall,
-                unicode: !no_unicode,
-            },
-        ) {
+        let opts = RegexOptions {
+            fixed_strings,
+            ignore_case: effective_icase,
+            word_regexp,
+            line_regexp,
+            multiline,
+            dotall,
+            unicode: if regex_engine == 1 { !no_unicode && pcre2_unicode } else { !no_unicode },
+        };
+        let compiled = if fixed_strings || regex_engine == 0 {
+            Matcher::compile(&patterns, &opts)
+        } else {
+            if !pcre2::needs_pcre2_engine(&patterns) {
+                match Matcher::compile(&patterns, &opts) {
+                    Ok(m) => Ok(m),
+                    Err(_) => Matcher::compile_pcre2(&patterns, &opts),
+                }
+            } else {
+                Matcher::compile_pcre2(&patterns, &opts)
+            }
+        };
+        match compiled {
             Ok(m) => m,
             Err(e) => return fail(&format!("regex parse error: {}", e)),
         }

@@ -1,0 +1,2497 @@
+// fang - pure-Rattle PCRE2-compatible regex engine (-P / --pcre2 / --engine=pcre2|auto)
+#![dialect(Rust)]
+
+use crate::regex::{ByteClass, Prefilter, RegexOptions};
+use crate::search::{LiteralSearcher, MultiLiteralSearcher, ascii_lower, is_word_byte};
+use crate::unicode;
+
+// ============================================================================
+// Feature detector: decides whether a pattern requires the PCRE2 engine
+// ============================================================================
+
+pub fn needs_pcre2_engine(patterns: &[String]) -> bool {
+    for pat in patterns {
+        if pattern_needs_pcre2(pat.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pattern_needs_pcre2(bytes: &[u8]) -> bool {
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+    while i < n {
+        let b = bytes[i];
+        if in_class {
+            if b == b'\\' && i + 1 < n {
+                let nx = bytes[i + 1];
+                if nx == b'Q' || nx == b'h' || nx == b'H' || nx == b'v' || nx == b'V'
+                    || nx == b'o' || nx == b'c' || nx == b'p' || nx == b'P'
+                {
+                    return true;
+                }
+                i += 2;
+                class_start = false;
+                continue;
+            }
+            if b == b'[' && i + 1 < n && bytes[i + 1] == b':' {
+                return true;
+            }
+            if b == b']' && !class_start {
+                in_class = false;
+            }
+            class_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= n {
+                return true;
+            }
+            let nx = bytes[i + 1];
+            match nx {
+                b'1'..=b'9' | b'g' | b'k' | b'K' | b'R' | b'h' | b'H' | b'v' | b'V'
+                | b'o' | b'c' | b'Z' | b'Q' | b'G' | b'C' | b'X' | b'p' | b'P' => return true,
+                _ => { i += 2; continue; }
+            }
+        }
+        if b == b'[' {
+            in_class = true;
+            class_start = true;
+            i += 1;
+            if i < n && bytes[i] == b'^' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' && i + 1 < n && bytes[i + 1] == b'?' {
+            if i + 2 >= n {
+                return true;
+            }
+            let c2 = bytes[i + 2];
+            match c2 {
+                b'=' | b'!' | b'>' | b'|' | b'#' | b'\'' => return true,
+                b'<' => {
+                    if i + 3 < n && (bytes[i + 3] == b'=' || bytes[i + 3] == b'!') {
+                        return true;
+                    }
+                }
+                b'P' => {
+                    if i + 3 < n && bytes[i + 3] == b'=' {
+                        return true;
+                    }
+                }
+                _ => {
+                    let mut j = i + 2;
+                    while j < n && bytes[j] != b':' && bytes[j] != b')' {
+                        let fc = bytes[j];
+                        if fc == b'U' || fc == b'x' || fc == b'J' || fc == b'n' || fc == b'm' || fc == b's' {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (b == b'*' || b == b'+' || b == b'?') && i + 1 < n && (bytes[i + 1] == b'+' || bytes[i + 1] == b'?') {
+            return true;
+        }
+        if b == b'}' && i + 1 < n && (bytes[i + 1] == b'+' || bytes[i + 1] == b'?') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// ============================================================================
+// AST & Character Classes
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PcreFlags {
+    icase: bool,
+    multiline: bool,
+    dotall: bool,
+    extended: bool,
+    ungreedy: bool,
+    unicode: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PerlKind {
+    Word, NotWord, Digit, NotDigit, Space, NotSpace, HSpace, NotHSpace, VSpace, NotVSpace, LineBreak,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AnchorKind {
+    LineStart, LineEnd, TextStart, TextEnd, TextEndBeforeNl,
+    WordBoundary { unicode: bool },
+    NotWordBoundary { unicode: bool },
+    NotPrevWord { unicode: bool },
+    NotNextWord { unicode: bool },
+}
+
+#[derive(Clone)]
+pub struct CharClass {
+    pub ascii: ByteClass,
+    pub negated: bool,
+    pub unicode: bool,
+    pub icase: bool,
+    pub uni_ranges: Vec<(u32, u32)>,
+    pub uni_word: bool,
+    pub uni_not_word: bool,
+    pub uni_digit: bool,
+    pub uni_not_digit: bool,
+    pub uni_space: bool,
+    pub uni_not_space: bool,
+    pub uni_hspace: bool,
+    pub uni_not_hspace: bool,
+    pub uni_vspace: bool,
+    pub uni_not_vspace: bool,
+    pub uni_alpha: bool,
+    pub uni_alnum: bool,
+}
+
+impl CharClass {
+    fn new(negated: bool, unicode: bool, icase: bool) -> Self {
+        CharClass {
+            ascii: ByteClass::empty(),
+            negated, unicode, icase,
+            uni_ranges: Vec::new(),
+            uni_word: false, uni_not_word: false,
+            uni_digit: false, uni_not_digit: false,
+            uni_space: false, uni_not_space: false,
+            uni_hspace: false, uni_not_hspace: false,
+            uni_vspace: false, uni_not_vspace: false,
+            uni_alpha: false, uni_alnum: false,
+        }
+    }
+
+    fn is_pure_ascii_byte_class(&self) -> bool {
+        if self.unicode {
+            if self.negated { return false; }
+            return self.uni_ranges.is_empty()
+                && !self.uni_word && !self.uni_not_word
+                && !self.uni_digit && !self.uni_not_digit
+                && !self.uni_space && !self.uni_not_space
+                && !self.uni_hspace && !self.uni_not_hspace
+                && !self.uni_vspace && !self.uni_not_vspace
+                && !self.uni_alpha && !self.uni_alnum;
+        }
+        true
+    }
+
+    fn to_byte_class(&self) -> ByteClass {
+        let mut bc = self.ascii;
+        if self.negated { bc.invert(); }
+        bc
+    }
+
+    fn add_cp(&mut self, cp: u32) {
+        if self.icase {
+            if self.unicode {
+                let mut orbit = [0u32; 4];
+                let n = unicode::fold_orbit(cp, &mut orbit);
+                let mut k = 0usize;
+                while k < n {
+                    let c = orbit[k];
+                    if c < 0x80 { self.ascii.add(c as u8); } else { self.uni_ranges.push((c, c)); }
+                    k += 1;
+                }
+            } else if cp < 256 {
+                self.ascii.add_icase(cp as u8);
+            }
+        } else if cp < 0x80 || (!self.unicode && cp < 256) {
+            self.ascii.add(cp as u8);
+        } else {
+            self.uni_ranges.push((cp, cp));
+        }
+    }
+
+    fn add_range(&mut self, lo: u32, hi: u32) {
+        if lo > hi { return; }
+        if !self.unicode {
+            let b_lo = if lo > 255 { 255 } else { lo as u8 };
+            let b_hi = if hi > 255 { 255 } else { hi as u8 };
+            let mut b = b_lo as u32;
+            while b <= b_hi as u32 {
+                if self.icase { self.ascii.add_icase(b as u8); } else { self.ascii.add(b as u8); }
+                b += 1;
+            }
+            return;
+        }
+        let ascii_hi = if hi < 0x80 { hi } else { 0x7f };
+        if lo < 0x80 {
+            let mut b = lo;
+            while b <= ascii_hi { self.add_cp(b); b += 1; }
+        }
+        if hi >= 0x80 {
+            let u_lo = if lo < 0x80 { 0x80 } else { lo };
+            self.uni_ranges.push((u_lo, hi));
+            if self.icase && hi - u_lo <= 512 {
+                let mut c = u_lo;
+                while c <= hi {
+                    let mut orbit = [0u32; 4];
+                    let n = unicode::fold_orbit(c, &mut orbit);
+                    let mut k = 0usize;
+                    while k < n {
+                        let fc = orbit[k];
+                        if fc < 0x80 { self.ascii.add(fc as u8); }
+                        else if fc < u_lo || fc > hi { self.uni_ranges.push((fc, fc)); }
+                        k += 1;
+                    }
+                    c += 1;
+                }
+            }
+        }
+    }
+
+    fn add_perl(&mut self, kind: PerlKind) {
+        match kind {
+            PerlKind::Word => { self.ascii.union_with(&ByteClass::word()); if self.unicode { self.uni_word = true; } }
+            PerlKind::NotWord => {
+                let mut w = ByteClass::word(); w.invert();
+                if self.unicode { for b in 0..128u8 { if w.contains(b) { self.ascii.add(b); } } self.uni_not_word = true; }
+                else { self.ascii.union_with(&w); }
+            }
+            PerlKind::Digit => { self.ascii.union_with(&ByteClass::digits()); if self.unicode { self.uni_digit = true; } }
+            PerlKind::NotDigit => {
+                let mut d = ByteClass::digits(); d.invert();
+                if self.unicode { for b in 0..128u8 { if d.contains(b) { self.ascii.add(b); } } self.uni_not_digit = true; }
+                else { self.ascii.union_with(&d); }
+            }
+            PerlKind::Space => { self.ascii.union_with(&ByteClass::space()); if self.unicode { self.uni_space = true; } }
+            PerlKind::NotSpace => {
+                let mut s = ByteClass::space(); s.invert();
+                if self.unicode { for b in 0..128u8 { if s.contains(b) { self.ascii.add(b); } } self.uni_not_space = true; }
+                else { self.ascii.union_with(&s); }
+            }
+            PerlKind::HSpace => { self.ascii.add(b' '); self.ascii.add(b'\t'); if self.unicode { self.uni_hspace = true; } }
+            PerlKind::NotHSpace => {
+                let lim = if self.unicode { 128u32 } else { 256u32 };
+                let mut b = 0u32;
+                while b < lim { if b as u8 != b' ' && b as u8 != b'\t' { self.ascii.add(b as u8); } b += 1; }
+                if self.unicode { self.uni_not_hspace = true; }
+            }
+            PerlKind::VSpace => {
+                self.ascii.add(b'\n'); self.ascii.add(0x0b); self.ascii.add(0x0c); self.ascii.add(b'\r');
+                if self.unicode { self.uni_vspace = true; }
+            }
+            PerlKind::NotVSpace => {
+                let lim = if self.unicode { 128u32 } else { 256u32 };
+                let mut b = 0u32;
+                while b < lim { let c = b as u8; if c != b'\n' && c != 0x0b && c != 0x0c && c != b'\r' { self.ascii.add(c); } b += 1; }
+                if self.unicode { self.uni_not_vspace = true; }
+            }
+            PerlKind::LineBreak => { self.ascii.add(b'\n'); self.ascii.add(0x0b); self.ascii.add(0x0c); self.ascii.add(b'\r'); }
+        }
+    }
+
+    #[inline]
+    pub fn matches_cp(&self, cp: u32) -> bool {
+        let mut hit = false;
+        if cp < 0x80 {
+            hit = self.ascii.contains(cp as u8);
+        } else if !self.unicode {
+            hit = cp < 256 && self.ascii.contains(cp as u8);
+        } else {
+            for &(lo, hi) in &self.uni_ranges {
+                if cp >= lo && cp <= hi { hit = true; break; }
+            }
+            if !hit && self.icase && !self.uni_ranges.is_empty() {
+                let mut orbit = [0u32; 4];
+                let n = unicode::fold_orbit(cp, &mut orbit);
+                let mut k = 0usize;
+                'outer: while k < n {
+                    let fc = orbit[k];
+                    for &(lo, hi) in &self.uni_ranges {
+                        if fc >= lo && fc <= hi { hit = true; break 'outer; }
+                    }
+                    k += 1;
+                }
+            }
+            if !hit && self.uni_word && unicode::is_word_cp(cp) { hit = true; }
+            if !hit && self.uni_not_word && !unicode::is_word_cp(cp) { hit = true; }
+            if !hit && self.uni_digit && unicode::is_decimal_cp(cp) { hit = true; }
+            if !hit && self.uni_not_digit && !unicode::is_decimal_cp(cp) { hit = true; }
+            if !hit && self.uni_space && unicode::is_space_cp(cp) { hit = true; }
+            if !hit && self.uni_not_space && !unicode::is_space_cp(cp) { hit = true; }
+            if !hit && self.uni_hspace && is_uni_hspace(cp) { hit = true; }
+            if !hit && self.uni_not_hspace && !is_uni_hspace(cp) { hit = true; }
+            if !hit && self.uni_vspace && is_uni_vspace(cp) { hit = true; }
+            if !hit && self.uni_not_vspace && !is_uni_vspace(cp) { hit = true; }
+            if !hit && self.uni_alpha && unicode::is_word_cp(cp) && !unicode::is_decimal_cp(cp) && cp != b'_' as u32 { hit = true; }
+            if !hit && self.uni_alnum && unicode::is_word_cp(cp) && cp != b'_' as u32 { hit = true; }
+        }
+        if self.negated { !hit } else { hit }
+    }
+}
+
+#[inline]
+fn is_uni_hspace(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x20 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+#[inline]
+fn is_uni_vspace(cp: u32) -> bool {
+    cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x85 || cp == 0x2028 || cp == 0x2029
+}
+
+#[inline]
+fn is_ascii_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0b || b == 0x0c
+}
+
+#[derive(Clone)]
+enum BackrefTarget { Number(usize), Name(String) }
+
+#[derive(Clone)]
+enum PcreAst {
+    Empty,
+    Byte(u8),
+    ByteIcase(u8),
+    Char { cp: u32, icase: bool, unicode: bool },
+    AnyChar { dotall: bool, unicode: bool },
+    Class(CharClass),
+    PerlClass { kind: PerlKind, unicode: bool },
+    Anchor(AnchorKind),
+    ResetStart,
+    Backref { target: BackrefTarget, resolved: usize, icase: bool, unicode: bool },
+    Capture { index: usize, expr: Box<PcreAst> },
+    Atomic(Box<PcreAst>),
+    Lookaround { positive: bool, ahead: bool, expr: Box<PcreAst>, min_bytes: usize, max_bytes: usize },
+    Repeat { expr: Box<PcreAst>, min: usize, max: Option<usize>, greedy: bool, possessive: bool },
+    Concat(Vec<PcreAst>),
+    Alt(Vec<PcreAst>),
+}
+
+// ============================================================================
+// Recursive-Descent PCRE2 Parser
+// ============================================================================
+
+struct PcreParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    next_cap: usize,
+    cap_names: Vec<(String, usize)>,
+}
+
+impl<'a> PcreParser<'a> {
+    fn new(src: &'a [u8], next_cap: usize) -> Self {
+        PcreParser { src, pos: 0, next_cap, cap_names: Vec::new() }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        if self.pos < self.src.len() { Some(self.src[self.pos]) } else { None }
+    }
+
+    fn skip_extended(&mut self, flags: PcreFlags) {
+        if !flags.extended { return; }
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0c {
+                self.pos += 1;
+            } else if b == b'#' {
+                while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_alt(&mut self, mut flags: PcreFlags, in_group: bool) -> Result<PcreAst, String> {
+        let mut branches = Vec::new();
+        branches.push(self.parse_concat(&mut flags, in_group)?);
+        while self.peek() == Some(b'|') {
+            self.pos += 1;
+            let mut bf = flags;
+            branches.push(self.parse_concat(&mut bf, in_group)?);
+        }
+        if branches.len() == 1 { Ok(branches.pop().unwrap()) } else { Ok(PcreAst::Alt(branches)) }
+    }
+
+    fn parse_concat(&mut self, flags: &mut PcreFlags, in_group: bool) -> Result<PcreAst, String> {
+        let mut items: Vec<PcreAst> = Vec::new();
+        loop {
+            self.skip_extended(*flags);
+            match self.peek() {
+                None | Some(b'|') => break,
+                Some(b')') => {
+                    if in_group { break; }
+                    return Err(format!("unmatched closing parenthesis at offset {}", self.pos));
+                }
+                _ => {}
+            }
+            if self.pos + 1 < self.src.len() && self.src[self.pos] == b'(' && self.src[self.pos + 1] == b'?' {
+                if self.pos + 2 < self.src.len() && self.src[self.pos + 2] == b'#' {
+                    self.pos += 3;
+                    while self.pos < self.src.len() && self.src[self.pos] != b')' { self.pos += 1; }
+                    if self.pos >= self.src.len() { return Err("missing closing parenthesis in comment".to_string()); }
+                    self.pos += 1;
+                    continue;
+                }
+                if let Some(nf) = self.try_parse_unscoped_flags(*flags)? {
+                    *flags = nf;
+                    continue;
+                }
+            }
+            let atom = self.parse_quantified(*flags)?;
+            if !matches!(atom, PcreAst::Empty) { items.push(atom); }
+        }
+        if items.is_empty() { Ok(PcreAst::Empty) }
+        else if items.len() == 1 { Ok(items.pop().unwrap()) }
+        else { Ok(PcreAst::Concat(items)) }
+    }
+
+    fn try_parse_unscoped_flags(&mut self, base: PcreFlags) -> Result<Option<PcreFlags>, String> {
+        let save = self.pos;
+        self.pos += 2;
+        let mut f = base;
+        let mut neg = false;
+        let mut saw = false;
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b'i' => { f.icase = !neg; saw = true; self.pos += 1; }
+                b'm' => { f.multiline = !neg; saw = true; self.pos += 1; }
+                b's' => { f.dotall = !neg; saw = true; self.pos += 1; }
+                b'x' => { f.extended = !neg; saw = true; self.pos += 1; }
+                b'U' => { f.ungreedy = !neg; saw = true; self.pos += 1; }
+                b'u' => { f.unicode = !neg; saw = true; self.pos += 1; }
+                b'-' => { neg = true; saw = true; self.pos += 1; }
+                b')' => {
+                    if saw { self.pos += 1; return Ok(Some(f)); }
+                    self.pos = save; return Ok(None);
+                }
+                _ => { self.pos = save; return Ok(None); }
+            }
+        }
+        self.pos = save;
+        Ok(None)
+    }
+
+    fn parse_quantified(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        let atom = self.parse_atom(flags)?;
+        self.skip_extended(flags);
+        let q = match self.peek() {
+            Some(b'*') => { self.pos += 1; Some((0usize, None)) }
+            Some(b'+') => { self.pos += 1; Some((1usize, None)) }
+            Some(b'?') => { self.pos += 1; Some((0usize, Some(1usize))) }
+            Some(b'{') => self.try_parse_brace_quant()?,
+            _ => None,
+        };
+        if let Some((min, max)) = q {
+            if matches!(atom, PcreAst::Empty) {
+                return Err(format!("quantifier does not follow a repeatable item at offset {}", self.pos));
+            }
+            let mut greedy = !flags.ungreedy;
+            let mut possessive = false;
+            match self.peek() {
+                Some(b'?') => { self.pos += 1; greedy = !greedy; }
+                Some(b'+') => { self.pos += 1; possessive = true; greedy = true; }
+                _ => {}
+            }
+            if max == Some(0) { return Ok(PcreAst::Empty); }
+            if min == 1 && max == Some(1) && !possessive { return Ok(atom); }
+            Ok(PcreAst::Repeat { expr: Box::new(atom), min, max, greedy, possessive })
+        } else {
+            Ok(atom)
+        }
+    }
+
+    fn try_parse_brace_quant(&mut self) -> Result<Option<(usize, Option<usize>)>, String> {
+        let save = self.pos;
+        self.pos += 1;
+        let mut min: usize = 0;
+        let mut has_min = false;
+        while self.pos < self.src.len() && self.src[self.pos] >= b'0' && self.src[self.pos] <= b'9' {
+            has_min = true;
+            min = min.saturating_mul(10).saturating_add((self.src[self.pos] - b'0') as usize);
+            self.pos += 1;
+        }
+        if !has_min { self.pos = save; return Ok(None); }
+        if self.pos < self.src.len() && self.src[self.pos] == b'}' {
+            self.pos += 1;
+            return Ok(Some((min, Some(min))));
+        }
+        if self.pos < self.src.len() && self.src[self.pos] == b',' {
+            self.pos += 1;
+            if self.pos < self.src.len() && self.src[self.pos] == b'}' {
+                self.pos += 1;
+                return Ok(Some((min, None)));
+            }
+            let mut max: usize = 0;
+            let mut has_max = false;
+            while self.pos < self.src.len() && self.src[self.pos] >= b'0' && self.src[self.pos] <= b'9' {
+                has_max = true;
+                max = max.saturating_mul(10).saturating_add((self.src[self.pos] - b'0') as usize);
+                self.pos += 1;
+            }
+            if has_max && self.pos < self.src.len() && self.src[self.pos] == b'}' {
+                self.pos += 1;
+                if max < min { return Err("numbers out of order in {} quantifier".to_string()); }
+                return Ok(Some((min, Some(max))));
+            }
+        }
+        self.pos = save;
+        Ok(None)
+    }
+
+    fn parse_atom(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        let b = match self.peek() { Some(c) => c, None => return Ok(PcreAst::Empty) };
+        match b {
+            b'^' => { self.pos += 1; Ok(PcreAst::Anchor(if flags.multiline { AnchorKind::LineStart } else { AnchorKind::TextStart })) }
+            b'$' => { self.pos += 1; Ok(PcreAst::Anchor(if flags.multiline { AnchorKind::LineEnd } else { AnchorKind::TextEnd })) }
+            b'.' => { self.pos += 1; Ok(PcreAst::AnyChar { dotall: flags.dotall, unicode: flags.unicode }) }
+            b'*' | b'+' | b'?' => Err(format!("quantifier does not follow a repeatable item at offset {}", self.pos)),
+            b'[' => self.parse_class(flags),
+            b'(' => self.parse_group(flags),
+            b'\\' => self.parse_escape(flags),
+            _ => {
+                if b < 0x80 {
+                    self.pos += 1;
+                    Ok(make_ascii_atom(b, flags))
+                } else if let Some(Ok((cp, len))) = unicode::decode_fwd(self.src, self.pos) {
+                    self.pos += len;
+                    Ok(PcreAst::Char { cp, icase: flags.icase, unicode: flags.unicode })
+                } else {
+                    self.pos += 1;
+                    Ok(PcreAst::Byte(b))
+                }
+            }
+        }
+    }
+
+    fn parse_group(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        self.pos += 1;
+        if self.peek() == Some(b'?') {
+            self.pos += 1;
+            let next = match self.peek() { Some(c) => c, None => return Err("unclosed group at end of pattern".to_string()) };
+            match next {
+                b':' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(inner) }
+                b'>' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Atomic(Box::new(inner))) }
+                b'=' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Lookaround { positive: true, ahead: true, expr: Box::new(inner), min_bytes: 0, max_bytes: 0 }) }
+                b'!' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Lookaround { positive: false, ahead: true, expr: Box::new(inner), min_bytes: 0, max_bytes: 0 }) }
+                b'<' => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(b'=') => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Lookaround { positive: true, ahead: false, expr: Box::new(inner), min_bytes: 0, max_bytes: 0 }) }
+                        Some(b'!') => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Lookaround { positive: false, ahead: false, expr: Box::new(inner), min_bytes: 0, max_bytes: 0 }) }
+                        _ => {
+                            let name = self.parse_group_name(b'>')?;
+                            let idx = self.next_cap; self.next_cap += 1;
+                            self.cap_names.push((name, idx));
+                            let inner = self.parse_alt(flags, true)?;
+                            self.expect_byte(b')', "missing closing parenthesis")?;
+                            Ok(PcreAst::Capture { index: idx, expr: Box::new(inner) })
+                        }
+                    }
+                }
+                b'\'' => {
+                    self.pos += 1;
+                    let name = self.parse_group_name(b'\'')?;
+                    let idx = self.next_cap; self.next_cap += 1;
+                    self.cap_names.push((name, idx));
+                    let inner = self.parse_alt(flags, true)?;
+                    self.expect_byte(b')', "missing closing parenthesis")?;
+                    Ok(PcreAst::Capture { index: idx, expr: Box::new(inner) })
+                }
+                b'P' => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(b'<') => {
+                            self.pos += 1;
+                            let name = self.parse_group_name(b'>')?;
+                            let idx = self.next_cap; self.next_cap += 1;
+                            self.cap_names.push((name, idx));
+                            let inner = self.parse_alt(flags, true)?;
+                            self.expect_byte(b')', "missing closing parenthesis")?;
+                            Ok(PcreAst::Capture { index: idx, expr: Box::new(inner) })
+                        }
+                        Some(b'=') => {
+                            self.pos += 1;
+                            let name = self.parse_group_name(b')')?;
+                            Ok(PcreAst::Backref { target: BackrefTarget::Name(name), resolved: 0, icase: flags.icase, unicode: flags.unicode })
+                        }
+                        _ => Err(format!("invalid (?P...) construct at offset {}", self.pos)),
+                    }
+                }
+                _ => {
+                    let mut f = flags; let mut neg = false; let mut saw = false;
+                    while self.pos < self.src.len() {
+                        match self.src[self.pos] {
+                            b'i' => { f.icase = !neg; saw = true; self.pos += 1; }
+                            b'm' => { f.multiline = !neg; saw = true; self.pos += 1; }
+                            b's' => { f.dotall = !neg; saw = true; self.pos += 1; }
+                            b'x' => { f.extended = !neg; saw = true; self.pos += 1; }
+                            b'U' => { f.ungreedy = !neg; saw = true; self.pos += 1; }
+                            b'u' => { f.unicode = !neg; saw = true; self.pos += 1; }
+                            b'-' => { neg = true; saw = true; self.pos += 1; }
+                            b':' => {
+                                if !saw { return Err(format!("invalid group syntax at offset {}", self.pos)); }
+                                self.pos += 1;
+                                let inner = self.parse_alt(f, true)?;
+                                self.expect_byte(b')', "missing closing parenthesis")?;
+                                return Ok(inner);
+                            }
+                            _ => return Err(format!("unrecognized character after (? at offset {}", self.pos)),
+                        }
+                    }
+                    Err("missing closing parenthesis".to_string())
+                }
+            }
+        } else {
+            let idx = self.next_cap; self.next_cap += 1;
+            let inner = self.parse_alt(flags, true)?;
+            self.expect_byte(b')', "missing closing parenthesis")?;
+            Ok(PcreAst::Capture { index: idx, expr: Box::new(inner) })
+        }
+    }
+
+    fn parse_group_name(&mut self, delim: u8) -> Result<String, String> {
+        let start = self.pos;
+        while self.pos < self.src.len() && self.src[self.pos] != delim {
+            if !is_word_byte(self.src[self.pos]) {
+                return Err(format!("invalid character in group name at offset {}", self.pos));
+            }
+            self.pos += 1;
+        }
+        if self.pos >= self.src.len() || self.pos == start {
+            return Err("invalid or unterminated group name".to_string());
+        }
+        let name = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+        self.pos += 1;
+        Ok(name)
+    }
+
+    fn expect_byte(&mut self, expected: u8, msg: &str) -> Result<(), String> {
+        if self.peek() == Some(expected) { self.pos += 1; Ok(()) }
+        else { Err(format!("{} at offset {}", msg, self.pos)) }
+    }
+
+    fn parse_escape(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        self.pos += 1;
+        let c = match self.peek() { Some(ch) => { self.pos += 1; ch } None => return Err("trailing backslash".to_string()) };
+        match c {
+            b'A' => Ok(PcreAst::Anchor(AnchorKind::TextStart)),
+            b'z' => Ok(PcreAst::Anchor(AnchorKind::TextEnd)),
+            b'Z' => Ok(PcreAst::Anchor(AnchorKind::TextEndBeforeNl)),
+            b'b' => Ok(PcreAst::Anchor(AnchorKind::WordBoundary { unicode: flags.unicode })),
+            b'B' => Ok(PcreAst::Anchor(AnchorKind::NotWordBoundary { unicode: flags.unicode })),
+            b'K' => Ok(PcreAst::ResetStart),
+            b'd' => Ok(PcreAst::PerlClass { kind: PerlKind::Digit, unicode: flags.unicode }),
+            b'D' => Ok(PcreAst::PerlClass { kind: PerlKind::NotDigit, unicode: flags.unicode }),
+            b'w' => Ok(PcreAst::PerlClass { kind: PerlKind::Word, unicode: flags.unicode }),
+            b'W' => Ok(PcreAst::PerlClass { kind: PerlKind::NotWord, unicode: flags.unicode }),
+            b's' => Ok(PcreAst::PerlClass { kind: PerlKind::Space, unicode: flags.unicode }),
+            b'S' => Ok(PcreAst::PerlClass { kind: PerlKind::NotSpace, unicode: flags.unicode }),
+            b'h' => Ok(PcreAst::PerlClass { kind: PerlKind::HSpace, unicode: flags.unicode }),
+            b'H' => Ok(PcreAst::PerlClass { kind: PerlKind::NotHSpace, unicode: flags.unicode }),
+            b'v' => Ok(PcreAst::PerlClass { kind: PerlKind::VSpace, unicode: flags.unicode }),
+            b'V' => Ok(PcreAst::PerlClass { kind: PerlKind::NotVSpace, unicode: flags.unicode }),
+            b'R' => Ok(PcreAst::PerlClass { kind: PerlKind::LineBreak, unicode: flags.unicode }),
+            b'n' => Ok(PcreAst::Byte(b'\n')),
+            b'r' => Ok(PcreAst::Byte(b'\r')),
+            b't' => Ok(PcreAst::Byte(b'\t')),
+            b'f' => Ok(PcreAst::Byte(0x0c)),
+            b'a' => Ok(PcreAst::Byte(0x07)),
+            b'e' => Ok(PcreAst::Byte(0x1b)),
+            b'0' => Ok(PcreAst::Byte(0)),
+            b'Q' => {
+                let mut items = Vec::new();
+                while self.pos < self.src.len() {
+                    if self.src[self.pos] == b'\\' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'E' {
+                        self.pos += 2; break;
+                    }
+                    let ch = self.src[self.pos];
+                    if ch < 0x80 { self.pos += 1; items.push(make_ascii_atom(ch, flags)); }
+                    else if let Some(Ok((cp, len))) = unicode::decode_fwd(self.src, self.pos) { self.pos += len; items.push(PcreAst::Char { cp, icase: flags.icase, unicode: flags.unicode }); }
+                    else { self.pos += 1; items.push(PcreAst::Byte(ch)); }
+                }
+                if items.is_empty() { Ok(PcreAst::Empty) }
+                else if items.len() == 1 { Ok(items.pop().unwrap()) }
+                else { Ok(PcreAst::Concat(items)) }
+            }
+            b'E' => Ok(PcreAst::Empty),
+            b'x' => { let cp = self.parse_hex_escape()?; Ok(make_cp_atom(cp, flags)) }
+            b'o' => { let cp = self.parse_octal_brace_escape()?; Ok(make_cp_atom(cp, flags)) }
+            b'c' => {
+                let ch = match self.peek() { Some(v) => { self.pos += 1; v } None => return Err("incomplete \\c escape".to_string()) };
+                let up = if ch >= b'a' && ch <= b'z' { ch - 32 } else { ch };
+                Ok(PcreAst::Byte(up ^ 0x40))
+            }
+            b'1'..=b'9' => {
+                let mut num = (c - b'0') as usize;
+                while let Some(d) = self.peek() {
+                    if d >= b'0' && d <= b'9' {
+                        let nn = num * 10 + (d - b'0') as usize;
+                        if nn < self.next_cap { num = nn; self.pos += 1; } else { break; }
+                    } else { break; }
+                }
+                Ok(PcreAst::Backref { target: BackrefTarget::Number(num), resolved: 0, icase: flags.icase, unicode: flags.unicode })
+            }
+            b'g' => self.parse_g_backref(flags),
+            b'k' => self.parse_k_backref(flags),
+            other => if other < 0x80 { Ok(make_ascii_atom(other, flags)) } else { Ok(PcreAst::Byte(other)) },
+        }
+    }
+
+    fn parse_g_backref(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+                let n = self.parse_uint()?;
+                self.expect_byte(b'}', "missing closing brace in \\g{...}")?;
+                if n == 0 || n >= self.next_cap { return Err("reference to non-existent subpattern".to_string()); }
+                return Ok(PcreAst::Backref { target: BackrefTarget::Number(self.next_cap - n), resolved: 0, icase: flags.icase, unicode: flags.unicode });
+            }
+            if let Some(d) = self.peek() {
+                if d >= b'0' && d <= b'9' {
+                    let n = self.parse_uint()?;
+                    self.expect_byte(b'}', "missing closing brace in \\g{...}")?;
+                    return Ok(PcreAst::Backref { target: BackrefTarget::Number(n), resolved: 0, icase: flags.icase, unicode: flags.unicode });
+                }
+            }
+            let name = self.parse_group_name(b'}')?;
+            return Ok(PcreAst::Backref { target: BackrefTarget::Name(name), resolved: 0, icase: flags.icase, unicode: flags.unicode });
+        }
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+            let n = self.parse_uint()?;
+            if n == 0 || n >= self.next_cap { return Err("reference to non-existent subpattern".to_string()); }
+            return Ok(PcreAst::Backref { target: BackrefTarget::Number(self.next_cap - n), resolved: 0, icase: flags.icase, unicode: flags.unicode });
+        }
+        let n = self.parse_uint()?;
+        Ok(PcreAst::Backref { target: BackrefTarget::Number(n), resolved: 0, icase: flags.icase, unicode: flags.unicode })
+    }
+
+    fn parse_k_backref(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        let delim = match self.peek() {
+            Some(b'<') => { self.pos += 1; b'>' }
+            Some(b'\'') => { self.pos += 1; b'\'' }
+            Some(b'{') => { self.pos += 1; b'}' }
+            _ => return Err(format!("invalid \\k backreference at offset {}", self.pos)),
+        };
+        let name = self.parse_group_name(delim)?;
+        Ok(PcreAst::Backref { target: BackrefTarget::Name(name), resolved: 0, icase: flags.icase, unicode: flags.unicode })
+    }
+
+    fn parse_uint(&mut self) -> Result<usize, String> {
+        let start = self.pos;
+        let mut val = 0usize;
+        while self.pos < self.src.len() && self.src[self.pos] >= b'0' && self.src[self.pos] <= b'9' {
+            val = val.saturating_mul(10).saturating_add((self.src[self.pos] - b'0') as usize);
+            self.pos += 1;
+        }
+        if self.pos == start { return Err(format!("expected number at offset {}", self.pos)); }
+        Ok(val)
+    }
+
+    fn parse_hex_escape(&mut self) -> Result<u32, String> {
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            let mut val = 0u32; let mut digits = 0usize;
+            while self.pos < self.src.len() && self.src[self.pos] != b'}' {
+                let d = hex_val(self.src[self.pos]).ok_or_else(|| "invalid hex escape".to_string())?;
+                val = (val << 4) | d; digits += 1; self.pos += 1;
+            }
+            if digits == 0 || self.peek() != Some(b'}') || val > 0x10FFFF { return Err("invalid \\x{...} escape".to_string()); }
+            self.pos += 1; Ok(val)
+        } else {
+            let mut val = 0u32; let mut cnt = 0usize;
+            while cnt < 2 && self.pos < self.src.len() {
+                if let Some(d) = hex_val(self.src[self.pos]) { val = (val << 4) | d; self.pos += 1; cnt += 1; } else { break; }
+            }
+            Ok(val)
+        }
+    }
+
+    fn parse_octal_brace_escape(&mut self) -> Result<u32, String> {
+        self.expect_byte(b'{', "expected { after \\o")?;
+        let mut val = 0u32; let mut digits = 0usize;
+        while self.pos < self.src.len() && self.src[self.pos] != b'}' {
+            let b = self.src[self.pos];
+            if b < b'0' || b > b'7' { return Err("invalid octal digit".to_string()); }
+            val = (val << 3) | ((b - b'0') as u32); digits += 1; self.pos += 1;
+        }
+        if digits == 0 || self.peek() != Some(b'}') || val > 0x10FFFF { return Err("invalid \\o{...} escape".to_string()); }
+        self.pos += 1; Ok(val)
+    }
+
+    fn parse_class(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        self.pos += 1;
+        let negated = if self.peek() == Some(b'^') { self.pos += 1; true } else { false };
+        let mut cls = CharClass::new(negated, flags.unicode, flags.icase);
+        let mut first = true;
+        let mut prev_cp: Option<u32> = None;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b']' && !first { self.pos += 1; return Ok(PcreAst::Class(cls)); }
+            first = false;
+            if b == b'[' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b':' {
+                if self.try_parse_posix_class(&mut cls)?.is_some() { prev_cp = None; continue; }
+            }
+            if b == b'-' && prev_cp.is_some() && self.pos + 1 < self.src.len() && self.src[self.pos + 1] != b']' {
+                self.pos += 1;
+                let lo = prev_cp.unwrap();
+                let hi = self.parse_class_single_cp()?;
+                if hi < lo { return Err("range out of order in character class".to_string()); }
+                cls.add_range(lo, hi); prev_cp = None; continue;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let nx = match self.peek() { Some(c) => { self.pos += 1; c } None => return Err("unterminated character class".to_string()) };
+                match nx {
+                    b'd' => { cls.add_perl(PerlKind::Digit); prev_cp = None; }
+                    b'D' => { cls.add_perl(PerlKind::NotDigit); prev_cp = None; }
+                    b'w' => { cls.add_perl(PerlKind::Word); prev_cp = None; }
+                    b'W' => { cls.add_perl(PerlKind::NotWord); prev_cp = None; }
+                    b's' => { cls.add_perl(PerlKind::Space); prev_cp = None; }
+                    b'S' => { cls.add_perl(PerlKind::NotSpace); prev_cp = None; }
+                    b'h' => { cls.add_perl(PerlKind::HSpace); prev_cp = None; }
+                    b'H' => { cls.add_perl(PerlKind::NotHSpace); prev_cp = None; }
+                    b'v' => { cls.add_perl(PerlKind::VSpace); prev_cp = None; }
+                    b'V' => { cls.add_perl(PerlKind::NotVSpace); prev_cp = None; }
+                    b'Q' => {
+                        while self.pos < self.src.len() {
+                            if self.src[self.pos] == b'\\' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'E' { self.pos += 2; break; }
+                            let cp = self.read_raw_cp(); cls.add_cp(cp);
+                        }
+                        prev_cp = None;
+                    }
+                    b'E' => { prev_cp = None; }
+                    _ => { let cp = self.decode_class_escape(nx)?; cls.add_cp(cp); prev_cp = Some(cp); }
+                }
+                continue;
+            }
+            let cp = self.read_raw_cp(); cls.add_cp(cp); prev_cp = Some(cp);
+        }
+        Err("missing terminating ] for character class".to_string())
+    }
+
+    fn parse_class_single_cp(&mut self) -> Result<u32, String> {
+        if self.peek() == Some(b'\\') {
+            self.pos += 1;
+            let nx = match self.peek() { Some(c) => { self.pos += 1; c } None => return Err("unterminated character class".to_string()) };
+            self.decode_class_escape(nx)
+        } else { Ok(self.read_raw_cp()) }
+    }
+
+    fn decode_class_escape(&mut self, nx: u8) -> Result<u32, String> {
+        match nx {
+            b'n' => Ok(b'\n' as u32), b'r' => Ok(b'\r' as u32), b't' => Ok(b'\t' as u32),
+            b'f' => Ok(0x0c), b'a' => Ok(0x07), b'e' => Ok(0x1b), b'b' => Ok(0x08), b'0' => Ok(0),
+            b'x' => self.parse_hex_escape(), b'o' => self.parse_octal_brace_escape(),
+            b'c' => {
+                let ch = match self.peek() { Some(v) => { self.pos += 1; v } None => return Err("incomplete \\c".to_string()) };
+                let up = if ch >= b'a' && ch <= b'z' { ch - 32 } else { ch };
+                Ok((up ^ 0x40) as u32)
+            }
+            other => Ok(other as u32),
+        }
+    }
+
+    fn read_raw_cp(&mut self) -> u32 {
+        let b = self.src[self.pos];
+        if b < 0x80 { self.pos += 1; b as u32 }
+        else if let Some(Ok((cp, len))) = unicode::decode_fwd(self.src, self.pos) { self.pos += len; cp }
+        else { self.pos += 1; b as u32 }
+    }
+
+    fn try_parse_posix_class(&mut self, cls: &mut CharClass) -> Result<Option<()>, String> {
+        let save = self.pos; self.pos += 2;
+        let neg = if self.peek() == Some(b'^') { self.pos += 1; true } else { false };
+        let start = self.pos;
+        while self.pos < self.src.len() && self.src[self.pos] >= b'a' && self.src[self.pos] <= b'z' { self.pos += 1; }
+        let name = &self.src[start..self.pos];
+        if self.pos + 1 >= self.src.len() || self.src[self.pos] != b':' || self.src[self.pos + 1] != b']' {
+            self.pos = save; return Ok(None);
+        }
+        self.pos += 2;
+        let mut bc = ByteClass::empty();
+        match name {
+            b"alnum" => { bc.add_range(b'0', b'9'); bc.add_range(b'A', b'Z'); bc.add_range(b'a', b'z'); if cls.unicode && !neg { cls.uni_alnum = true; } }
+            b"alpha" => { bc.add_range(b'A', b'Z'); bc.add_range(b'a', b'z'); if cls.unicode && !neg { cls.uni_alpha = true; } }
+            b"ascii" => { bc.add_range(0, 127); }
+            b"blank" => { bc.add(b' '); bc.add(b'\t'); }
+            b"cntrl" => { bc.add_range(0, 31); bc.add(127); }
+            b"digit" => { bc.add_range(b'0', b'9'); }
+            b"graph" => { bc.add_range(33, 126); }
+            b"lower" => { bc.add_range(b'a', b'z'); if cls.icase { bc.add_range(b'A', b'Z'); } }
+            b"print" => { bc.add_range(32, 126); }
+            b"punct" => { bc.add_range(33, 47); bc.add_range(58, 64); bc.add_range(91, 96); bc.add_range(123, 126); }
+            b"space" => { bc = ByteClass::space(); }
+            b"upper" => { bc.add_range(b'A', b'Z'); if cls.icase { bc.add_range(b'a', b'z'); } }
+            b"word" => { bc = ByteClass::word(); }
+            b"xdigit" => { bc.add_range(b'0', b'9'); bc.add_range(b'A', b'F'); bc.add_range(b'a', b'f'); }
+            _ => return Err("unknown POSIX class name".to_string()),
+        }
+        if neg { bc.invert(); }
+        cls.ascii.union_with(&bc);
+        Ok(Some(()))
+    }
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' { Some((b - b'0') as u32) }
+    else if b >= b'a' && b <= b'f' { Some((b - b'a' + 10) as u32) }
+    else if b >= b'A' && b <= b'F' { Some((b - b'A' + 10) as u32) }
+    else { None }
+}
+
+fn make_ascii_atom(b: u8, flags: PcreFlags) -> PcreAst {
+    if flags.icase {
+        if flags.unicode && (b == b'k' || b == b'K' || b == b's' || b == b'S') {
+            PcreAst::Char { cp: b as u32, icase: true, unicode: true }
+        } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') {
+            PcreAst::ByteIcase(ascii_lower(b))
+        } else {
+            PcreAst::Byte(b)
+        }
+    } else { PcreAst::Byte(b) }
+}
+
+fn make_cp_atom(cp: u32, flags: PcreFlags) -> PcreAst {
+    if cp < 0x80 { make_ascii_atom(cp as u8, flags) }
+    else if !flags.unicode && cp < 256 { PcreAst::Byte(cp as u8) }
+    else { PcreAst::Char { cp, icase: flags.icase, unicode: flags.unicode } }
+}
+
+// ============================================================================
+// Validation Pass: Resolve Backrefs & Validate Lookbehind Bounded Lengths
+// ============================================================================
+
+fn resolve_and_validate(
+    ast: &mut PcreAst,
+    num_caps: usize,
+    cap_names: &[(String, usize)],
+) -> Result<(), String> {
+    match ast {
+        PcreAst::Backref { target, resolved, .. } => match target {
+            BackrefTarget::Number(n) => {
+                if *n == 0 || *n >= num_caps { return Err("reference to non-existent subpattern".to_string()); }
+                *resolved = *n;
+            }
+            BackrefTarget::Name(name) => {
+                let mut found = None;
+                for (cn, idx) in cap_names { if cn == name { found = Some(*idx); break; } }
+                match found {
+                    Some(idx) => *resolved = idx,
+                    None => return Err(format!("reference to non-existent named subpattern '{}'", name)),
+                }
+            }
+        },
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) | PcreAst::Repeat { expr, .. } => {
+            resolve_and_validate(expr, num_caps, cap_names)?;
+        }
+        PcreAst::Lookaround { ahead, expr, min_bytes, max_bytes, .. } => {
+            resolve_and_validate(expr, num_caps, cap_names)?;
+            if !*ahead {
+                match compute_byte_len_bounds(expr) {
+                    Some((lo, hi)) => {
+                        if hi > 65535 { return Err("lookbehind assertion is too long".to_string()); }
+                        *min_bytes = lo;
+                        *max_bytes = hi;
+                    }
+                    None => return Err("length of lookbehind assertion is not limited".to_string()),
+                }
+            }
+        }
+        PcreAst::Concat(items) | PcreAst::Alt(items) => {
+            for item in items { resolve_and_validate(item, num_caps, cap_names)?; }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn compute_byte_len_bounds(ast: &PcreAst) -> Option<(usize, usize)> {
+    match ast {
+        PcreAst::Empty | PcreAst::Anchor(_) | PcreAst::ResetStart | PcreAst::Lookaround { .. } => Some((0, 0)),
+        PcreAst::Byte(_) | PcreAst::ByteIcase(_) => Some((1, 1)),
+        PcreAst::Char { cp, icase, unicode } => {
+            if !*unicode { Some((1, 1)) }
+            else if *icase {
+                let mut orbit = [0u32; 4];
+                let n = unicode::fold_orbit(*cp, &mut orbit);
+                let mut lo = 4usize; let mut hi = 0usize; let mut k = 0usize;
+                while k < n { let l = utf8_len_cp(orbit[k]); if l < lo { lo = l; } if l > hi { hi = l; } k += 1; }
+                Some((lo, hi))
+            } else { let l = utf8_len_cp(*cp); Some((l, l)) }
+        }
+        PcreAst::AnyChar { unicode, .. } => if *unicode { Some((1, 4)) } else { Some((1, 1)) },
+        PcreAst::Class(cls) => if cls.is_pure_ascii_byte_class() { Some((1, 1)) } else { Some((1, 4)) },
+        PcreAst::PerlClass { kind, unicode } => match kind {
+            PerlKind::LineBreak => Some((1, if *unicode { 3 } else { 2 })),
+            _ => Some((1, if *unicode { 4 } else { 1 })),
+        },
+        PcreAst::Backref { .. } => None,
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => compute_byte_len_bounds(expr),
+        PcreAst::Repeat { expr, min, max, .. } => {
+            let max_rep = (*max)?;
+            let (lo, hi) = compute_byte_len_bounds(expr)?;
+            Some((lo.saturating_mul(*min), hi.saturating_mul(max_rep)))
+        }
+        PcreAst::Concat(items) => {
+            let mut lo = 0usize; let mut hi = 0usize;
+            for item in items { let (a, b) = compute_byte_len_bounds(item)?; lo = lo.saturating_add(a); hi = hi.saturating_add(b); }
+            Some((lo, hi))
+        }
+        PcreAst::Alt(branches) => {
+            if branches.is_empty() { return Some((0, 0)); }
+            let mut lo = usize::MAX; let mut hi = 0usize;
+            for br in branches { let (a, b) = compute_byte_len_bounds(br)?; if a < lo { lo = a; } if b > hi { hi = b; } }
+            Some((lo, hi))
+        }
+    }
+}
+
+#[inline]
+fn utf8_len_cp(cp: u32) -> usize {
+    if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+}
+
+// ============================================================================
+// Prefilter Extraction (Required Literal & Multi-Literal Teddy)
+// ============================================================================
+
+fn extract_prefilter(ast: &PcreAst, unicode: bool) -> Prefilter {
+    if let Some((bytes, icase)) = extract_best_literal(ast, unicode) {
+        if !bytes.is_empty() {
+            return Prefilter::InnerLiteral(LiteralSearcher::new(&bytes, icase));
+        }
+    }
+    if let Some((lits, icase)) = extract_multi_literal(ast, unicode) {
+        if lits.len() >= 2 && lits.len() <= 64 {
+            return Prefilter::InnerMultiLiteral(MultiLiteralSearcher::new(&lits, icase));
+        }
+    }
+    Prefilter::None
+}
+
+fn is_sound_prefilter_byte(b: u8, icase: bool, unicode: bool) -> bool {
+    if !icase || !unicode { return true; }
+    let mut orbit = [0u32; 4];
+    let n = unicode::fold_orbit(b as u32, &mut orbit);
+    let mut k = 0usize;
+    while k < n { if orbit[k] >= 0x80 { return false; } k += 1; }
+    true
+}
+
+fn ast_single_prefilter_bytes(ast: &PcreAst, unicode: bool, out: &mut Vec<(u8, bool)>) -> bool {
+    match ast {
+        PcreAst::Byte(b) => { out.push((*b, false)); true }
+        PcreAst::ByteIcase(b) => {
+            if is_sound_prefilter_byte(*b, true, unicode) { out.push((*b, true)); true } else { false }
+        }
+        PcreAst::Char { cp, icase, .. } => {
+            if !*icase {
+                let mut buf = [0u8; 4];
+                let n = unicode::encode_utf8(*cp, &mut buf);
+                let mut k = 0usize;
+                while k < n { out.push((buf[k], false)); k += 1; }
+                true
+            } else if *cp < 0x80 && is_sound_prefilter_byte(*cp as u8, true, unicode) {
+                out.push((ascii_lower(*cp as u8), true)); true
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+fn collect_prefix_lit(ast: &PcreAst, unicode: bool, out: &mut Vec<(u8, bool)>) {
+    match ast {
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => collect_prefix_lit(expr, unicode, out),
+        PcreAst::Concat(items) => {
+            for item in items {
+                match item {
+                    PcreAst::ResetStart | PcreAst::Empty => {}
+                    PcreAst::Lookaround { positive: true, ahead: true, expr, .. } => {
+                        collect_prefix_lit(expr, unicode, out); break;
+                    }
+                    _ => {
+                        let before = out.len();
+                        if !ast_single_prefilter_bytes(item, unicode, out) {
+                            if out.len() == before { collect_prefix_lit(item, unicode, out); }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        _ => { let _ = ast_single_prefilter_bytes(ast, unicode, out); }
+    }
+}
+
+fn collect_suffix_lit(ast: &PcreAst, unicode: bool, out: &mut Vec<(u8, bool)>) {
+    match ast {
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => collect_suffix_lit(expr, unicode, out),
+        PcreAst::Concat(items) => {
+            let mut tmp: Vec<(u8, bool)> = Vec::new();
+            let mut i = items.len();
+            while i > 0 {
+                i -= 1;
+                let item = &items[i];
+                if matches!(item, PcreAst::ResetStart | PcreAst::Empty) { continue; }
+                let mut piece = Vec::new();
+                if ast_single_prefilter_bytes(item, unicode, &mut piece) {
+                    piece.extend_from_slice(&tmp); tmp = piece;
+                } else { break; }
+            }
+            out.extend_from_slice(&tmp);
+        }
+        _ => { let _ = ast_single_prefilter_bytes(ast, unicode, out); }
+    }
+}
+
+fn consider_run(run: &[(u8, bool)], best: &mut Option<(Vec<u8>, bool)>) {
+    if run.is_empty() { return; }
+    let mut any_ic = false; let mut any_cs_alpha = false;
+    for &(b, ic) in run {
+        if ic { any_ic = true; }
+        else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') { any_cs_alpha = true; }
+    }
+    if any_ic && any_cs_alpha {
+        let mut cur_bytes = Vec::new(); let mut cur_ic = run[0].1;
+        for &(b, ic) in run {
+            let is_alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+            if is_alpha && ic != cur_ic {
+                update_best(&cur_bytes, cur_ic, best); cur_bytes.clear(); cur_ic = ic;
+            }
+            cur_bytes.push(if cur_ic { ascii_lower(b) } else { b });
+        }
+        update_best(&cur_bytes, cur_ic, best);
+    } else {
+        let ic = any_ic;
+        let bytes: Vec<u8> = run.iter().map(|&(b, _)| if ic { ascii_lower(b) } else { b }).collect();
+        update_best(&bytes, ic, best);
+    }
+}
+
+fn update_best(cand: &[u8], ic: bool, best: &mut Option<(Vec<u8>, bool)>) {
+    if cand.is_empty() { return; }
+    let better = match best {
+        None => true,
+        Some((b, b_ic)) => cand.len() > b.len() || (cand.len() == b.len() && !ic && *b_ic),
+    };
+    if better { *best = Some((cand.to_vec(), ic)); }
+}
+
+fn extract_best_literal(ast: &PcreAst, unicode: bool) -> Option<(Vec<u8>, bool)> {
+    let mut best: Option<(Vec<u8>, bool)> = None;
+    extract_literals_rec(ast, unicode, &mut best);
+    best
+}
+
+fn extract_literals_rec(ast: &PcreAst, unicode: bool, best: &mut Option<(Vec<u8>, bool)>) {
+    match ast {
+        PcreAst::Byte(b) => update_best(&[*b], false, best),
+        PcreAst::ByteIcase(b) => { if is_sound_prefilter_byte(*b, true, unicode) { update_best(&[*b], true, best); } }
+        PcreAst::Char { .. } => {
+            let mut v = Vec::new();
+            if ast_single_prefilter_bytes(ast, unicode, &mut v) { consider_run(&v, best); }
+        }
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => extract_literals_rec(expr, unicode, best),
+        PcreAst::Lookaround { positive: true, expr, .. } => extract_literals_rec(expr, unicode, best),
+        PcreAst::Repeat { expr, min, .. } if *min >= 1 => extract_literals_rec(expr, unicode, best),
+        PcreAst::Concat(items) => {
+            let mut run: Vec<(u8, bool)> = Vec::new();
+            for item in items {
+                match item {
+                    PcreAst::Empty | PcreAst::ResetStart | PcreAst::Anchor(_) | PcreAst::Lookaround { positive: false, .. } => {}
+                    PcreAst::Lookaround { positive: true, ahead: false, expr, .. } => {
+                        extract_literals_rec(expr, unicode, best);
+                        consider_run(&run, best);
+                        run.clear();
+                        collect_suffix_lit(expr, unicode, &mut run);
+                    }
+                    PcreAst::Lookaround { positive: true, ahead: true, expr, .. } => {
+                        let mut la_pref = Vec::new();
+                        collect_prefix_lit(expr, unicode, &mut la_pref);
+                        if !la_pref.is_empty() {
+                            let mut combined = run.clone();
+                            combined.extend_from_slice(&la_pref);
+                            consider_run(&combined, best);
+                        }
+                        extract_literals_rec(expr, unicode, best);
+                    }
+                    _ => {
+                        if !ast_single_prefilter_bytes(item, unicode, &mut run) {
+                            consider_run(&run, best);
+                            run.clear();
+                            extract_literals_rec(item, unicode, best);
+                        }
+                    }
+                }
+            }
+            consider_run(&run, best);
+        }
+        _ => {}
+    }
+}
+
+fn extract_multi_literal(ast: &PcreAst, unicode: bool) -> Option<(Vec<Vec<u8>>, bool)> {
+    match ast {
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => extract_multi_literal(expr, unicode),
+        PcreAst::Concat(items) => {
+            for item in items { if let Some(res) = extract_multi_literal(item, unicode) { return Some(res); } }
+            None
+        }
+        PcreAst::Alt(branches) => {
+            if branches.len() < 2 || branches.len() > 64 { return None; }
+            let mut lits = Vec::with_capacity(branches.len());
+            let mut any_ic = false;
+            for br in branches {
+                let (b, ic) = extract_best_literal(br, unicode)?;
+                if b.is_empty() { return None; }
+                if ic { any_ic = true; }
+                lits.push(b);
+            }
+            Some((lits, any_ic))
+        }
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Start-Position Filter
+// ============================================================================
+
+#[derive(Clone)]
+enum StartFilter {
+    None,
+    AnchoredStart,
+    WordBegin { unicode: bool },
+    AsciiClass(ByteClass),
+}
+
+fn extract_start_filter(ast: &PcreAst, multiline: bool) -> StartFilter {
+    if !multiline && ast_is_start_anchored(ast) { return StartFilter::AnchoredStart; }
+    if let Some(uni) = ast_starts_with_word_begin(ast) { return StartFilter::WordBegin { unicode: uni }; }
+    if let Some(bc) = ast_first_ascii_class(ast) {
+        if bc.count() < 200 { return StartFilter::AsciiClass(bc); }
+    }
+    StartFilter::None
+}
+
+fn ast_is_start_anchored(ast: &PcreAst) -> bool {
+    match ast {
+        PcreAst::Anchor(AnchorKind::LineStart) | PcreAst::Anchor(AnchorKind::TextStart) => true,
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => ast_is_start_anchored(expr),
+        PcreAst::Concat(items) => !items.is_empty() && ast_is_start_anchored(&items[0]),
+        PcreAst::Alt(branches) => !branches.is_empty() && branches.iter().all(ast_is_start_anchored),
+        _ => false,
+    }
+}
+
+fn ast_starts_with_word_begin(ast: &PcreAst) -> Option<bool> {
+    match ast {
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => ast_starts_with_word_begin(expr),
+        PcreAst::Concat(items) => {
+            if items.len() >= 2 {
+                if let PcreAst::Anchor(AnchorKind::WordBoundary { unicode }) = items[0] {
+                    if ast_must_start_with_word(&items[1]) { return Some(unicode); }
+                }
+                if let PcreAst::Anchor(AnchorKind::NotPrevWord { unicode }) = items[0] {
+                    if ast_must_start_with_word(&items[1]) { return Some(unicode); }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn ast_must_start_with_word(ast: &PcreAst) -> bool {
+    match ast {
+        PcreAst::PerlClass { kind: PerlKind::Word, .. } | PcreAst::PerlClass { kind: PerlKind::Digit, .. } => true,
+        PcreAst::Byte(b) | PcreAst::ByteIcase(b) => is_word_byte(*b),
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => ast_must_start_with_word(expr),
+        PcreAst::Repeat { expr, min, .. } if *min >= 1 => ast_must_start_with_word(expr),
+        PcreAst::Concat(items) => !items.is_empty() && ast_must_start_with_word(&items[0]),
+        _ => false,
+    }
+}
+
+fn ast_first_ascii_class(ast: &PcreAst) -> Option<ByteClass> {
+    match ast {
+        PcreAst::Byte(b) => { let mut bc = ByteClass::empty(); bc.add(*b); Some(bc) }
+        PcreAst::ByteIcase(b) => { let mut bc = ByteClass::empty(); bc.add_icase(*b); Some(bc) }
+        PcreAst::Class(cls) if cls.is_pure_ascii_byte_class() => Some(cls.to_byte_class()),
+        PcreAst::PerlClass { kind, unicode: false } => match kind {
+            PerlKind::Word => Some(ByteClass::word()),
+            PerlKind::Digit => Some(ByteClass::digits()),
+            PerlKind::Space => Some(ByteClass::space()),
+            _ => None,
+        },
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => ast_first_ascii_class(expr),
+        PcreAst::Repeat { expr, min, .. } if *min >= 1 => ast_first_ascii_class(expr),
+        PcreAst::Concat(items) => {
+            for item in items {
+                match item {
+                    PcreAst::Empty | PcreAst::ResetStart | PcreAst::Anchor(_) | PcreAst::Lookaround { .. } => {}
+                    _ => return ast_first_ascii_class(item),
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Bytecode Compiler
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum PcreInst {
+    Match,
+    SubEnd,
+    Lit { off: usize, len: usize, icase: bool },
+    Byte(u8),
+    ByteIcase(u8),
+    Char { cp: u32, icase: bool, unicode: bool },
+    AnyChar { dotall: bool, unicode: bool },
+    AsciiClass(usize),
+    FullClass(usize),
+    PerlClass { kind: PerlKind, unicode: bool },
+    Anchor(AnchorKind),
+    SaveStart,
+    SaveCap { slot: usize },
+    Backref { group: usize, icase: bool, unicode: bool },
+    Jump(usize),
+    Split { first: usize, second: usize },
+    MarkAtomic,
+    CommitAtomic,
+    GuardEnter { slot: usize },
+    GuardCheck { slot: usize, exit_pc: usize },
+    RepeatAsciiClass { class_idx: usize, min: usize, max: usize, greedy: bool, possessive: bool },
+    RepeatUniWord { min: usize, max: usize, greedy: bool, possessive: bool },
+    RepeatUniSpace { min: usize, max: usize, greedy: bool, possessive: bool },
+    RepeatUniDigit { min: usize, max: usize, greedy: bool, possessive: bool },
+    RepeatAny { dotall: bool, unicode: bool, min: usize, max: usize, greedy: bool, possessive: bool },
+    LookaheadLit { off: usize, len: usize, icase: bool, positive: bool },
+    LookbehindLit { off: usize, len: usize, icase: bool, positive: bool },
+    Lookahead { sub_pc: usize, positive: bool },
+    Lookbehind { sub_pc: usize, positive: bool, min_bytes: usize, max_bytes: usize },
+}
+
+struct Compiler {
+    insts: Vec<PcreInst>,
+    lit_pool: Vec<u8>,
+    ascii_classes: Vec<ByteClass>,
+    full_classes: Vec<CharClass>,
+    num_guards: usize,
+    sub_progs: Vec<(usize, PcreAst)>,
+}
+
+impl Compiler {
+    fn new() -> Self {
+        Compiler {
+            insts: Vec::new(), lit_pool: Vec::new(),
+            ascii_classes: Vec::new(), full_classes: Vec::new(),
+            num_guards: 0, sub_progs: Vec::new(),
+        }
+    }
+
+    fn add_lit(&mut self, bytes: &[u8]) -> (usize, usize) {
+        let off = self.lit_pool.len();
+        self.lit_pool.extend_from_slice(bytes);
+        (off, bytes.len())
+    }
+
+    fn add_ascii_class(&mut self, bc: ByteClass) -> usize {
+        let idx = self.ascii_classes.len();
+        self.ascii_classes.push(bc);
+        idx
+    }
+
+    fn add_full_class(&mut self, cls: CharClass) -> usize {
+        let idx = self.full_classes.len();
+        self.full_classes.push(cls);
+        idx
+    }
+
+    fn emit(&mut self, inst: PcreInst) -> usize {
+        let pc = self.insts.len();
+        self.insts.push(inst);
+        pc
+    }
+
+    fn compile_ast(&mut self, ast: &PcreAst) {
+        match ast {
+            PcreAst::Empty => {}
+            PcreAst::Byte(b) => { self.emit(PcreInst::Byte(*b)); }
+            PcreAst::ByteIcase(b) => { self.emit(PcreInst::ByteIcase(*b)); }
+            PcreAst::Char { cp, icase, unicode } => { self.emit(PcreInst::Char { cp: *cp, icase: *icase, unicode: *unicode }); }
+            PcreAst::AnyChar { dotall, unicode } => { self.emit(PcreInst::AnyChar { dotall: *dotall, unicode: *unicode }); }
+            PcreAst::Class(cls) => {
+                if cls.is_pure_ascii_byte_class() {
+                    let idx = self.add_ascii_class(cls.to_byte_class());
+                    self.emit(PcreInst::AsciiClass(idx));
+                } else {
+                    let idx = self.add_full_class(cls.clone());
+                    self.emit(PcreInst::FullClass(idx));
+                }
+            }
+            PcreAst::PerlClass { kind, unicode } => {
+                if !*unicode {
+                    match kind {
+                        PerlKind::Word => { let idx = self.add_ascii_class(ByteClass::word()); self.emit(PcreInst::AsciiClass(idx)); return; }
+                        PerlKind::Digit => { let idx = self.add_ascii_class(ByteClass::digits()); self.emit(PcreInst::AsciiClass(idx)); return; }
+                        PerlKind::Space => { let idx = self.add_ascii_class(ByteClass::space()); self.emit(PcreInst::AsciiClass(idx)); return; }
+                        _ => {}
+                    }
+                }
+                self.emit(PcreInst::PerlClass { kind: *kind, unicode: *unicode });
+            }
+            PcreAst::Anchor(a) => { self.emit(PcreInst::Anchor(*a)); }
+            PcreAst::ResetStart => { self.emit(PcreInst::SaveStart); }
+            PcreAst::Backref { resolved, icase, unicode, .. } => { self.emit(PcreInst::Backref { group: *resolved, icase: *icase, unicode: *unicode }); }
+            PcreAst::Capture { index, expr } => {
+                self.emit(PcreInst::SaveCap { slot: index * 2 });
+                self.compile_ast(expr);
+                self.emit(PcreInst::SaveCap { slot: index * 2 + 1 });
+            }
+            PcreAst::Atomic(expr) => {
+                self.emit(PcreInst::MarkAtomic);
+                self.compile_ast(expr);
+                self.emit(PcreInst::CommitAtomic);
+            }
+            PcreAst::Lookaround { positive, ahead, expr, min_bytes, max_bytes } => {
+                if let Some((lit_bytes, icase)) = try_extract_exact_lit(expr) {
+                    let (off, len) = self.add_lit(&lit_bytes);
+                    if *ahead { self.emit(PcreInst::LookaheadLit { off, len, icase, positive: *positive }); }
+                    else { self.emit(PcreInst::LookbehindLit { off, len, icase, positive: *positive }); }
+                    return;
+                }
+                let patch_pc = if *ahead {
+                    self.emit(PcreInst::Lookahead { sub_pc: 0, positive: *positive })
+                } else {
+                    self.emit(PcreInst::Lookbehind { sub_pc: 0, positive: *positive, min_bytes: *min_bytes, max_bytes: *max_bytes })
+                };
+                self.sub_progs.push((patch_pc, (**expr).clone()));
+            }
+            PcreAst::Concat(items) => {
+                let mut i = 0usize; let n = items.len();
+                while i < n {
+                    if matches!(items[i], PcreAst::Byte(_)) {
+                        let start = i; let mut buf = Vec::new();
+                        while i < n {
+                            if let PcreAst::Byte(b) = items[i] { buf.push(b); i += 1; } else { break; }
+                        }
+                        if buf.len() >= 2 {
+                            let (off, len) = self.add_lit(&buf);
+                            self.emit(PcreInst::Lit { off, len, icase: false });
+                        } else {
+                            self.compile_ast(&items[start]);
+                        }
+                        continue;
+                    }
+                    self.compile_ast(&items[i]);
+                    i += 1;
+                }
+            }
+            PcreAst::Alt(branches) => {
+                if branches.is_empty() { return; }
+                if branches.len() == 1 { self.compile_ast(&branches[0]); return; }
+                let mut jump_ends = Vec::with_capacity(branches.len() - 1);
+                let mut i = 0usize;
+                while i + 1 < branches.len() {
+                    let split_pc = self.emit(PcreInst::Split { first: 0, second: 0 });
+                    let first_pc = self.insts.len();
+                    self.compile_ast(&branches[i]);
+                    let jmp_pc = self.emit(PcreInst::Jump(0));
+                    jump_ends.push(jmp_pc);
+                    let second_pc = self.insts.len();
+                    self.insts[split_pc] = PcreInst::Split { first: first_pc, second: second_pc };
+                    i += 1;
+                }
+                self.compile_ast(&branches[branches.len() - 1]);
+                let end_pc = self.insts.len();
+                for jpc in jump_ends { self.insts[jpc] = PcreInst::Jump(end_pc); }
+            }
+            PcreAst::Repeat { expr, min, max, greedy, possessive } => {
+                if self.try_compile_fused_repeat(expr, *min, *max, *greedy, *possessive) { return; }
+                self.compile_general_repeat(expr, *min, *max, *greedy, *possessive);
+            }
+        }
+    }
+
+    fn try_compile_fused_repeat(&mut self, expr: &PcreAst, min: usize, max: Option<usize>, greedy: bool, possessive: bool) -> bool {
+        let max_val = max.unwrap_or(usize::MAX);
+        match expr {
+            PcreAst::Class(cls) if cls.is_pure_ascii_byte_class() => {
+                let idx = self.add_ascii_class(cls.to_byte_class());
+                self.emit(PcreInst::RepeatAsciiClass { class_idx: idx, min, max: max_val, greedy, possessive });
+                true
+            }
+            PcreAst::PerlClass { kind, unicode } => match kind {
+                PerlKind::Word => {
+                    if *unicode { self.emit(PcreInst::RepeatUniWord { min, max: max_val, greedy, possessive }); }
+                    else { let idx = self.add_ascii_class(ByteClass::word()); self.emit(PcreInst::RepeatAsciiClass { class_idx: idx, min, max: max_val, greedy, possessive }); }
+                    true
+                }
+                PerlKind::Space => {
+                    if *unicode { self.emit(PcreInst::RepeatUniSpace { min, max: max_val, greedy, possessive }); }
+                    else { let idx = self.add_ascii_class(ByteClass::space()); self.emit(PcreInst::RepeatAsciiClass { class_idx: idx, min, max: max_val, greedy, possessive }); }
+                    true
+                }
+                PerlKind::Digit => {
+                    if *unicode { self.emit(PcreInst::RepeatUniDigit { min, max: max_val, greedy, possessive }); }
+                    else { let idx = self.add_ascii_class(ByteClass::digits()); self.emit(PcreInst::RepeatAsciiClass { class_idx: idx, min, max: max_val, greedy, possessive }); }
+                    true
+                }
+                _ => false,
+            },
+            PcreAst::AnyChar { dotall, unicode } => {
+                self.emit(PcreInst::RepeatAny { dotall: *dotall, unicode: *unicode, min, max: max_val, greedy, possessive });
+                true
+            }
+            PcreAst::Byte(b) => {
+                let mut bc = ByteClass::empty(); bc.add(*b);
+                let idx = self.add_ascii_class(bc);
+                self.emit(PcreInst::RepeatAsciiClass { class_idx: idx, min, max: max_val, greedy, possessive });
+                true
+            }
+            PcreAst::ByteIcase(b) => {
+                let mut bc = ByteClass::empty(); bc.add_icase(*b);
+                let idx = self.add_ascii_class(bc);
+                self.emit(PcreInst::RepeatAsciiClass { class_idx: idx, min, max: max_val, greedy, possessive });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn compile_general_repeat(&mut self, expr: &PcreAst, min: usize, max: Option<usize>, greedy: bool, possessive: bool) {
+        if possessive { self.emit(PcreInst::MarkAtomic); }
+        let unroll_min = if min > 64 { 64 } else { min };
+        let mut i = 0usize;
+        while i < unroll_min { self.compile_ast(expr); i += 1; }
+        match max {
+            Some(m) => {
+                let rem = m.saturating_sub(unroll_min);
+                let unroll_rem = if rem > 64 { 64 } else { rem };
+                let mut j = 0usize;
+                let mut splits = Vec::new();
+                while j < unroll_rem {
+                    let sp = self.emit(PcreInst::Split { first: 0, second: 0 });
+                    let body = self.insts.len();
+                    self.compile_ast(expr);
+                    splits.push((sp, body));
+                    j += 1;
+                }
+                let end_pc = self.insts.len();
+                for (sp, body) in splits {
+                    self.insts[sp] = if greedy { PcreInst::Split { first: body, second: end_pc } }
+                                     else { PcreInst::Split { first: end_pc, second: body } };
+                }
+            }
+            None => {
+                let guard_slot = self.num_guards; self.num_guards += 1;
+                let loop_pc = self.emit(PcreInst::Split { first: 0, second: 0 });
+                let body_pc = self.insts.len();
+                self.emit(PcreInst::GuardEnter { slot: guard_slot });
+                self.compile_ast(expr);
+                let check_pc = self.emit(PcreInst::GuardCheck { slot: guard_slot, exit_pc: 0 });
+                self.emit(PcreInst::Jump(loop_pc));
+                let end_pc = self.insts.len();
+                self.insts[loop_pc] = if greedy { PcreInst::Split { first: body_pc, second: end_pc } }
+                                      else { PcreInst::Split { first: end_pc, second: body_pc } };
+                self.insts[check_pc] = PcreInst::GuardCheck { slot: guard_slot, exit_pc: end_pc };
+            }
+        }
+        if possessive { self.emit(PcreInst::CommitAtomic); }
+    }
+
+    fn finish(mut self, root: &PcreAst) -> (Vec<PcreInst>, Vec<u8>, Vec<ByteClass>, Vec<CharClass>, usize) {
+        self.compile_ast(root);
+        self.emit(PcreInst::Match);
+        let mut idx = 0usize;
+        while idx < self.sub_progs.len() {
+            let (patch_pc, sub_ast) = self.sub_progs[idx].clone();
+            let sub_start = self.insts.len();
+            self.compile_ast(&sub_ast);
+            self.emit(PcreInst::SubEnd);
+            match self.insts[patch_pc] {
+                PcreInst::Lookahead { positive, .. } => { self.insts[patch_pc] = PcreInst::Lookahead { sub_pc: sub_start, positive }; }
+                PcreInst::Lookbehind { positive, min_bytes, max_bytes, .. } => {
+                    self.insts[patch_pc] = PcreInst::Lookbehind { sub_pc: sub_start, positive, min_bytes, max_bytes };
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        self.auto_possessify();
+        (self.insts, self.lit_pool, self.ascii_classes, self.full_classes, self.num_guards)
+    }
+
+    /// Standard textbook auto-possessification pass (same principle as PCRE2):
+    /// If a greedy fused repeat of class A is immediately followed (past zero-width
+    /// capture saves) by Match, or by a token whose required first byte/char set B
+    /// is strictly disjoint from A, then backtracking into A can never succeed,
+    /// so we can safely mark the repeat possessive.
+    fn auto_possessify(&mut self) {
+        let n = self.insts.len();
+        let mut i = 0usize;
+        while i + 1 < n {
+            let mut next_pc = i + 1;
+            while next_pc < n && matches!(self.insts[next_pc], PcreInst::SaveCap { .. } | PcreInst::SaveStart) {
+                next_pc += 1;
+            }
+            if next_pc >= n {
+                i += 1;
+                continue;
+            }
+            match self.insts[i] {
+                PcreInst::RepeatUniWord { min, max, greedy: true, possessive: false } => {
+                    if self.next_disjoint_from_word(next_pc) {
+                        self.insts[i] = PcreInst::RepeatUniWord { min, max, greedy: true, possessive: true };
+                    }
+                }
+                PcreInst::RepeatUniSpace { min, max, greedy: true, possessive: false } => {
+                    if self.next_disjoint_from_space(next_pc) {
+                        self.insts[i] = PcreInst::RepeatUniSpace { min, max, greedy: true, possessive: true };
+                    }
+                }
+                PcreInst::RepeatUniDigit { min, max, greedy: true, possessive: false } => {
+                    if self.next_disjoint_from_digit(next_pc) {
+                        self.insts[i] = PcreInst::RepeatUniDigit { min, max, greedy: true, possessive: true };
+                    }
+                }
+                PcreInst::RepeatAsciiClass { class_idx, min, max, greedy: true, possessive: false } => {
+                    if self.next_disjoint_from_ascii_class(next_pc, class_idx) {
+                        self.insts[i] = PcreInst::RepeatAsciiClass { class_idx, min, max, greedy: true, possessive: true };
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn next_disjoint_from_word(&self, mut pc: usize) -> bool {
+        let mut depth = 0usize;
+        while pc < self.insts.len() && depth < 4 {
+            match self.insts[pc] {
+                PcreInst::Match => return true,
+                PcreInst::RepeatUniSpace { min, .. } if min >= 1 => return true,
+                PcreInst::RepeatUniSpace { min: 0, .. } => { pc += 1; depth += 1; continue; }
+                PcreInst::PerlClass { kind: PerlKind::Space | PerlKind::NotWord | PerlKind::HSpace | PerlKind::VSpace, .. } => return true,
+                PcreInst::Byte(b) => return b < 0x80 && !is_word_byte(b),
+                PcreInst::ByteIcase(b) => return b < 0x80 && !is_word_byte(b),
+                PcreInst::Lit { off, len, .. } if len > 0 => { let b = self.lit_pool[off]; return b < 0x80 && !is_word_byte(b); }
+                PcreInst::SaveCap { .. } | PcreInst::SaveStart => { pc += 1; depth += 1; continue; }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn next_disjoint_from_space(&self, mut pc: usize) -> bool {
+        let mut depth = 0usize;
+        while pc < self.insts.len() && depth < 4 {
+            match self.insts[pc] {
+                PcreInst::Match => return true,
+                PcreInst::RepeatUniWord { min, .. } | PcreInst::RepeatUniDigit { min, .. } if min >= 1 => return true,
+                PcreInst::PerlClass { kind: PerlKind::Word | PerlKind::Digit | PerlKind::NotSpace, .. } => return true,
+                PcreInst::Byte(b) => return b < 0x80 && !is_ascii_space(b),
+                PcreInst::ByteIcase(b) => return b < 0x80 && !is_ascii_space(b),
+                PcreInst::Lit { off, len, .. } if len > 0 => { let b = self.lit_pool[off]; return b < 0x80 && !is_ascii_space(b); }
+                PcreInst::SaveCap { .. } | PcreInst::SaveStart => { pc += 1; depth += 1; continue; }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn next_disjoint_from_digit(&self, mut pc: usize) -> bool {
+        let mut depth = 0usize;
+        while pc < self.insts.len() && depth < 4 {
+            match self.insts[pc] {
+                PcreInst::Match => return true,
+                PcreInst::RepeatUniSpace { min, .. } if min >= 1 => return true,
+                PcreInst::PerlClass { kind: PerlKind::Space | PerlKind::NotDigit | PerlKind::HSpace | PerlKind::VSpace, .. } => return true,
+                PcreInst::Byte(b) => return b < 0x80 && !(b >= b'0' && b <= b'9'),
+                PcreInst::ByteIcase(b) => return b < 0x80 && !(b >= b'0' && b <= b'9'),
+                PcreInst::Lit { off, len, .. } if len > 0 => {
+                    let b = self.lit_pool[off];
+                    return b < 0x80 && !(b >= b'0' && b <= b'9');
+                }
+                PcreInst::SaveCap { .. } | PcreInst::SaveStart => { pc += 1; depth += 1; continue; }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn next_disjoint_from_ascii_class(&self, mut pc: usize, class_idx: usize) -> bool {
+        let bc = &self.ascii_classes[class_idx];
+        let mut depth = 0usize;
+        while pc < self.insts.len() && depth < 4 {
+            match self.insts[pc] {
+                PcreInst::Match => return true,
+                PcreInst::Byte(b) => return !bc.contains(b),
+                PcreInst::ByteIcase(b) => return !bc.contains(b) && !bc.contains(if b >= b'a' && b <= b'z' { b - 32 } else { b }),
+                PcreInst::Lit { off, len, icase } if len > 0 => {
+                    let b = self.lit_pool[off];
+                    if !icase { return !bc.contains(b); }
+                    return !bc.contains(b) && !bc.contains(if b >= b'a' && b <= b'z' { b - 32 } else { b });
+                }
+                PcreInst::SaveCap { .. } | PcreInst::SaveStart => { pc += 1; depth += 1; continue; }
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+fn try_extract_exact_lit(ast: &PcreAst) -> Option<(Vec<u8>, bool)> {
+    match ast {
+        PcreAst::Byte(b) => Some((vec![*b], false)),
+        PcreAst::ByteIcase(b) => Some((vec![*b], true)),
+        PcreAst::Char { cp, icase: false, .. } => {
+            let mut buf = [0u8; 4]; let n = unicode::encode_utf8(*cp, &mut buf);
+            Some((buf[..n].to_vec(), false))
+        }
+        PcreAst::Concat(items) => {
+            let mut out = Vec::new(); let mut any_ic = false; let mut any_cs_alpha = false;
+            for item in items {
+                match item {
+                    PcreAst::Byte(b) => {
+                        if (*b >= b'a' && *b <= b'z') || (*b >= b'A' && *b <= b'Z') { any_cs_alpha = true; }
+                        out.push(*b);
+                    }
+                    PcreAst::ByteIcase(b) => { any_ic = true; out.push(*b); }
+                    PcreAst::Char { cp, icase: false, .. } => {
+                        let mut buf = [0u8; 4]; let n = unicode::encode_utf8(*cp, &mut buf);
+                        out.extend_from_slice(&buf[..n]);
+                    }
+                    _ => return None,
+                }
+            }
+            if any_ic && any_cs_alpha { return None; }
+            if any_ic { for b in &mut out { *b = ascii_lower(*b); } }
+            Some((out, any_ic))
+        }
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Backtracking VM & Scratch State (Zero-Allocation Per Line)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum BtFrame {
+    Branch { pc: usize, pos: usize, undo_len: usize },
+    StepBack { pc: usize, cur_pos: usize, min_pos: usize, unicode: bool, undo_len: usize },
+    StepFwdAscii { pc: usize, class_idx: usize, cur_pos: usize, rem: usize, undo_len: usize },
+    StepFwdUniWord { pc: usize, cur_pos: usize, rem: usize, undo_len: usize },
+    StepFwdUniSpace { pc: usize, cur_pos: usize, rem: usize, undo_len: usize },
+    StepFwdUniDigit { pc: usize, cur_pos: usize, rem: usize, undo_len: usize },
+    StepFwdAny { pc: usize, dotall: bool, unicode: bool, cur_pos: usize, rem: usize, undo_len: usize },
+}
+
+#[derive(Clone, Copy)]
+enum UndoEntry {
+    Cap { slot: usize, prev: isize },
+    MatchStart { prev: usize },
+    Guard { slot: usize, prev: isize },
+}
+
+pub struct Pcre2Scratch {
+    caps: Vec<isize>,
+    guards: Vec<isize>,
+    bt: Vec<BtFrame>,
+    undo: Vec<UndoEntry>,
+    atomic_marks: Vec<usize>,
+}
+
+impl Pcre2Scratch {
+    pub fn new() -> Self {
+        Pcre2Scratch { caps: Vec::new(), guards: Vec::new(), bt: Vec::new(), undo: Vec::new(), atomic_marks: Vec::new() }
+    }
+
+    fn prepare(&mut self, num_caps: usize, num_guards: usize) {
+        let cap_slots = num_caps * 2;
+        if self.caps.len() < cap_slots { self.caps.resize(cap_slots, -1); }
+        else { let mut i = 0usize; while i < cap_slots { self.caps[i] = -1; i += 1; } }
+        if self.guards.len() < num_guards { self.guards.resize(num_guards, -1); }
+        else { let mut i = 0usize; while i < num_guards { self.guards[i] = -1; i += 1; } }
+        self.bt.clear();
+        self.undo.clear();
+        self.atomic_marks.clear();
+    }
+
+    #[inline]
+    fn rollback(&mut self, target_undo: usize, match_start: &mut usize) {
+        while self.undo.len() > target_undo {
+            match self.undo.pop().unwrap() {
+                UndoEntry::Cap { slot, prev } => self.caps[slot] = prev,
+                UndoEntry::MatchStart { prev } => *match_start = prev,
+                UndoEntry::Guard { slot, prev } => self.guards[slot] = prev,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Pcre2Program {
+    insts: Vec<PcreInst>,
+    lit_pool: Vec<u8>,
+    ascii_classes: Vec<ByteClass>,
+    full_classes: Vec<CharClass>,
+    pub num_caps: usize,
+    pub cap_names: Vec<(String, usize)>,
+    num_guards: usize,
+    unicode: bool,
+    start_filter: StartFilter,
+    pub prefilter: Prefilter,
+}
+
+impl Pcre2Program {
+    pub fn compile(patterns: &[String], opts: &RegexOptions) -> Result<Self, String> {
+        if patterns.is_empty() { return Err("no pattern provided".to_string()); }
+        let base_flags = PcreFlags {
+            icase: opts.ignore_case, multiline: true, dotall: opts.dotall,
+            extended: false, ungreedy: false, unicode: opts.unicode,
+        };
+        let mut next_cap = 1usize;
+        let mut all_cap_names: Vec<(String, usize)> = Vec::new();
+        let mut branches: Vec<PcreAst> = Vec::with_capacity(patterns.len());
+        for pat in patterns {
+            let mut parser = PcreParser::new(pat.as_bytes(), next_cap);
+            let ast = parser.parse_alt(base_flags, false)?;
+            if parser.pos < parser.src.len() {
+                return Err(format!("unexpected character at offset {}", parser.pos));
+            }
+            next_cap = parser.next_cap;
+            all_cap_names.extend(parser.cap_names);
+            branches.push(ast);
+        }
+        let mut root = if branches.len() == 1 { branches.pop().unwrap() } else { PcreAst::Alt(branches) };
+        if opts.word_regexp {
+            root = PcreAst::Concat(vec![
+                PcreAst::Anchor(AnchorKind::NotPrevWord { unicode: opts.unicode }),
+                root,
+                PcreAst::Anchor(AnchorKind::NotNextWord { unicode: opts.unicode }),
+            ]);
+        }
+        if opts.line_regexp {
+            root = PcreAst::Concat(vec![
+                PcreAst::Anchor(AnchorKind::LineStart),
+                root,
+                PcreAst::Anchor(AnchorKind::LineEnd),
+            ]);
+        }
+        resolve_and_validate(&mut root, next_cap, &all_cap_names)?;
+        let prefilter = extract_prefilter(&root, opts.unicode);
+        let start_filter = extract_start_filter(&root, opts.multiline);
+        let compiler = Compiler::new();
+        let (insts, lit_pool, ascii_classes, full_classes, num_guards) = compiler.finish(&root);
+        Ok(Pcre2Program {
+            insts, lit_pool, ascii_classes, full_classes,
+            num_caps: next_cap, cap_names: all_cap_names, num_guards,
+            unicode: opts.unicode, start_filter, prefilter,
+        })
+    }
+
+    #[inline]
+    pub fn is_match(&self, text: &[u8], sc: &mut Pcre2Scratch) -> bool {
+        self.find_from(text, 0, sc).is_some()
+    }
+
+    #[inline]
+    pub fn is_match_at(&self, text: &[u8], at: usize, sc: &mut Pcre2Scratch) -> bool {
+        self.exec_at(text, 0, at, None, sc).is_some()
+    }
+
+    pub fn find_all_in_line(&self, line: &[u8], sc: &mut Pcre2Scratch, out: &mut Vec<(usize, usize)>) {
+        out.clear();
+        let len = line.len();
+        let mut pos = 0usize;
+        while pos <= len {
+            match self.find_from(line, pos, sc) {
+                None => break,
+                Some((ms, me)) => {
+                    out.push((ms, me));
+                    pos = if me > ms { me } else { next_char_pos(line, me, self.unicode) };
+                }
+            }
+        }
+    }
+
+    pub fn find_captures_from(&self, text: &[u8], start_at: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        let mut sc = Pcre2Scratch::new();
+        let (ms, me) = self.find_from(text, start_at, &mut sc)?;
+        let mut out = Vec::with_capacity(self.num_caps);
+        out.push(Some((ms, me)));
+        let mut g = 1usize;
+        while g < self.num_caps {
+            let s = sc.caps[g * 2]; let e = sc.caps[g * 2 + 1];
+            if s >= 0 && e >= s { out.push(Some((s as usize, e as usize))); } else { out.push(None); }
+            g += 1;
+        }
+        Some(out)
+    }
+
+    pub fn find_from(&self, text: &[u8], start_at: usize, sc: &mut Pcre2Scratch) -> Option<(usize, usize)> {
+        let len = text.len();
+        if start_at > len { return None; }
+        match &self.start_filter {
+            StartFilter::AnchoredStart => {
+                if start_at > 0 { return None; }
+                self.exec_at(text, 0, 0, None, sc)
+            }
+            StartFilter::WordBegin { unicode } => {
+                let mut pos = start_at;
+                let ascii_only = !*unicode || unicode::is_ascii_bytes(text);
+                if ascii_only {
+                    while pos < len {
+                        if is_word_byte(text[pos]) {
+                            if pos == 0 || !is_word_byte(text[pos - 1]) {
+                                if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                            }
+                            pos += 1;
+                            while pos < len && is_word_byte(text[pos]) { pos += 1; }
+                        } else { pos += 1; }
+                    }
+                    None
+                } else {
+                    while pos < len {
+                        if unicode::is_word_start_half_unicode(text, pos) {
+                            if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                        }
+                        pos = next_char_pos(text, pos, true);
+                    }
+                    None
+                }
+            }
+            StartFilter::AsciiClass(bc) => {
+                let mut pos = start_at;
+                while pos < len {
+                    if bc.contains(text[pos]) {
+                        if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                    }
+                    pos += 1;
+                }
+                None
+            }
+            StartFilter::None => {
+                let mut pos = start_at;
+                while pos <= len {
+                    if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                    if pos == len { break; }
+                    pos = next_char_pos(text, pos, self.unicode);
+                }
+                None
+            }
+        }
+    }
+
+    fn exec_at(&self, text: &[u8], start_pc: usize, start_pos: usize, exact_end: Option<usize>, sc: &mut Pcre2Scratch) -> Option<(usize, usize)> {
+        sc.prepare(self.num_caps, self.num_guards);
+        self.exec_vm(text, start_pc, start_pos, exact_end, sc)
+    }
+
+    fn exec_sub(&self, text: &[u8], sub_pc: usize, start_pos: usize, exact_end: Option<usize>, outer_caps: &[isize]) -> Option<Vec<isize>> {
+        let mut sub_sc = Pcre2Scratch::new();
+        sub_sc.prepare(self.num_caps, self.num_guards);
+        let n = self.num_caps * 2;
+        let mut i = 0usize;
+        while i < n { sub_sc.caps[i] = outer_caps[i]; i += 1; }
+        if self.exec_vm(text, sub_pc, start_pos, exact_end, &mut sub_sc).is_some() { Some(sub_sc.caps) } else { None }
+    }
+
+    fn exec_vm(&self, text: &[u8], start_pc: usize, start_pos: usize, exact_end: Option<usize>, sc: &mut Pcre2Scratch) -> Option<(usize, usize)> {
+        let len = text.len();
+        let mut pc = start_pc;
+        let mut pos = start_pos;
+        let mut match_start = start_pos;
+        let mut steps = 0usize;
+        const MAX_STEPS: usize = 4_000_000;
+        loop {
+            steps += 1;
+            if steps > MAX_STEPS { return None; }
+            let failed = match self.insts[pc] {
+                PcreInst::Match => return Some((match_start, pos)),
+                PcreInst::SubEnd => {
+                    if let Some(target) = exact_end {
+                        if pos == target { return Some((match_start, pos)); }
+                        true
+                    } else { return Some((match_start, pos)); }
+                }
+                PcreInst::Lit { off, len: llen, icase } => {
+                    if pos + llen <= len {
+                        let lit = &self.lit_pool[off..off + llen];
+                        let ok = if !icase { &text[pos..pos + llen] == lit } else { eq_icase_ascii(&text[pos..pos + llen], lit) };
+                        if ok { pos += llen; pc += 1; false } else { true }
+                    } else { true }
+                }
+                PcreInst::Byte(b) => { if pos < len && text[pos] == b { pos += 1; pc += 1; false } else { true } }
+                PcreInst::ByteIcase(b_lo) => { if pos < len && ascii_lower(text[pos]) == b_lo { pos += 1; pc += 1; false } else { true } }
+                PcreInst::Char { cp, icase, unicode } => {
+                    if pos < len {
+                        if !unicode {
+                            let ok = if icase { ascii_lower(text[pos]) == ascii_lower(cp as u8) } else { text[pos] as u32 == cp };
+                            if ok { pos += 1; pc += 1; false } else { true }
+                        } else if let Some(Ok((tcp, clen))) = unicode::decode_fwd(text, pos) {
+                            if tcp == cp || (icase && cp_eq_icase(tcp, cp)) { pos += clen; pc += 1; false } else { true }
+                        } else { true }
+                    } else { true }
+                }
+                PcreInst::AnyChar { dotall, unicode } => {
+                    if pos < len {
+                        let b = text[pos];
+                        if !dotall && b == b'\n' { true }
+                        else if !unicode || b < 0x80 { pos += 1; pc += 1; false }
+                        else if let Some(Ok((_, clen))) = unicode::decode_fwd(text, pos) { pos += clen; pc += 1; false }
+                        else { pos += 1; pc += 1; false }
+                    } else { true }
+                }
+                PcreInst::AsciiClass(idx) => { if pos < len && self.ascii_classes[idx].contains(text[pos]) { pos += 1; pc += 1; false } else { true } }
+                PcreInst::FullClass(idx) => {
+                    if pos < len {
+                        let cls = &self.full_classes[idx];
+                        let b = text[pos];
+                        if !cls.unicode || b < 0x80 {
+                            if cls.matches_cp(b as u32) { pos += 1; pc += 1; false } else { true }
+                        } else if let Some(Ok((cp, clen))) = unicode::decode_fwd(text, pos) {
+                            if cls.matches_cp(cp) { pos += clen; pc += 1; false } else { true }
+                        } else { true }
+                    } else { true }
+                }
+                PcreInst::PerlClass { kind, unicode } => {
+                    match match_perl_class(text, pos, kind, unicode) {
+                        Some(clen) => { pos += clen; pc += 1; false }
+                        None => true,
+                    }
+                }
+                PcreInst::Anchor(kind) => { if check_anchor(text, pos, kind) { pc += 1; false } else { true } }
+                PcreInst::SaveStart => { sc.undo.push(UndoEntry::MatchStart { prev: match_start }); match_start = pos; pc += 1; false }
+                PcreInst::SaveCap { slot } => { sc.undo.push(UndoEntry::Cap { slot, prev: sc.caps[slot] }); sc.caps[slot] = pos as isize; pc += 1; false }
+                PcreInst::Backref { group, icase, unicode } => {
+                    let s = sc.caps[group * 2]; let e = sc.caps[group * 2 + 1];
+                    if s < 0 || e < s { true } else {
+                        let cs = s as usize; let ce = e as usize; let cap_slice = &text[cs..ce];
+                        if !icase {
+                            let clen = ce - cs;
+                            if pos + clen <= len && &text[pos..pos + clen] == cap_slice { pos += clen; pc += 1; false } else { true }
+                        } else if !unicode {
+                            let clen = ce - cs;
+                            if pos + clen <= len && eq_icase_ascii_both(&text[pos..pos + clen], cap_slice) { pos += clen; pc += 1; false } else { true }
+                        } else {
+                            match match_backref_icase_unicode(text, pos, cap_slice) {
+                                Some(np) => { pos = np; pc += 1; false }
+                                None => true,
+                            }
+                        }
+                    }
+                }
+                PcreInst::Jump(target) => { pc = target; false }
+                PcreInst::Split { first, second } => { sc.bt.push(BtFrame::Branch { pc: second, pos, undo_len: sc.undo.len() }); pc = first; false }
+                PcreInst::MarkAtomic => { sc.atomic_marks.push(sc.bt.len()); pc += 1; false }
+                PcreInst::CommitAtomic => { if let Some(mark) = sc.atomic_marks.pop() { sc.bt.truncate(mark); } pc += 1; false }
+                PcreInst::GuardEnter { slot } => { sc.undo.push(UndoEntry::Guard { slot, prev: sc.guards[slot] }); sc.guards[slot] = pos as isize; pc += 1; false }
+                PcreInst::GuardCheck { slot, exit_pc } => { if sc.guards[slot] == pos as isize { pc = exit_pc; } else { pc += 1; } false }
+                PcreInst::RepeatAsciiClass { class_idx, min, max, greedy, possessive } => {
+                    let bc = &self.ascii_classes[class_idx];
+                    let mut p = pos; let mut cnt = 0usize;
+                    while cnt < min && p < len && bc.contains(text[p]) { p += 1; cnt += 1; }
+                    if cnt < min { true } else if greedy {
+                        let min_pos = p;
+                        while cnt < max && p < len && bc.contains(text[p]) { p += 1; cnt += 1; }
+                        if !possessive && p > min_pos {
+                            sc.bt.push(BtFrame::StepBack { pc: pc + 1, cur_pos: p, min_pos, unicode: false, undo_len: sc.undo.len() });
+                        }
+                        pos = p; pc += 1; false
+                    } else {
+                        let rem = max.saturating_sub(cnt);
+                        if rem > 0 { sc.bt.push(BtFrame::StepFwdAscii { pc: pc + 1, class_idx, cur_pos: p, rem, undo_len: sc.undo.len() }); }
+                        pos = p; pc += 1; false
+                    }
+                }
+                PcreInst::RepeatUniWord { min, max, greedy, possessive } => {
+                    let mut p = pos; let mut cnt = 0usize;
+                    while cnt < min && p < len {
+                        let b = text[p];
+                        if b < 0x80 { if !is_word_byte(b) { break; } p += 1; cnt += 1; }
+                        else if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, p) { if !unicode::is_word_cp(cp) { break; } p += cl; cnt += 1; }
+                        else { break; }
+                    }
+                    if cnt < min { true } else if greedy {
+                        let min_pos = p;
+                        while cnt < max && p < len {
+                            let b = text[p];
+                            if b < 0x80 { if !is_word_byte(b) { break; } p += 1; cnt += 1; }
+                            else if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, p) { if !unicode::is_word_cp(cp) { break; } p += cl; cnt += 1; }
+                            else { break; }
+                        }
+                        if !possessive && p > min_pos {
+                            sc.bt.push(BtFrame::StepBack { pc: pc + 1, cur_pos: p, min_pos, unicode: true, undo_len: sc.undo.len() });
+                        }
+                        pos = p; pc += 1; false
+                    } else {
+                        let rem = max.saturating_sub(cnt);
+                        if rem > 0 { sc.bt.push(BtFrame::StepFwdUniWord { pc: pc + 1, cur_pos: p, rem, undo_len: sc.undo.len() }); }
+                        pos = p; pc += 1; false
+                    }
+                }
+                PcreInst::RepeatUniSpace { min, max, greedy, possessive } => {
+                    let mut p = pos; let mut cnt = 0usize;
+                    while cnt < min && p < len {
+                        let b = text[p];
+                        if b < 0x80 { if !is_ascii_space(b) { break; } p += 1; cnt += 1; }
+                        else if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, p) { if !unicode::is_space_cp(cp) { break; } p += cl; cnt += 1; }
+                        else { break; }
+                    }
+                    if cnt < min { true } else if greedy {
+                        let min_pos = p;
+                        while cnt < max && p < len {
+                            let b = text[p];
+                            if b < 0x80 { if !is_ascii_space(b) { break; } p += 1; cnt += 1; }
+                            else if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, p) { if !unicode::is_space_cp(cp) { break; } p += cl; cnt += 1; }
+                            else { break; }
+                        }
+                        if !possessive && p > min_pos {
+                            sc.bt.push(BtFrame::StepBack { pc: pc + 1, cur_pos: p, min_pos, unicode: true, undo_len: sc.undo.len() });
+                        }
+                        pos = p; pc += 1; false
+                    } else {
+                        let rem = max.saturating_sub(cnt);
+                        if rem > 0 { sc.bt.push(BtFrame::StepFwdUniSpace { pc: pc + 1, cur_pos: p, rem, undo_len: sc.undo.len() }); }
+                        pos = p; pc += 1; false
+                    }
+                }
+                PcreInst::RepeatUniDigit { min, max, greedy, possessive } => {
+                    let mut p = pos; let mut cnt = 0usize;
+                    while cnt < min && p < len {
+                        let b = text[p];
+                        if b < 0x80 { if b < b'0' || b > b'9' { break; } p += 1; cnt += 1; }
+                        else if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, p) { if !unicode::is_decimal_cp(cp) { break; } p += cl; cnt += 1; }
+                        else { break; }
+                    }
+                    if cnt < min { true } else if greedy {
+                        let min_pos = p;
+                        while cnt < max && p < len {
+                            let b = text[p];
+                            if b < 0x80 { if b < b'0' || b > b'9' { break; } p += 1; cnt += 1; }
+                            else if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, p) { if !unicode::is_decimal_cp(cp) { break; } p += cl; cnt += 1; }
+                            else { break; }
+                        }
+                        if !possessive && p > min_pos {
+                            sc.bt.push(BtFrame::StepBack { pc: pc + 1, cur_pos: p, min_pos, unicode: true, undo_len: sc.undo.len() });
+                        }
+                        pos = p; pc += 1; false
+                    } else {
+                        let rem = max.saturating_sub(cnt);
+                        if rem > 0 { sc.bt.push(BtFrame::StepFwdUniDigit { pc: pc + 1, cur_pos: p, rem, undo_len: sc.undo.len() }); }
+                        pos = p; pc += 1; false
+                    }
+                }
+                PcreInst::RepeatAny { dotall, unicode, min, max, greedy, possessive } => {
+                    let mut p = pos; let mut cnt = 0usize;
+                    while cnt < min && p < len {
+                        let b = text[p];
+                        if !dotall && b == b'\n' { break; }
+                        p = if !unicode || b < 0x80 { p + 1 } else { next_char_pos(text, p, true) };
+                        cnt += 1;
+                    }
+                    if cnt < min { true } else if greedy {
+                        let min_pos = p;
+                        while cnt < max && p < len {
+                            let b = text[p];
+                            if !dotall && b == b'\n' { break; }
+                            p = if !unicode || b < 0x80 { p + 1 } else { next_char_pos(text, p, true) };
+                            cnt += 1;
+                        }
+                        if !possessive && p > min_pos {
+                            sc.bt.push(BtFrame::StepBack { pc: pc + 1, cur_pos: p, min_pos, unicode, undo_len: sc.undo.len() });
+                        }
+                        pos = p; pc += 1; false
+                    } else {
+                        let rem = max.saturating_sub(cnt);
+                        if rem > 0 { sc.bt.push(BtFrame::StepFwdAny { pc: pc + 1, dotall, unicode, cur_pos: p, rem, undo_len: sc.undo.len() }); }
+                        pos = p; pc += 1; false
+                    }
+                }
+                PcreInst::LookaheadLit { off, len: llen, icase, positive } => {
+                    let matched = if pos + llen <= len {
+                        let lit = &self.lit_pool[off..off + llen];
+                        if !icase { &text[pos..pos + llen] == lit } else { eq_icase_ascii(&text[pos..pos + llen], lit) }
+                    } else { false };
+                    if matched == positive { pc += 1; false } else { true }
+                }
+                PcreInst::LookbehindLit { off, len: llen, icase, positive } => {
+                    let matched = if pos >= llen {
+                        let lit = &self.lit_pool[off..off + llen];
+                        if !icase { &text[pos - llen..pos] == lit } else { eq_icase_ascii(&text[pos - llen..pos], lit) }
+                    } else { false };
+                    if matched == positive { pc += 1; false } else { true }
+                }
+                PcreInst::Lookahead { sub_pc, positive } => {
+                    match self.exec_sub(text, sub_pc, pos, None, &sc.caps) {
+                        Some(new_caps) => {
+                            if positive {
+                                let n = self.num_caps * 2; let mut k = 0usize;
+                                while k < n {
+                                    if new_caps[k] != sc.caps[k] {
+                                        sc.undo.push(UndoEntry::Cap { slot: k, prev: sc.caps[k] });
+                                        sc.caps[k] = new_caps[k];
+                                    }
+                                    k += 1;
+                                }
+                                pc += 1; false
+                            } else { true }
+                        }
+                        None => if !positive { pc += 1; false } else { true },
+                    }
+                }
+                PcreInst::Lookbehind { sub_pc, positive, min_bytes, max_bytes } => {
+                    let mut found_caps: Option<Vec<isize>> = None;
+                    if pos >= min_bytes {
+                        let lo_start = pos.saturating_sub(max_bytes);
+                        let hi_start = pos - min_bytes;
+                        let mut cand = hi_start;
+                        loop {
+                            let valid_b = !self.unicode || cand == 0 || cand == len || (text[cand] & 0xC0) != 0x80;
+                            if valid_b {
+                                if let Some(nc) = self.exec_sub(text, sub_pc, cand, Some(pos), &sc.caps) {
+                                    found_caps = Some(nc); break;
+                                }
+                            }
+                            if cand == lo_start { break; }
+                            cand -= 1;
+                        }
+                    }
+                    match found_caps {
+                        Some(new_caps) => {
+                            if positive {
+                                let n = self.num_caps * 2; let mut k = 0usize;
+                                while k < n {
+                                    if new_caps[k] != sc.caps[k] {
+                                        sc.undo.push(UndoEntry::Cap { slot: k, prev: sc.caps[k] });
+                                        sc.caps[k] = new_caps[k];
+                                    }
+                                    k += 1;
+                                }
+                                pc += 1; false
+                            } else { true }
+                        }
+                        None => if !positive { pc += 1; false } else { true },
+                    }
+                }
+            };
+            if failed {
+                let mut resumed = false;
+                while let Some(frame) = sc.bt.pop() {
+                    match frame {
+                        BtFrame::Branch { pc: bpc, pos: bpos, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start); pc = bpc; pos = bpos; resumed = true; break;
+                        }
+                        BtFrame::StepBack { pc: bpc, cur_pos, min_pos, unicode, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            let prev_pos = prev_char_pos(text, cur_pos, unicode);
+                            if prev_pos > min_pos {
+                                sc.bt.push(BtFrame::StepBack { pc: bpc, cur_pos: prev_pos, min_pos, unicode, undo_len });
+                            }
+                            pc = bpc; pos = prev_pos; resumed = true; break;
+                        }
+                        BtFrame::StepFwdAscii { pc: bpc, class_idx, cur_pos, rem, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            if cur_pos < len && self.ascii_classes[class_idx].contains(text[cur_pos]) {
+                                let np = cur_pos + 1;
+                                if rem > 1 { sc.bt.push(BtFrame::StepFwdAscii { pc: bpc, class_idx, cur_pos: np, rem: rem - 1, undo_len }); }
+                                pc = bpc; pos = np; resumed = true; break;
+                            }
+                        }
+                        BtFrame::StepFwdUniWord { pc: bpc, cur_pos, rem, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            if let Some(clen) = match_perl_class(text, cur_pos, PerlKind::Word, true) {
+                                let np = cur_pos + clen;
+                                if rem > 1 { sc.bt.push(BtFrame::StepFwdUniWord { pc: bpc, cur_pos: np, rem: rem - 1, undo_len }); }
+                                pc = bpc; pos = np; resumed = true; break;
+                            }
+                        }
+                        BtFrame::StepFwdUniSpace { pc: bpc, cur_pos, rem, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            if let Some(clen) = match_perl_class(text, cur_pos, PerlKind::Space, true) {
+                                let np = cur_pos + clen;
+                                if rem > 1 { sc.bt.push(BtFrame::StepFwdUniSpace { pc: bpc, cur_pos: np, rem: rem - 1, undo_len }); }
+                                pc = bpc; pos = np; resumed = true; break;
+                            }
+                        }
+                        BtFrame::StepFwdUniDigit { pc: bpc, cur_pos, rem, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            if let Some(clen) = match_perl_class(text, cur_pos, PerlKind::Digit, true) {
+                                let np = cur_pos + clen;
+                                if rem > 1 { sc.bt.push(BtFrame::StepFwdUniDigit { pc: bpc, cur_pos: np, rem: rem - 1, undo_len }); }
+                                pc = bpc; pos = np; resumed = true; break;
+                            }
+                        }
+                        BtFrame::StepFwdAny { pc: bpc, dotall, unicode, cur_pos, rem, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            if cur_pos < len && (dotall || text[cur_pos] != b'\n') {
+                                let np = next_char_pos(text, cur_pos, unicode);
+                                if rem > 1 { sc.bt.push(BtFrame::StepFwdAny { pc: bpc, dotall, unicode, cur_pos: np, rem: rem - 1, undo_len }); }
+                                pc = bpc; pos = np; resumed = true; break;
+                            }
+                        }
+                    }
+                }
+                if !resumed { return None; }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Runtime Helpers
+// ============================================================================
+
+#[inline]
+fn next_char_pos(text: &[u8], pos: usize, unicode: bool) -> usize {
+    if pos >= text.len() { return pos + 1; }
+    if !unicode || text[pos] < 0x80 { return pos + 1; }
+    match unicode::decode_fwd(text, pos) { Some(Ok((_, clen))) => pos + clen, _ => pos + 1 }
+}
+
+#[inline]
+fn prev_char_pos(text: &[u8], pos: usize, unicode: bool) -> usize {
+    if pos == 0 { return 0; }
+    if !unicode || text[pos - 1] < 0x80 { return pos - 1; }
+    let mut p = pos - 1;
+    while p > 0 && (text[p] & 0xC0) == 0x80 { p -= 1; }
+    p
+}
+
+#[inline]
+fn eq_icase_ascii(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let mut i = 0usize; let n = needle_lower.len();
+    while i < n { if ascii_lower(hay[i]) != needle_lower[i] { return false; } i += 1; }
+    true
+}
+
+#[inline]
+fn eq_icase_ascii_both(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0usize; let n = a.len();
+    while i < n { if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; } i += 1; }
+    true
+}
+
+#[inline]
+fn cp_eq_icase(a: u32, b: u32) -> bool {
+    if a == b { return true; }
+    let mut orbit = [0u32; 4];
+    let n = unicode::fold_orbit(a, &mut orbit);
+    let mut k = 0usize;
+    while k < n { if orbit[k] == b { return true; } k += 1; }
+    false
+}
+
+fn match_backref_icase_unicode(text: &[u8], start_pos: usize, cap_slice: &[u8]) -> Option<usize> {
+    let mut tp = start_pos; let mut ci = 0usize;
+    let tlen = text.len(); let clen = cap_slice.len();
+    while ci < clen {
+        if tp >= tlen { return None; }
+        let cb = cap_slice[ci]; let tb = text[tp];
+        if cb < 0x80 && tb < 0x80 {
+            if ascii_lower(cb) != ascii_lower(tb) { return None; }
+            ci += 1; tp += 1;
+        } else {
+            let (c_cp, c_l) = match unicode::decode_fwd(cap_slice, ci) { Some(Ok(v)) => v, _ => return None };
+            let (t_cp, t_l) = match unicode::decode_fwd(text, tp) { Some(Ok(v)) => v, _ => return None };
+            if !cp_eq_icase(c_cp, t_cp) { return None; }
+            ci += c_l; tp += t_l;
+        }
+    }
+    Some(tp)
+}
+
+#[inline]
+fn match_perl_class(text: &[u8], pos: usize, kind: PerlKind, unicode: bool) -> Option<usize> {
+    if pos >= text.len() { return None; }
+    let b = text[pos];
+    if kind == PerlKind::LineBreak {
+        if b == b'\r' { return Some(if pos + 1 < text.len() && text[pos + 1] == b'\n' { 2 } else { 1 }); }
+        if b == b'\n' || b == 0x0b || b == 0x0c { return Some(1); }
+        if unicode && b >= 0x80 {
+            if let Some(Ok((cp, cl))) = unicode::decode_fwd(text, pos) { if is_uni_vspace(cp) { return Some(cl); } }
+        }
+        return None;
+    }
+    if !unicode || b < 0x80 {
+        let ok = match kind {
+            PerlKind::Word => is_word_byte(b),
+            PerlKind::NotWord => !is_word_byte(b),
+            PerlKind::Digit => b >= b'0' && b <= b'9',
+            PerlKind::NotDigit => !(b >= b'0' && b <= b'9'),
+            PerlKind::Space => is_ascii_space(b),
+            PerlKind::NotSpace => !is_ascii_space(b),
+            PerlKind::HSpace => b == b' ' || b == b'\t',
+            PerlKind::NotHSpace => b != b' ' && b != b'\t',
+            PerlKind::VSpace => b == b'\n' || b == 0x0b || b == 0x0c || b == b'\r',
+            PerlKind::NotVSpace => b != b'\n' && b != 0x0b && b != 0x0c && b != b'\r',
+            PerlKind::LineBreak => false,
+        };
+        if ok { Some(1) } else { None }
+    } else {
+        let (cp, cl) = match unicode::decode_fwd(text, pos) { Some(Ok(v)) => v, _ => return None };
+        let ok = match kind {
+            PerlKind::Word => unicode::is_word_cp(cp),
+            PerlKind::NotWord => !unicode::is_word_cp(cp),
+            PerlKind::Digit => unicode::is_decimal_cp(cp),
+            PerlKind::NotDigit => !unicode::is_decimal_cp(cp),
+            PerlKind::Space => unicode::is_space_cp(cp),
+            PerlKind::NotSpace => !unicode::is_space_cp(cp),
+            PerlKind::HSpace => is_uni_hspace(cp),
+            PerlKind::NotHSpace => !is_uni_hspace(cp),
+            PerlKind::VSpace => is_uni_vspace(cp),
+            PerlKind::NotVSpace => !is_uni_vspace(cp),
+            PerlKind::LineBreak => false,
+        };
+        if ok { Some(cl) } else { None }
+    }
+}
+
+#[inline]
+fn check_anchor(text: &[u8], pos: usize, kind: AnchorKind) -> bool {
+    let len = text.len();
+    match kind {
+        AnchorKind::TextStart => pos == 0,
+        AnchorKind::TextEnd => pos == len,
+        AnchorKind::TextEndBeforeNl => pos == len || (pos + 1 == len && text[pos] == b'\n'),
+        AnchorKind::LineStart => pos == 0 || text[pos - 1] == b'\n',
+        AnchorKind::LineEnd => pos == len || text[pos] == b'\n',
+        AnchorKind::WordBoundary { unicode } => {
+            if unicode { unicode::is_word_boundary_unicode(text, pos) }
+            else { (pos > 0 && is_word_byte(text[pos - 1])) != (pos < len && is_word_byte(text[pos])) }
+        }
+        AnchorKind::NotWordBoundary { unicode } => {
+            if unicode { unicode::is_word_boundary_unicode_negate(text, pos) }
+            else { (pos > 0 && is_word_byte(text[pos - 1])) == (pos < len && is_word_byte(text[pos])) }
+        }
+        AnchorKind::NotPrevWord { unicode } => {
+            if pos == 0 { true }
+            else if !unicode || text[pos - 1] < 0x80 { !is_word_byte(text[pos - 1]) }
+            else { match unicode::decode_rev(text, pos) { Some(Ok((cp, _))) => !unicode::is_word_cp(cp), _ => true } }
+        }
+        AnchorKind::NotNextWord { unicode } => {
+            if pos >= len { true }
+            else if !unicode || text[pos] < 0x80 { !is_word_byte(text[pos]) }
+            else { match unicode::decode_fwd(text, pos) { Some(Ok((cp, _))) => !unicode::is_word_cp(cp), _ => true } }
+        }
+    }
+}

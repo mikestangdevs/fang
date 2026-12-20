@@ -1805,6 +1805,7 @@ pub struct Matcher {
     pub dfa: Option<DfaCompiled>,
     pub class_run: Option<ClassRunMatcher>,
     pub uni_run: Option<UniClassRun>,
+    pub pcre2: Option<crate::pcre2::Pcre2Program>,
 }
 
 
@@ -1877,6 +1878,7 @@ impl Matcher {
                     dfa: None,
                     class_run: None,
                     uni_run: None,
+                    pcre2: None,
                 });
             } else {
                 let raw: Vec<Vec<u8>> = patterns.iter().map(|s| s.as_bytes().to_vec()).collect();
@@ -1896,6 +1898,7 @@ impl Matcher {
                     dfa: None,
                     class_run: None,
                     uni_run: None,
+                    pcre2: None,
                 });
             }
         }
@@ -1918,6 +1921,7 @@ impl Matcher {
                 dfa: None,
                 class_run: None,
                 uni_run: Some(ur),
+                pcre2: None,
             });
         }
 
@@ -2134,6 +2138,31 @@ impl Matcher {
             dfa,
             class_run,
             uni_run: UniClassRun::try_build(patterns, opts),
+            pcre2: None,
+        })
+    }
+
+    pub fn compile_pcre2(patterns: &[String], opts: &RegexOptions) -> Result<Self, String> {
+        let mut p = crate::pcre2::Pcre2Program::compile(patterns, opts)?;
+        let prefilter = std::mem::replace(&mut p.prefilter, Prefilter::None);
+        let num_caps = p.num_caps;
+        let cap_names = p.cap_names.clone();
+        Ok(Matcher {
+            prefilter,
+            prog: Vec::new(),
+            prog_cap: Vec::new(),
+            num_caps,
+            cap_names,
+            multiline: opts.multiline,
+            is_exact_literal: false,
+            is_multi_literal: false,
+            prefix_literal: false,
+            prefix_anchored_start: false,
+            prefix_lead_wb: false,
+            dfa: None,
+            class_run: None,
+            uni_run: None,
+            pcre2: Some(p),
         })
     }
 
@@ -2157,6 +2186,9 @@ impl Matcher {
 
     #[inline]
     pub fn nfa_match_line(&self, line: &[u8], scratch: &mut NfaScratch) -> bool {
+        if let Some(ref p) = self.pcre2 {
+            return p.is_match(line, &mut scratch.pcre2);
+        }
         if let Some(ref dfa) = self.dfa {
             if !dfa.lead_wb && !dfa.trail_wb {
                 return if dfa.start_anchored {
@@ -2171,6 +2203,9 @@ impl Matcher {
 
     #[inline]
     pub fn nfa_match_at_start(&self, text: &[u8], scratch: &mut NfaScratch) -> bool {
+        if let Some(ref p) = self.pcre2 {
+            return p.is_match_at(text, 0, &mut scratch.pcre2);
+        }
         if let Some(ref ur) = self.uni_run {
             return ur.match_at(text, 0).is_some();
         }
@@ -2320,6 +2355,10 @@ impl Matcher {
             _ => {}
         }
 
+        if let Some(ref p) = self.pcre2 {
+            p.find_all_in_line(line, &mut scratch.pcre2, out);
+            return;
+        }
         let len = line.len();
         let mut pos = 0usize;
         while pos <= len {
@@ -2338,11 +2377,14 @@ impl Matcher {
     }
 
     pub fn find_captures_from(&self, text: &[u8], start_at: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        if let Some(ref p) = self.pcre2 {
+            return p.find_captures_from(text, start_at);
+        }
         if let Some(ref ur) = self.uni_run {
             let (ms, me) = ur.find_from(text, start_at)?;
             return Some(vec![Some((ms, me))]);
         }
-        if self.is_exact_literal {
+        if self.is_exact_literal && self.num_caps <= 1 {
             if let Prefilter::ExactLiteral(ref s) = self.prefilter {
                 let rel = s.find(&text[start_at..])?;
                 let st = start_at + rel;
@@ -2454,6 +2496,7 @@ pub struct NfaScratch {
     starts_next: Vec<usize>,
     pub dfa_unanchored: DfaTable,
     pub dfa_anchored: DfaTable,
+    pub pcre2: crate::pcre2::Pcre2Scratch,
     /// Set when a NUL byte was seen in data read while searching the current file.
     pub saw_nul: bool,
     /// When capturing a single file's output in memory, never flush to stdout.
@@ -2492,6 +2535,7 @@ impl NfaScratch {
             starts_next: vec![0usize; cap],
             dfa_unanchored: DfaTable::new(),
             dfa_anchored: DfaTable::new(),
+            pcre2: crate::pcre2::Pcre2Scratch::new(),
             saw_nul: false,
             capture_no_flush: false,
             stop_on_nul: false,

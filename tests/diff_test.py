@@ -1453,6 +1453,129 @@ def main():
                 uni_case(_fl + ["-e", _p, "uni.txt"])
         print(f"unicode parity cases: {uni_added} ({uni_failed} failed)")
 
+        # =====================================================================
+        # PCRE2 (-P / --pcre2 / --engine=auto) differential parity suite
+        # =====================================================================
+        pcre_dir = tempfile.mkdtemp(prefix="fang_pcre2_")
+        extra_tmp.append(pcre_dir)
+        pcre_corpus = (
+            "Holmes was here and Holmes is not here\n"
+            "Mr. Holmes met Mrs. Holmes and Sherlock Holmes\n"
+            "the the cat sat on on the mat\n"
+            "foo=foo bar=baz abc-abc abc-def x:x x:y abba abab\n"
+            "aaab aab ab b aaaab\n"
+            "abf cdef xf\n"
+            "<a><b><c>\n"
+            "[a+b]*(c) 123 abc 456 DEF\n"
+            "a\tb  c\n"
+            "hello world\n"
+            "café café CAFÉ 123 ٤٥٦\n"
+            "CONFIG_FOO_BAR EXPORT_SYMBOL(my_func) PM_RESUME PM_RESUME_LATE _PM_RESUME\n"
+            "x == x y == z foo == foo\n"
+            "error: disk full\n"
+            "warn: low mem\n"
+            "info: ok\n"
+        ).encode("utf-8")
+        with open(os.path.join(pcre_dir, "p.txt"), "wb") as _fh:
+            _fh.write(pcre_corpus)
+        with open(os.path.join(pcre_dir, "multi.txt"), "wb") as _fh:
+            _fh.write(b"foo\nbar\nfoo\nbaz\nalpha\nbeta\n")
+        with open(os.path.join(pcre_dir, "pats.txt"), "wb") as _fh:
+            _fh.write(b"Holmes(?= was)\n(?<=Mr\\. )Holmes\n")
+        pcre_added = 0
+        pcre_failed = 0
+        def pcre_case(args):
+            nonlocal pcre_added, pcre_failed, passed, failed
+            ok, rc1, rc2, o1, o2 = run_both(args, cwd=pcre_dir)
+            pcre_added += 1
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                pcre_failed += 1
+                print(f"FAIL [pcre2 {' '.join(args)}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}"[:500])
+                print(f"  FANG: {o2!r}"[:500])
+
+        _pcre_tests = [
+            # Lookaheads & lookbehinds
+            ["-P", "Holmes(?= was)", "p.txt"],
+            ["-P", "Holmes(?! was)", "p.txt"],
+            ["-P", r"(?<=Mr\. )Holmes", "p.txt"],
+            ["-P", r"(?<!Mr\. )Holmes", "p.txt"],
+            ["-P", "(?<=ab|cde)f", "p.txt"],
+            ["-P", "(?<=a{1,3})b", "p.txt"],
+            ["-P", "-o", r"(?<=CONFIG_)[A-Z0-9_]+", "p.txt"],
+            ["-P", "-o", r"(?<=EXPORT_SYMBOL\()\w+", "p.txt"],
+            ["-P", "PM_RESUME(?!_)", "p.txt"],
+            ["-P", "(?<!_)PM_RESUME", "p.txt"],
+            ["-P", "(error|warn)(?=:)", "p.txt"],
+            # Backreferences (numbered, relative, named, icase, unmatched)
+            ["-P", r"\b(\w+)\s+\1\b", "p.txt"],
+            ["-P", "-o", r"\b(\w+)\s+\1\b", "p.txt"],
+            ["-P", "-i", r"\b(\w+)\s+\1\b", "p.txt"],
+            ["-P", r"(\w+)\s*==\s*\1", "p.txt"],
+            ["-P", r"(?<w>\w+)=\k<w>", "p.txt"],
+            ["-P", r"(?P<w>\w+)-(?P=w)", "p.txt"],
+            ["-P", r"(?'w'\w+):\g{w}", "p.txt"],
+            ["-P", r"(a)(b)\g{-1}\g{-2}", "p.txt"],
+            ["-P", r"(a)?\1", "p.txt"],
+            # Atomic groups & possessive quantifiers
+            ["-P", r"(?>a+)b", "p.txt"],
+            ["-P", r"(?>a+)ab", "p.txt"],
+            ["-P", r"a++b", "p.txt"],
+            ["-P", r"a++ab", "p.txt"],
+            ["-P", r"a{1,3}+ab", "p.txt"],
+            # Lazy & (?U) ungreedy
+            ["-P", "-o", r"<.*?>", "p.txt"],
+            ["-P", "-o", r"(?U)<.*>", "p.txt"],
+            # \K reset match start
+            ["-P", "-o", r"Sherlock\K Holmes", "p.txt"],
+            ["-P", "--column", r"Sherlock\K Holmes", "p.txt"],
+            ["-P", "-b", "-o", r"Sherlock\K Holmes", "p.txt"],
+            ["-P", "-r", "WATSON", r"Sherlock\K Holmes", "p.txt"],
+            ["-P", "-o", r"EXPORT_SYMBOL\(\K\w+", "p.txt"],
+            # \Q..\E, POSIX, \h, (?x), (?#...)
+            ["-P", r"\Q[a+b]*(c)\E", "p.txt"],
+            ["-P", "-o", r"[[:alpha:]]+", "p.txt"],
+            ["-P", "-o", r"\h+", "p.txt"],
+            ["-P", "-o", "(?x) hello # comment\n (?=\\ world)", "p.txt"],
+            ["-P", "Holmes(?#comment)(?= was)", "p.txt"],
+            # Flags: -i, -S, -w, -x, -v, -c, --count-matches, -e, -f, -r, -U
+            ["-P", "-i", r"(?<=sherlock )holmes", "p.txt"],
+            ["-P", "-S", r"(?<=sherlock )holmes", "p.txt"],
+            ["-P", "-w", "-o", r"Holmes(?= )", "p.txt"],
+            ["-P", "-x", "hello world", "p.txt"],
+            ["-P", "-v", "Holmes(?= was)", "p.txt"],
+            ["-P", "-c", "Holmes(?! was)", "p.txt"],
+            ["-P", "--count-matches", r"\b(\w+)\s+\1\b", "p.txt"],
+            ["-P", "-e", "Holmes(?= was)", "-e", r"(?<=Mr\. )Holmes", "p.txt"],
+            ["-P", "-f", "pats.txt", "p.txt"],
+            ["-P", "-r", "$second-$first", r"(?<first>hello) (?<second>world)", "p.txt"],
+            ["-P", "-U", r"foo\n(?=bar)", "multi.txt"],
+            ["-P", "-U", r"foo\n(?!bar)", "multi.txt"],
+            # Engine selection flags
+            ["--engine=auto", "Holmes(?= was)", "p.txt"],
+            ["--engine=pcre2", "Holmes(?= was)", "p.txt"],
+            ["--auto-hybrid-regex", r"\b(\w+)\s+\1\b", "p.txt"],
+            ["--pcre2", "--no-pcre2", "Holmes", "p.txt"],
+            ["--engine=default", "Holmes", "p.txt"],
+            # Unicode + -P & --no-pcre2-unicode
+            ["-P", "-o", r"\w+(?= café)", "p.txt"],
+            ["-P", "-o", r"\d+", "p.txt"],
+            ["-P", "--no-pcre2-unicode", "-o", r"\w+", "p.txt"],
+            ["-P", "--no-pcre2-unicode", "-o", r"\d+", "p.txt"],
+            # Invalid PCRE2 syntax -> exit code 2
+            ["-P", "(unclosed", "p.txt"],
+            ["-P", "(?<=a+)b", "p.txt"],
+            ["-P", r"\9", "p.txt"],
+            ["-P", r"\k<nope>", "p.txt"],
+            ["-P", "a{5,2}", "p.txt"],
+        ]
+        for _args in _pcre_tests:
+            pcre_case(_args)
+        print(f"pcre2 parity cases: {pcre_added} ({pcre_failed} failed)")
+
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)
     finally:
