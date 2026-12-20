@@ -2520,6 +2520,8 @@ pub struct NfaScratch {
     pub zip_mem_pos: usize,
     /// -z: the current search input is decompressed data.
     pub zip_active: bool,
+    /// --json: binary_offset to report in the "end" event (quit-mode binary files).
+    pub json_binary_offset: Option<usize>,
 }
 
 impl NfaScratch {
@@ -2548,6 +2550,7 @@ impl NfaScratch {
             zip_mem_len: 0,
             zip_mem_pos: 0,
             zip_active: false,
+            json_binary_offset: None,
         }
     }
 

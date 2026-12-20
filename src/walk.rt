@@ -128,6 +128,23 @@ impl RunStats {
             zip_error: AtomicBool::new(false),
         }
     }
+
+    fn merge_into(&self, dst: &RunStats) {
+        dst.files_searched.fetch_add(self.files_searched.load(Ordering::Relaxed), Ordering::Relaxed);
+        dst.files_with_match.fetch_add(self.files_with_match.load(Ordering::Relaxed), Ordering::Relaxed);
+        dst.matched_lines.fetch_add(self.matched_lines.load(Ordering::Relaxed), Ordering::Relaxed);
+        dst.total_matches.fetch_add(self.total_matches.load(Ordering::Relaxed), Ordering::Relaxed);
+        dst.bytes_searched.fetch_add(self.bytes_searched.load(Ordering::Relaxed), Ordering::Relaxed);
+        if self.printed_context_file.load(Ordering::Relaxed) {
+            dst.printed_context_file.store(true, Ordering::Relaxed);
+        }
+        if self.printed_heading_file.load(Ordering::Relaxed) {
+            dst.printed_heading_file.store(true, Ordering::Relaxed);
+        }
+        if self.zip_error.load(Ordering::Relaxed) {
+            dst.zip_error.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 const IGN_GIT: u8 = 1;
@@ -2644,7 +2661,7 @@ fn search_fd_general(
     }
 
     if emitted_header && cfg.out.json {
-        emit_json_end(&mut file_out, display_path, bytes_searched, matched_lines, total_matches);
+        emit_json_end(&mut file_out, display_path, bytes_searched, matched_lines, total_matches, scratch.json_binary_offset);
     }
 
     if !file_out.is_empty() {
@@ -4002,7 +4019,7 @@ fn search_fd_fast_json(
     stats.files_searched.fetch_add(1, Ordering::Relaxed);
     stats.bytes_searched.fetch_add(bytes_searched, Ordering::Relaxed);
     if emitted_begin {
-        emit_json_end_preescaped(out_buf, &path_json, bytes_searched, matched_lines, total_matches);
+        emit_json_end_preescaped(out_buf, &path_json, bytes_searched, matched_lines, total_matches, scratch.json_binary_offset);
         stats.files_with_match.fetch_add(1, Ordering::Relaxed);
         stats.matched_lines.fetch_add(matched_lines, Ordering::Relaxed);
         stats.total_matches.fetch_add(total_matches, Ordering::Relaxed);
@@ -4485,68 +4502,6 @@ fn explicit_mmap_cutoff(data: &[u8], cfg: &Config, scratch: &mut NfaScratch) -> 
                 k += 1;
             }
         }
-    }
-    return None;
-    #[allow(unreachable_code)]
-    // split into lines
-    let mut starts: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    let n = data.len();
-    while i < n {
-        starts.push(i);
-        i = line_end_of(data, i);
-    }
-    let nl = starts.len();
-    let before = cfg.before_context;
-    let after = cfg.after_context;
-    let mut emitted = vec![false; nl];
-    let mut after_left = 0usize;
-    let mut li = 0usize;
-    while li < nl {
-        let s = starts[li];
-        let e = line_end_of(data, s);
-        let mut line = &data[s..e];
-        if line.last() == Some(&b'\n') {
-            line = &line[..line.len() - 1];
-        }
-        let mut m = cfg.matcher.is_match_line(line, scratch);
-        if cfg.invert_match {
-            m = !m;
-        }
-        if m {
-            // before context
-            if before > 0 {
-                let bs = if li > before { li - before } else { 0 };
-                let mut b = bs;
-                while b < li {
-                    if !emitted[b] {
-                        let s2 = starts[b];
-                        let e2 = line_end_of(data, s2);
-                        if find_nul(&data[s2..e2]).is_some() {
-                            return Some(b + 1);
-                        }
-                        emitted[b] = true;
-                    }
-                    b += 1;
-                }
-            }
-            if !emitted[li] {
-                if find_nul(&data[s..e]).is_some() {
-                    return Some(li + 1);
-                }
-                emitted[li] = true;
-            }
-            after_left = after;
-        } else if after_left > 0 {
-            if !emitted[li] {
-                if find_nul(&data[s..e]).is_some() {
-                    return Some(li + 1);
-                }
-                emitted[li] = true;
-            }
-            after_left -= 1;
-        }
-        li += 1;
     }
     None
 }
@@ -5125,7 +5080,14 @@ fn search_binary_aware_raw(
             && can_use_fast_buffer_scan(cfg)
             && cfg.matcher.buffer_multi_prefilter().is_none();
         scratch.stop_on_nul = quit_stop;
-        let m = search_fd_walk(fd, display_path, &ccfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, short_read_is_eof);
+        let track_spec = cfg.out.json || cfg.stats;
+        let spec_stats = RunStats::new();
+        if track_spec {
+            spec_stats.printed_context_file.store(prev_ctx_file, Ordering::Relaxed);
+            spec_stats.printed_heading_file.store(prev_heading_file, Ordering::Relaxed);
+        }
+        let active_stats = if track_spec { &spec_stats } else { stats };
+        let m = search_fd_walk(fd, display_path, &ccfg, read_buf, out_buf, scratch, out_lock, active_stats, stop_early, short_read_is_eof);
         scratch.stop_on_nul = false;
         if quit_stop && scratch.saw_nul {
             let cached = if scratch.file_cache.is_empty() {
@@ -5183,6 +5145,9 @@ fn search_binary_aware_raw(
             }
         }
         if !scratch.saw_nul {
+            if track_spec {
+                spec_stats.merge_into(stats);
+            }
             if out_buf.len() >= OUT_FLUSH_THRESHOLD && !scratch.capture_no_flush {
                 let _g = out_lock.lock().unwrap();
                 write_all_stdout(out_buf);
@@ -5212,6 +5177,9 @@ fn search_binary_aware_raw(
             let data = read_all_pread(fd, 0);
             let fs = simulate_fills(&data, 1usize << 30, true, 0, 0, &cfg.matcher, scratch, false);
             if fs.found && fs.fill_start > 0 && !slice_has_match(&data[fs.fill_start..], cfg, scratch) {
+                if track_spec {
+                    spec_stats.merge_into(stats);
+                }
                 if m {
                     append_binary_message(out_buf, display_path, cfg, fs.nul_off, true);
                 }
@@ -5294,21 +5262,16 @@ fn handle_binary_file(
             // but still exits 0.
             stats.files_searched.fetch_add(1, Ordering::Relaxed);
             return true;
-            #[allow(unreachable_code)]
-            let m = if prefix.is_empty() { false } else { search_mem_has_match(prefix, cfg, scratch) };
-            if !m && !cfg.quiet {
-                out_buf.extend_from_slice(display_path);
-                out_buf.push(if cfg.out.null_sep { 0 } else { b'\n' });
-                return true;
-            }
-            return false;
         }
         if prefix.is_empty() {
             stats.files_searched.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let mut cap = Vec::new();
+        let prev_bo = scratch.json_binary_offset;
+        scratch.json_binary_offset = Some(fs.nul_off);
         let m = search_mem_capture(prefix, display_path, cfg, &mut cap, scratch, stats);
+        scratch.json_binary_offset = prev_bo;
         if m {
             out_buf.extend_from_slice(&cap);
             if !summary && !cfg.out.json && !cfg.quiet {

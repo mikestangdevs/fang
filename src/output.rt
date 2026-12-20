@@ -126,10 +126,16 @@ pub fn emit_json_end_preescaped(
     bytes_searched: usize,
     matched_lines: usize,
     matches: usize,
+    binary_offset: Option<usize>,
 ) {
     out.extend_from_slice(b"{\"type\":\"end\",\"data\":{\"path\":{\"text\":");
     out.extend_from_slice(path_json);
-    out.extend_from_slice(b"},\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":");
+    out.extend_from_slice(b"},\"binary_offset\":");
+    match binary_offset {
+        Some(off) => push_usize(out, off),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":");
     push_usize(out, if matched_lines > 0 { 1 } else { 0 });
     out.extend_from_slice(b",\"bytes_searched\":");
     push_usize(out, bytes_searched);
@@ -191,10 +197,16 @@ pub fn emit_json_end(
     bytes_searched: usize,
     matched_lines: usize,
     matches: usize,
+    binary_offset: Option<usize>,
 ) {
     out.extend_from_slice(b"{\"type\":\"end\",\"data\":{\"path\":{\"text\":");
     push_json_bytes(out, path);
-    out.extend_from_slice(b"},\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":");
+    out.extend_from_slice(b"},\"binary_offset\":");
+    match binary_offset {
+        Some(off) => push_usize(out, off),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":");
     push_usize(out, if matched_lines > 0 { 1 } else { 0 });
     out.extend_from_slice(b",\"bytes_searched\":");
     push_usize(out, bytes_searched);

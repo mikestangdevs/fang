@@ -1448,7 +1448,7 @@ def main():
         for _p in ["Holmes", "holmes"]:
             for _fl in [["-S"], ["-S", "-w"], ["-S", "-o"], ["-w"], ["-i", "-S"]]:
                 uni_case(_fl + ["-e", _p, "ascii.txt"])
-        for _p in [r"[^\x00-\x7F]+", r"[\x{0}-\x7f]", r"\x63af\xc3\xa9", r"caf\xc3\xa9", "(?P<Name>caf\w+)", "(?<nom>\w+)", r"\xc3\xa9", r"\xc3\x89", r"\w+", "\d+"]:
+        for _p in [r"[^\x00-\x7F]+", r"[\x{0}-\x7f]", r"\x63af\xc3\xa9", r"caf\xc3\xa9", r"(?P<Name>caf\w+)", r"(?<nom>\w+)", r"\xc3\xa9", r"\xc3\x89", r"\w+", r"\d+"]:
             for _fl in [["-S"], ["-S", "-o"], ["-S", "-c"], ["-S", "-w"], ["-S", "-n"]]:
                 uni_case(_fl + ["-e", _p, "uni.txt"])
         print(f"unicode parity cases: {uni_added} ({uni_failed} failed)")
@@ -1575,6 +1575,141 @@ def main():
         for _args in _pcre_tests:
             pcre_case(_args)
         print(f"pcre2 parity cases: {pcre_added} ({pcre_failed} failed)")
+
+        # =====================================================================
+        # Cross-feature interaction & edge-case parity suite (v0.2.0)
+        # =====================================================================
+        xf_dir = tempfile.mkdtemp(prefix="fang_xfeat_")
+        extra_tmp.append(xf_dir)
+        xf_added = 0
+        xf_failed = 0
+
+        def xf_case(args, cwd=xf_dir):
+            nonlocal xf_added, xf_failed, passed, failed
+            ok, rc1, rc2, o1, o2 = run_both(args, cwd=cwd)
+            xf_added += 1
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                xf_failed += 1
+                print(f"FAIL [xfeat {' '.join(args)}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}"[:500])
+                print(f"  FANG: {o2!r}"[:500])
+
+        def _norm_json(raw):
+            import json as _json
+            out = []
+            for _ln in raw.decode("utf-8", "replace").splitlines():
+                if not _ln.strip():
+                    continue
+                _o = _json.loads(_ln)
+                _t = _o.get("type")
+                if _t == "end":
+                    _o["data"]["stats"]["elapsed"] = "NORM"
+                    _o["data"]["stats"]["bytes_printed"] = "NORM"
+                elif _t == "summary":
+                    _o["data"]["elapsed_total"] = "NORM"
+                    _o["data"]["stats"]["elapsed"] = "NORM"
+                    _o["data"]["stats"]["bytes_printed"] = "NORM"
+                out.append(_o)
+            return out
+
+        def xf_json_case(args, cwd=xf_dir):
+            nonlocal xf_added, xf_failed, passed, failed
+            r1 = subprocess.run([RG] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            r2 = subprocess.run([FANG] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            j1, j2 = _norm_json(r1.stdout), _norm_json(r2.stdout)
+            xf_added += 1
+            if r1.returncode == r2.returncode and j1 == j2:
+                passed += 1
+            else:
+                failed += 1
+                xf_failed += 1
+                print(f"FAIL [xfeat-json {' '.join(args)}]: rg_rc={r1.returncode} fang_rc={r2.returncode}")
+                print(f"  RG  : {j1!r}"[:500])
+                print(f"  FANG: {j2!r}"[:500])
+
+        _u16_text = (
+            "Hello world café\n"
+            "Ωμέγα alpha BETA Café\n"
+            "PM_RESUME(foo) PM_RESUME_NO\n"
+            "dup dup word_match\n"
+            "lit01 lit05 lit12 lit16\n"
+        )
+        _le_bytes = b"\xff\xfe" + _u16_text.encode("utf-16-le")
+        _be_bytes = b"\xfe\xff" + _u16_text.encode("utf-16-be")
+        with open(os.path.join(xf_dir, "u16le.txt"), "wb") as _fh:
+            _fh.write(_le_bytes)
+        with open(os.path.join(xf_dir, "u16be.txt"), "wb") as _fh:
+            _fh.write(_be_bytes)
+        _lit16 = []
+        for _i in range(1, 17):
+            _lit16 += ["-e", f"lit{_i:02d}"]
+
+        # UTF-16 LE/BE + PCRE2 + Unicode + Fat Teddy + --json
+        for _uf in ["u16le.txt", "u16be.txt"]:
+            xf_case(["-P", r"PM_RESUME(?!_)", _uf])
+            xf_case(["-P", "-o", r"(?<=PM_RESUME\()\w+", _uf])
+            xf_case(["-P", "-n", r"\b(\w+)\s+\1\b", _uf])
+            xf_case(["-P", "-r", "[$1]", r"\b(\w+)\s+\1\b", _uf])
+            xf_case(["-i", "café", _uf])
+            xf_case(["-o", r"\b\w+\b", _uf])
+            xf_case(["-c"] + _lit16 + [_uf])
+            xf_json_case(["--json", "café", _uf])
+
+        # -z + UTF-16 LE/BE + binary + PCRE2 + Unicode + Fat Teddy
+        _z_tools = [
+            ("gz", ["gzip", "-c"]),
+            ("bz2", ["bzip2", "-c"]),
+            ("zst", ["zstd", "-q", "-c"]),
+            ("xz", ["xz", "-c"]),
+            ("br", ["brotli", "-c"]),
+        ]
+        _bin_data = b"needle_before\n" + b"a" * 70000 + b"\x00\nneedle_after\n"
+        for _ext, _cmd in _z_tools:
+            if shutil.which(_cmd[0]) is None:
+                continue
+            for _tag, _raw in [("le", _le_bytes), ("be", _be_bytes)]:
+                _zp = os.path.join(xf_dir, f"u16_{_tag}.{_ext}")
+                with open(_zp, "wb") as _fh:
+                    _fh.write(subprocess.run(_cmd, input=_raw, stdout=subprocess.PIPE, check=True).stdout)
+                xf_case(["-z", "-i", "CAFÉ", f"u16_{_tag}.{_ext}"])
+                xf_case(["-z", "-P", r"\b(\w+)\s+\1\b", f"u16_{_tag}.{_ext}"])
+                xf_case(["-z", "-c"] + _lit16 + [f"u16_{_tag}.{_ext}"])
+            _zb = os.path.join(xf_dir, f"bin.{_ext}")
+            with open(_zb, "wb") as _fh:
+                _fh.write(subprocess.run(_cmd, input=_bin_data, stdout=subprocess.PIPE, check=True).stdout)
+            for _flg in [[], ["-a"], ["--binary"], ["-c"], ["-l"]]:
+                xf_case(["-z"] + _flg + ["needle", f"bin.{_ext}"])
+
+        # --json binary_offset & summary stats parity
+        _bdir = os.path.join(xf_dir, "bdir")
+        os.makedirs(_bdir, exist_ok=True)
+        with open(os.path.join(_bdir, "b.dat"), "wb") as _fh:
+            _fh.write(_bin_data)
+        xf_json_case(["--json", "needle", "bdir/b.dat"])
+        xf_json_case(["--json", "needle", "bdir"])
+
+        # Invalid UTF-8 + every engine
+        _bad_p = os.path.join(xf_dir, "badutf8.txt")
+        with open(_bad_p, "wb") as _fh:
+            _fh.write(
+                b"valid caf\xc3\xa9 line\n"
+                b"bad \xff\xfe here lit01\n"
+                b"trunc2 \xc3 trunc3 \xe2\x82 trunc4 \xf0\x9f\x98 end\n"
+                b"overlong \xc0\xaf lit02\n"
+                b"dup dup \xff\x80 PM_RESUME(ok) PM_RESUME_NO\n"
+            )
+        xf_case(["-o", r"\b\w+\b", "badutf8.txt"])
+        xf_case(["-i", "CAFÉ", "badutf8.txt"])
+        xf_case(["-F", "lit01", "badutf8.txt"])
+        xf_case(_lit16 + ["badutf8.txt"])
+        xf_case(["-P", r"PM_RESUME(?!_)", "badutf8.txt"])
+        xf_case(["-P", r"\b(\w+)\s+\1\b", "badutf8.txt"])
+
+        print(f"cross-feature parity cases: {xf_added} ({xf_failed} failed)")
+
 
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)

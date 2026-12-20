@@ -771,6 +771,15 @@ pub fn decode_lz4(src: &[u8]) -> Decoded {
             }
             p += len;
             if block_checksum {
+                if p + 4 > src.len() {
+                    error = true;
+                    break;
+                }
+                let want = u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
+                if xxh32(blk, 0) != want {
+                    error = true;
+                    break;
+                }
                 p += 4;
             }
             if error {
