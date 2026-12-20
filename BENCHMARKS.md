@@ -1,19 +1,19 @@
 # Benchmarks
 
-fang 0.2.1 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
+fang 0.2.2 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
-![fang v0.2.1 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang v0.2.2 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-## fang v0.2.1 on torvalds/linux (2026-12-20)
+## fang v0.2.2 on torvalds/linux (2026-12-20)
 
-- **fang binary:** the code released as `v0.2.1`, with the zero-alloc strided `UniClassRun` and `SlimTeddy4` cost-model changes. Built from source on `main` before the release with `rattle-run -O3 --build-only`; the measured build reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only for the release. The `src/` in `v0.2.1` differs from the measured source only in that version string. The `v0.2.0` release binary (sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`) predates these changes.
+- **fang binary:** the code released as `v0.2.1`, with the zero-alloc strided `UniClassRun` and `SlimTeddy4` cost-model changes. Built from source on `main` before the release with `rattle-run -O3 --build-only`; the measured build reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only for the release. The `src/` in `v0.2.1` differs from the measured source only in that version string. The `src/` in `v0.2.2` differs from the measured source only in the version string and the `fstat(0)` stdin-detection fix (`bb82694`), which only applies when no path is given; every workload here passes an explicit path. The tables are labeled `fang v0.2.2`. The `v0.2.0` release binary (sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`) predates these changes.
 - **ripgrep 16.0.0 binary:** `5,220,648 bytes` (5.22 MB), static-pie Linux x86-64.
 - **Corpus:** shallow clone of torvalds/linux at `a7074f67f842`, 97,399 tracked files, 2.1 GB on disk. Each command runs inside the checkout with path `.`.
 - **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.
 - **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median.
 - **Raw output:** [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-main-perf/`](bench/results/hyperfine-json-main-perf/). The earlier `v0.2.0` release-binary sweep is kept in [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/) and [`bench/results/2026-12-20-v0.2.0-release-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-release-hyperfine.txt). Chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
 
-| Workload | rg 16.0.0 | fang v0.2.1 | vs rg |
+| Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
 |---|---:|---:|---:|
 | `PM_RESUME` | 158.84 ms | 107.44 ms | **1.48x** |
 | `-n PM_RESUME` | 153.10 ms | 102.63 ms | **1.49x** |
@@ -34,7 +34,7 @@ fang is faster on 12 of the 12 workloads. In the `v0.2.0` release sweep, 32 lite
 
 Three workloads that were not in the 12-row table, same corpus, machine, and settings (`hyperfine --warmup 3 --runs 7`, warm-cache medians):
 
-| Workload | rg 16.0.0 | fang v0.2.1 | vs rg |
+| Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
 |---|---:|---:|---:|
 | Indep 32 literals | 220.47 ms | 146.42 ms | **1.51x** |
 | `\b\w{6,12}\b` | 1,007.07 ms | 501.14 ms | **2.01x** |
@@ -49,11 +49,11 @@ Literal sets:
 
 On every workload, rg and fang returned the same exit code and the same matching lines.
 
-## fang v0.2.1 on a 700 MB single file and microsoft/vscode (2026-12-20)
+## fang v0.2.2 on a 700 MB single file and microsoft/vscode (2026-12-20)
 
 Two follow-up suites: pure single-file throughput on one ~700 MB text file, and a polyglot repo with many `.gitignore` files and non-ASCII text.
 
-- **fang binary:** sha256 `159b11fc9062b669f0a6c84efa8a97f7c2d73b4f145378a1f8e237ffca250496`, built from `9df2285`. It reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only in the `v0.2.1` release commit `30934af`. The `src/` in `v0.2.1` differs from `9df2285` only in that version string, so the tables are labeled `fang v0.2.1`.
+- **fang binary:** sha256 `159b11fc9062b669f0a6c84efa8a97f7c2d73b4f145378a1f8e237ffca250496`, built from `9df2285`. It reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only in the `v0.2.1` release commit `30934af`. The `src/` in `v0.2.1` differs from `9df2285` only in that version string, so the tables were labeled `fang v0.2.1`. The `src/` in `v0.2.2` differs from `9df2285` only in the version string and the `fstat(0)` stdin-detection fix (`bb82694`), which only applies when no path is given; every workload here passes an explicit path (or a file). The tables are now labeled `fang v0.2.2`.
 - **ripgrep 16.0.0 binary:** rev `669cb4c755`, PCRE2 10.45, sha256 `a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613`.
 - **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.115+.
 - **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median. Pass 2 is the primary pass on a quiet machine; pass 3 is a repeat. Peak RSS is hyperfine's median peak resident memory.

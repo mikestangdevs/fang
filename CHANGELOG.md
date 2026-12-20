@@ -4,6 +4,30 @@ All notable changes to fang are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-20
+
+Stdin-detection fix and benchmark release.
+
+### Fixed
+
+- **Stdin detection matches `ripgrep 16.0.0`:** with no path argument and a non-TTY stdin, fang now checks `fstat(0)` and reads stdin only when it is a pipe (FIFO), a regular file, or a socket. Character devices such as `/dev/null` and `/dev/zero` now fall back to searching `.`, as rg does. Before, `fng pattern < /dev/null` read stdin and exited 1. An explicit `-` still reads stdin.
+
+### Added
+
+- 19 new stdin differential tests, bringing the suite to **8,685/8,685** against `ripgrep 16.0.0`.
+- Two new benchmark suites in [BENCHMARKS.md](BENCHMARKS.md): a 700 MB single file (19,320,505 lines), where fang is faster on 6/6 workloads (**7.01x** to **33.16x**, pass 2 medians) at ~6 MB peak RSS vs ~707 MB for rg on the literal searches; and `microsoft/vscode` (21,741 files, 33 `.gitignore`s, 3,327 non-ASCII files), where fang is faster on 6/6 workloads (**1.50x** to **16.39x**).
+- `README.md` adds the 700 MB single-file table.
+
+### Changed
+
+- Benchmark tables and chart now labeled `fang v0.2.2`.
+
+### Verification
+
+- **8,685/8,685** differential tests passing against `ripgrep 16.0.0`.
+- **19/19** `#![total]` kernel proofs in `kernel/` (`rattle-run --proved -O3 ./kernel` exits 0).
+- **12/12** MCP server tests passing.
+
 ## [0.2.1] - 2026-12-20
 
 Performance and packaging release.
@@ -82,6 +106,7 @@ Initial public release of fang, a ripgrep-style search tool written in Rattle.
 - Binary detection checks the first 8 KiB for NUL bytes; ripgrep checks every read buffer.
 - When the search path is `.`, ripgrep prints `./file` and fang prints `file`.
 
+[0.2.2]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.2
 [0.2.1]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.1
 [0.2.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.1.0

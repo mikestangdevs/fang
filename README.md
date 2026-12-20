@@ -2,17 +2,17 @@
 
 **fang** (`fng`) recursively searches directories for regex patterns at SIMD speed. Written in [Rattle](https://github.com/anthropics/rattle), it respects `.gitignore` rules and skips hidden and binary files by default.
 
-- **Version:** `0.2.1`
-- **Binary:** 1,781,712 bytes (~1.70 MiB), static-pie Linux x86-64 with AVX2 (no libc dependency). `rg 16.0.0` is 5,220,648 bytes (5.22 MB).
+- **Version:** `0.2.2`
+- **Binary:** 1,781,744 bytes (~1.70 MiB), static-pie Linux x86-64 with AVX2 (no libc dependency). `rg 16.0.0` is 5,220,648 bytes (5.22 MB).
 - **Formal proofs:** **19/19** core functions proved `#![total]` (terminating and panic-free) in `kernel/`. The source still contains `unsafe` blocks around libc `close` calls, so it is not zero-`unsafe`.
 
 ## Benchmarks
 
-![fang v0.2.1 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang v0.2.2 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-`hyperfine` warm-cache medians on `torvalds/linux` (97,399 files, 2.1 GB), 3 warmups and 7 runs, `fang` `v0.2.1` vs `ripgrep 16.0.0` (PCRE2 10.45 JIT). Speedup is `rg / fang`. fang is faster on all 12 workloads.
+`hyperfine` warm-cache medians on `torvalds/linux` (97,399 files, 2.1 GB), 3 warmups and 7 runs, `fang` `v0.2.2` vs `ripgrep 16.0.0` (PCRE2 10.45 JIT). Speedup is `rg / fang`. fang is faster on all 12 workloads.
 
-| Workload | rg 16.0.0 | fang v0.2.1 | vs rg |
+| Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
 |---|---:|---:|---:|
 | `PM_RESUME` | 158.84 ms | 107.44 ms | **1.48x** |
 | `-n PM_RESUME` | 153.10 ms | 102.63 ms | **1.49x** |
@@ -31,7 +31,7 @@
 
 `hyperfine` warm-cache medians on one 700,007,646-byte text file (19,320,505 lines), same machine and settings as above. fang is faster on all 6 workloads.
 
-| Workload | rg 16.0.0 | fang v0.2.1 | vs rg |
+| Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
 |---|---:|---:|---:|
 | `'Sherlock Holmes'` | 191.53 ms | 27.32 ms | **7.01x** |
 | `-i 'Sherlock Holmes'` | 257.52 ms | 35.05 ms | **7.35x** |
@@ -60,7 +60,7 @@ Full tables, the repeat pass, the literal sets, the `microsoft/vscode` polyglot/
 
 ## Install
 
-fang `v0.2.1` is a static binary for **Linux x86-64 with AVX2**. macOS and ARM64 builds are not available yet.
+fang `v0.2.2` is a static binary for **Linux x86-64 with AVX2**. macOS and ARM64 builds are not available yet.
 
 ### Install script
 
@@ -80,11 +80,11 @@ The tap formula installs the prebuilt Linux x86-64 binary, so it works on Linuxb
 
 ### Direct download
 
-From [GitHub Releases](https://github.com/mikestangdevs/fang/releases/tag/v0.2.1), download the tarball `fang-v0.2.1-x86_64-unknown-linux-static.tar.gz` (binary, man page, completions, LICENSE, README) or the raw static binary `fang-linux-x86_64`, plus `SHA256SUMS.txt`:
+From [GitHub Releases](https://github.com/mikestangdevs/fang/releases/tag/v0.2.2), download the tarball `fang-v0.2.2-x86_64-unknown-linux-static.tar.gz` (binary, man page, completions, LICENSE, README) or the raw static binary `fang-linux-x86_64`, plus `SHA256SUMS.txt`:
 
 ```bash
-curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.1/fang-linux-x86_64
-curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.2/fang-linux-x86_64
+curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.2/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 install -m 0755 fang-linux-x86_64 ~/.local/bin/fng
 ```
@@ -92,11 +92,11 @@ install -m 0755 fang-linux-x86_64 ~/.local/bin/fng
 Or unpack the full tarball:
 
 ```bash
-curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.1/fang-v0.2.1-x86_64-unknown-linux-static.tar.gz
-curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.2/fang-v0.2.2-x86_64-unknown-linux-static.tar.gz
+curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.2/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
-tar xzf fang-v0.2.1-x86_64-unknown-linux-static.tar.gz
-install -m 0755 fang-v0.2.1-x86_64-unknown-linux-static/fang ~/.local/bin/fng
+tar xzf fang-v0.2.2-x86_64-unknown-linux-static.tar.gz
+install -m 0755 fang-v0.2.2-x86_64-unknown-linux-static/fang ~/.local/bin/fng
 ```
 
 ### Build from source

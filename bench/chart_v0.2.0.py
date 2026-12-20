@@ -56,14 +56,14 @@ def render(rows, out, log_scale):
         if radius: d.rounded_rectangle(b, radius=radius*S, fill=fill, outline=outline, width=width*S)
         else: d.rectangle(b, fill=fill, outline=outline, width=width*S)
 
-    text((64, 44), "fang v0.2.1 vs ripgrep 16.0.0 on torvalds/linux", inter(40, "Bold"), TEXT)
+    text((64, 44), "fang v0.2.2 vs ripgrep 16.0.0 on torvalds/linux", inter(40, "Bold"), TEXT)
     text((64, 100), "97,399 files, 2.1 GB  ·  hyperfine 2.0.0 warm-cache medians (3 warmups, 7 runs)  ·  Intel Xeon, 8 vCPU, 15 GiB  ·  Linux 6.12", inter(20, "Medium"), MUTED)
     lx, ly = 64, 150
     rect((lx, ly, lx+22, ly+14), RG, radius=3)
     text((lx+30, ly+7), "ripgrep 16.0.0", inter(18, "Medium"), TEXT, anchor="lm")
     lx2 = lx + 30 + d.textlength("ripgrep 16.0.0", font=inter(18, "Medium"))/S + 28
     rect((lx2, ly, lx2+22, ly+14), FANG, radius=3)
-    text((lx2+30, ly+7), "fang v0.2.1", inter(18, "Medium"), TEXT, anchor="lm")
+    text((lx2+30, ly+7), "fang v0.2.2", inter(18, "Medium"), TEXT, anchor="lm")
     note = "lower is faster  ·  speedup = rg time / fang time" + ("  ·  log scale" if log_scale else "")
     text((1536, ly+7), note, inter(17), MUTED, anchor="rm")
 
