@@ -1,0 +1,314 @@
+[
+ {
+  "id": "S1",
+  "args": "'Sherlock Holmes' big.txt",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 'Sherlock Holmes' big.txt",
+   "rc": 0,
+   "lines": 91,
+   "bytes": 6324,
+   "sha256": "0d9b28b058b3923702ee216e7740178dc15e6354b5c915cbea459d3aacfedcf7",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang 'Sherlock Holmes' big.txt",
+   "rc": 0,
+   "lines": 91,
+   "bytes": 6324,
+   "sha256": "0d9b28b058b3923702ee216e7740178dc15e6354b5c915cbea459d3aacfedcf7",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "0433e993a3dbc505d6e5cad972a1df0ab189cfe7ceece5e94fd47ca9a074370f",
+  "fang_count_sha": "0433e993a3dbc505d6e5cad972a1df0ab189cfe7ceece5e94fd47ca9a074370f",
+  "stdout_identical": true,
+  "counts_identical": true,
+  "parity": "OK"
+ },
+ {
+  "id": "S2",
+  "args": "-i 'Sherlock Holmes' big.txt",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 -i 'Sherlock Holmes' big.txt",
+   "rc": 0,
+   "lines": 93,
+   "bytes": 6478,
+   "sha256": "7c6b91fddda89f3ca21f4b5c83f8cb3f607146def31252691a77aa579a9eb7ed",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang -i 'Sherlock Holmes' big.txt",
+   "rc": 0,
+   "lines": 93,
+   "bytes": 6478,
+   "sha256": "7c6b91fddda89f3ca21f4b5c83f8cb3f607146def31252691a77aa579a9eb7ed",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "d6ba4fb19951b0a0175af857ec4891947aaf65d7de043c48a38b2daf2df0a329",
+  "fang_count_sha": "d6ba4fb19951b0a0175af857ec4891947aaf65d7de043c48a38b2daf2df0a329",
+  "stdout_identical": true,
+  "counts_identical": true,
+  "parity": "OK"
+ },
+ {
+  "id": "S3",
+  "args": "'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' big.txt",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' big.txt",
+   "rc": 0,
+   "lines": 103,
+   "bytes": 7007,
+   "sha256": "2e04959194e3c83c393c41b5b27849b8e7c95df1497168911823082b7d30f5e8",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang 'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' big.txt",
+   "rc": 0,
+   "lines": 103,
+   "bytes": 7007,
+   "sha256": "2e04959194e3c83c393c41b5b27849b8e7c95df1497168911823082b7d30f5e8",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "45080860abd6d79b808dbd71836bf29e41918f1bf1f05f7ce732ada7674cc816",
+  "fang_count_sha": "45080860abd6d79b808dbd71836bf29e41918f1bf1f05f7ce732ada7674cc816",
+  "stdout_identical": true,
+  "counts_identical": true,
+  "parity": "OK"
+ },
+ {
+  "id": "S4",
+  "args": "-n 'Sherlock Holmes' big.txt",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 -n 'Sherlock Holmes' big.txt",
+   "rc": 0,
+   "lines": 91,
+   "bytes": 6773,
+   "sha256": "2aa451140acc9aeb5a81bb6e4043575fd5bc25b5357f9daa709f5d0d4ae73793",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang -n 'Sherlock Holmes' big.txt",
+   "rc": 0,
+   "lines": 91,
+   "bytes": 6773,
+   "sha256": "2aa451140acc9aeb5a81bb6e4043575fd5bc25b5357f9daa709f5d0d4ae73793",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "0433e993a3dbc505d6e5cad972a1df0ab189cfe7ceece5e94fd47ca9a074370f",
+  "fang_count_sha": "0433e993a3dbc505d6e5cad972a1df0ab189cfe7ceece5e94fd47ca9a074370f",
+  "stdout_identical": true,
+  "counts_identical": true,
+  "parity": "OK"
+ },
+ {
+  "id": "S5",
+  "args": "'\\b\\w{10,}\\b' big.txt",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 '\\b\\w{10,}\\b' big.txt",
+   "rc": 0,
+   "lines": 7108975,
+   "bytes": 439021496,
+   "sha256": "b85f1d3efddc6f0587b81883bd0b980378541070d92a8281c39c6cf8e1c5ac02",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang '\\b\\w{10,}\\b' big.txt",
+   "rc": 0,
+   "lines": 7108975,
+   "bytes": 439021496,
+   "sha256": "b85f1d3efddc6f0587b81883bd0b980378541070d92a8281c39c6cf8e1c5ac02",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "c9177fd1d5d27e5ba5497b6805ba70fbf01c579e39441f885cd8a940ee72bc74",
+  "fang_count_sha": "c9177fd1d5d27e5ba5497b6805ba70fbf01c579e39441f885cd8a940ee72bc74",
+  "stdout_identical": true,
+  "counts_identical": true,
+  "parity": "OK"
+ },
+ {
+  "id": "S6",
+  "args": "-P '(?<=Mr\\.\\s)Holmes' big.txt",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 -P '(?<=Mr\\.\\s)Holmes' big.txt",
+   "rc": 0,
+   "lines": 68,
+   "bytes": 4741,
+   "sha256": "bac1a127a6b948d02259a399d94951282a68827616eae70bd6e1a15c26384c3b",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang -P '(?<=Mr\\.\\s)Holmes' big.txt",
+   "rc": 0,
+   "lines": 68,
+   "bytes": 4741,
+   "sha256": "bac1a127a6b948d02259a399d94951282a68827616eae70bd6e1a15c26384c3b",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "89e56b272669de11431602f3c77e560ecf6c61512fa8db5ac0006606e88d5282",
+  "fang_count_sha": "89e56b272669de11431602f3c77e560ecf6c61512fa8db5ac0006606e88d5282",
+  "stdout_identical": true,
+  "counts_identical": true,
+  "parity": "OK"
+ },
+ {
+  "id": "V1",
+  "args": "createTextModel .",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 createTextModel .",
+   "rc": 0,
+   "lines": 874,
+   "bytes": 1505203,
+   "sha256": "e6d026ec8afa7f4a59b1d8a4074a49f7655291ae0b9328ed77ecb047b3dd7d17",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang createTextModel .",
+   "rc": 0,
+   "lines": 874,
+   "bytes": 1505203,
+   "sha256": "de58abe17fce494470ea8b0a6344173b62aa14602d93e53e63c649181f098a81",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "9d2cfb0a0ee4768cdecc750b7aade78b07ba1ecdb221411573e6bcf2ca2dbed1",
+  "fang_count_sha": "9d2cfb0a0ee4768cdecc750b7aade78b07ba1ecdb221411573e6bcf2ca2dbed1",
+  "stdout_identical": false,
+  "counts_identical": true,
+  "parity": "MISMATCH"
+ },
+ {
+  "id": "V2",
+  "args": "-n -i 'createtextmodel' .",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 -n -i 'createtextmodel' .",
+   "rc": 0,
+   "lines": 878,
+   "bytes": 1509101,
+   "sha256": "2c2f3e32be763c4eb1ec4ce63ee90be0ef067e3737750d8e9bd503c77706be20",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang -n -i 'createtextmodel' .",
+   "rc": 0,
+   "lines": 878,
+   "bytes": 1509101,
+   "sha256": "bb366e089fc5fe07977e7be9447c22c5870341458918c39dcee9fd095821984a",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "4f520a799f2834e0fc253d6dbef309856e76bc591d0a5d830c8bf32fc373be08",
+  "fang_count_sha": "4f520a799f2834e0fc253d6dbef309856e76bc591d0a5d830c8bf32fc373be08",
+  "stdout_identical": false,
+  "counts_identical": true,
+  "parity": "MISMATCH"
+ },
+ {
+  "id": "V3",
+  "args": "--files .",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 --files .",
+   "rc": 0,
+   "lines": 21082,
+   "bytes": 1528594,
+   "sha256": "00d7279bb3bd13ce26247364dc0fceadb4d868c1a7b6faed7b46b1c7e9770e3c",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang --files .",
+   "rc": 0,
+   "lines": 21082,
+   "bytes": 1528594,
+   "sha256": "7eefec4a6e749a1dcdd570e571f2407d6e91c053d8655dd0ab2526d556d68eab",
+   "stderr": ""
+  },
+  "count_kind": "sorted --files list",
+  "rg_count_sha": "f8115c0128185cc53aadcf315f8f5e9cc4785a71751e668dbd1a40d39b974dc3",
+  "fang_count_sha": "f8115c0128185cc53aadcf315f8f5e9cc4785a71751e668dbd1a40d39b974dc3",
+  "stdout_identical": false,
+  "counts_identical": true,
+  "parity": "MISMATCH"
+ },
+ {
+  "id": "V4",
+  "args": "'createTextModel|ITextModel|TextModelService|IEditorService|IInstantiationService|DisposableStore|Emitter|CancellationToken|ICodeEditor|IModelService|IConfigurationService|IWorkbenchLayoutService|IContextKeyService|ICommandService|INotificationService|IFileService|ILogService|IStorageService|IThemeService|IKeybindingService|registerAction2|RunOnceScheduler|MutableDisposable|DisposableMap|Event\\.None|URI\\.file|onDidChange|IQuickInputService|IProgressService|ILabelService|IOpenerService|IExtensionService' .",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 'createTextModel|ITextModel|TextModelService|IEditorService|IInstantiationService|DisposableStore|Emitter|CancellationToken|ICodeEditor|IModelService|IConfigurationService|IWorkbenchLayoutService|IContextKeyService|ICommandService|INotificationService|IFileService|ILogService|IStorageService|IThemeService|IKeybindingService|registerAction2|RunOnceScheduler|MutableDisposable|DisposableMap|Event\\.None|URI\\.file|onDidChange|IQuickInputService|IProgressService|ILabelService|IOpenerService|IExtensionService' .",
+   "rc": 0,
+   "lines": 133539,
+   "bytes": 24675356,
+   "sha256": "69840fad197170fe4e34cd8b7e8b71ed818624a16f497444c9bccb18116fed86",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang 'createTextModel|ITextModel|TextModelService|IEditorService|IInstantiationService|DisposableStore|Emitter|CancellationToken|ICodeEditor|IModelService|IConfigurationService|IWorkbenchLayoutService|IContextKeyService|ICommandService|INotificationService|IFileService|ILogService|IStorageService|IThemeService|IKeybindingService|registerAction2|RunOnceScheduler|MutableDisposable|DisposableMap|Event\\.None|URI\\.file|onDidChange|IQuickInputService|IProgressService|ILabelService|IOpenerService|IExtensionService' .",
+   "rc": 0,
+   "lines": 133539,
+   "bytes": 24675356,
+   "sha256": "785c260234252988ed309517a8ca385dc82f231ea94f3a9547138707c3202afa",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "a1da3e4b90dcb50470e8631d4539f2e78f33f9adc51bd4d1a742e5531913bb83",
+  "fang_count_sha": "a1da3e4b90dcb50470e8631d4539f2e78f33f9adc51bd4d1a742e5531913bb83",
+  "stdout_identical": false,
+  "counts_identical": true,
+  "parity": "MISMATCH"
+ },
+ {
+  "id": "V5",
+  "args": "'\\b\\w{10,}\\b' .",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 '\\b\\w{10,}\\b' .",
+   "rc": 0,
+   "lines": 3437402,
+   "bytes": 493421529,
+   "sha256": "2ef34ca7a49327927ecfb6651450c047fd1eac051949bfb9eb04776b781fe0ee",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang '\\b\\w{10,}\\b' .",
+   "rc": 0,
+   "lines": 3437402,
+   "bytes": 493421529,
+   "sha256": "3a91bb3947b0bc31c7984b41b50a877394813b0ffed758e4530b97ad4dadb3bc",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "31eee7d46d43e66b6f5d2efce44d762c4ae6ed9b1e403ff66c8237bfab4238a0",
+  "fang_count_sha": "31eee7d46d43e66b6f5d2efce44d762c4ae6ed9b1e403ff66c8237bfab4238a0",
+  "stdout_identical": false,
+  "counts_identical": true,
+  "parity": "MISMATCH"
+ },
+ {
+  "id": "V6",
+  "args": "-P '(?<=export interface )\\w+' .",
+  "rg": {
+   "cmd": "/workspace/fang-gap-bench/bin/rg16 -P '(?<=export interface )\\w+' .",
+   "rc": 0,
+   "lines": 14759,
+   "bytes": 2482525,
+   "sha256": "5ece1d44e264a1e4ab6c8bbffde5a1b4d226cd6fb615f537d7c233efd20867cc",
+   "stderr": ""
+  },
+  "fang": {
+   "cmd": "/workspace/fang-gap-bench/bin/fang -P '(?<=export interface )\\w+' .",
+   "rc": 0,
+   "lines": 14759,
+   "bytes": 2482525,
+   "sha256": "90a75d11a7477862a0d32c2bd46a10a5e466d784e47fba441154268495f79c44",
+   "stderr": ""
+  },
+  "count_kind": "sorted -c counts",
+  "rg_count_sha": "7570f40519e18ff7d5de1d6b2a4ab09a361b261a598d2e20f3f2b1ffab07bf28",
+  "fang_count_sha": "7570f40519e18ff7d5de1d6b2a4ab09a361b261a598d2e20f3f2b1ffab07bf28",
+  "stdout_identical": false,
+  "counts_identical": true,
+  "parity": "MISMATCH"
+ }
+]

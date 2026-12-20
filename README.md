@@ -27,9 +27,24 @@
 | `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,299.23 ms | 113.13 ms | **11.48x** |
 | `-P '(\w+)\s*==\s*\1'` | 679.86 ms | 224.91 ms | **3.02x** |
 
+### Single large file (700 MB)
+
+`hyperfine` warm-cache medians on one 700,007,646-byte text file (19,320,505 lines), same machine and settings as above. fang is faster on all 6 workloads.
+
+| Workload | rg 16.0.0 | fang v0.2.1 | vs rg |
+|---|---:|---:|---:|
+| `'Sherlock Holmes'` | 191.53 ms | 27.32 ms | **7.01x** |
+| `-i 'Sherlock Holmes'` | 257.52 ms | 35.05 ms | **7.35x** |
+| 5-literal alternation | 243.74 ms | 29.12 ms | **8.37x** |
+| `-n 'Sherlock Holmes'` | 225.61 ms | 29.67 ms | **7.60x** |
+| `\b\w{10,}\b` | 2731.23 ms | 237.38 ms | **11.51x** |
+| `-P '(?<=Mr\.\s)Holmes'` | 958.43 ms | 28.91 ms | **33.16x** |
+
+Peak memory on the literal searches is ~6 MB for fang vs ~707 MB for rg, because fang splits a large file into chunks searched across threads while rg scans a single file single-threaded.
+
 On `-z/--search-zip` (pure Rattle, zero external CLI dependencies), fang beats `rg -z` on `.bz2` (**3.9x**), 100-file `.gz` directories (**2.0x**), mixed archive directories (**1.13x**), and 50 MB `.gz` (**1.1x**), while trailing single-file 50 MB `.zst`/`.xz`/`.br` where `rg` shells out to external C/asm decompressors.
 
-Full tables, the literal sets, raw `hyperfine` output, and earlier baselines: [BENCHMARKS.md](BENCHMARKS.md).
+Full tables, the repeat pass, the literal sets, the `microsoft/vscode` polyglot/UTF-8 suite, raw `hyperfine` output, and earlier baselines: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Features
 
@@ -158,7 +173,7 @@ claude mcp add fang -e FANG_BIN=/path/to/fng -- python3 /path/to/fang/integratio
 - [doc/fang.1](doc/fang.1): man page. View it with `man -l doc/fang.1`.
 - [completions/](completions/): shell completions for bash (`fang.bash`), zsh (`_fang`) and fish (`fang.fish`).
 - [PARITY.md](PARITY.md): feature comparison with ripgrep 16.0.0.
-- [BENCHMARKS.md](BENCHMARKS.md): `torvalds/linux`, Unicode, PCRE2, `-z`, and warm/cold baseline benchmarks.
+- [BENCHMARKS.md](BENCHMARKS.md): `torvalds/linux`, 700 MB single file, `microsoft/vscode`, Unicode, PCRE2, `-z`, and warm/cold baseline benchmarks.
 
 ## License
 

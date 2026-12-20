@@ -49,6 +49,69 @@ Literal sets:
 
 On every workload, rg and fang returned the same exit code and the same matching lines.
 
+## fang v0.2.1 on a 700 MB single file and microsoft/vscode (2026-12-20)
+
+Two follow-up suites: pure single-file throughput on one ~700 MB text file, and a polyglot repo with many `.gitignore` files and non-ASCII text.
+
+- **fang binary:** sha256 `159b11fc9062b669f0a6c84efa8a97f7c2d73b4f145378a1f8e237ffca250496`, built from `9df2285`. It reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only in the `v0.2.1` release commit `30934af`. The `src/` in `v0.2.1` differs from `9df2285` only in that version string, so the tables are labeled `fang v0.2.1`.
+- **ripgrep 16.0.0 binary:** rev `669cb4c755`, PCRE2 10.45, sha256 `a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613`.
+- **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.115+.
+- **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median. Pass 2 is the primary pass on a quiet machine; pass 3 is a repeat. Peak RSS is hyperfine's median peak resident memory.
+- **Raw output:** per-run `hyperfine` JSON and markdown exports, summaries, load samples, and parity checks in [`bench/results/hyperfine-json-gap/`](bench/results/hyperfine-json-gap/). Scripts: [`bench/scripts/gap/`](bench/scripts/gap/).
+
+### 700 MB single file
+
+Corpus: `big.txt`, 700,007,646 bytes, 19,320,505 lines, sha256 `de25f7b101297a2f6aab6a2941b8d527f307cb907b5240fc3a376ee6c8c5901b`. It starts with Project Gutenberg #1661 (*Adventures of Sherlock Holmes*, 607,504 bytes, UTF-8 BOM), then appends text files (no NUL in the first 8 KiB) from `linux/Documentation`, `microsoft/vscode` (`efda38e70c05`), `golang/go` (`203c30e5a71d`), and `torvalds/linux` (`a7074f67f842`), 75,894 files in all, with no truncation. It is not pure UTF-8 (invalid sequences are present) and has no NUL bytes; the longest line is 1,377,207 bytes. Rebuild it with [`bench/scripts/gap/build_bigfile.py`](bench/scripts/gap/build_bigfile.py); a rebuild from the pinned inputs reproduced the sha256 above.
+
+| Workload | rg pass 2 | fang pass 2 | vs rg pass 2 | rg pass 3 | fang pass 3 | vs rg pass 3 | peak RSS rg / fang (pass 2) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `'Sherlock Holmes'` | 191.53 ms | 27.32 ms | **7.01x** | 186.42 ms | 23.96 ms | **7.78x** | 706.9 MB / 6.2 MB |
+| `-i 'Sherlock Holmes'` | 257.52 ms | 35.05 ms | **7.35x** | 229.30 ms | 27.12 ms | **8.46x** | 707.1 MB / 6.5 MB |
+| 5-literal alternation | 243.74 ms | 29.12 ms | **8.37x** | 232.83 ms | 33.88 ms | **6.87x** | 707.1 MB / 6.4 MB |
+| `-n 'Sherlock Holmes'` | 225.61 ms | 29.67 ms | **7.60x** | 203.13 ms | 28.80 ms | **7.05x** | 706.9 MB / 6.2 MB |
+| `\b\w{10,}\b` | 2731.23 ms | 237.38 ms | **11.51x** | 2681.93 ms | 237.78 ms | **11.28x** | 713.0 MB / 446.0 MB |
+| `-P '(?<=Mr\.\s)Holmes'` | 958.43 ms | 28.91 ms | **33.16x** | 920.14 ms | 29.84 ms | **30.84x** | 707.1 MB / 6.2 MB |
+
+5-literal alternation (S3): `'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty'`.
+
+fang is faster on 6 of the 6 workloads in both passes. Stdout was byte-identical between rg and fang on all 6. On the five literal and PCRE2 workloads, fang's peak RSS is 6.2–6.5 MB and rg's is 706.9–707.1 MB, because fang splits a large file into chunks searched across threads while rg scans a single file single-threaded. On `\b\w{10,}\b`, which prints 7,108,975 matching lines, fang's peak RSS is 446.0 MB and rg's is 713.0 MB.
+
+### microsoft/vscode
+
+Corpus: `git clone --depth 1 https://github.com/microsoft/vscode.git` at `281d13b6dbb0010824c5a15b782d9f71639e9008` (2026-12-20), unmodified. 21,741 files, 383,895,337 bytes, 7,710,048 lines, 33 `.gitignore` files, 3,327 files with non-ASCII bytes (2,986 valid UTF-8, 341 not), 337 binary files. `--files` lists 21,082. Every command passes an explicit `.`.
+
+| Workload | rg pass 2 | fang pass 2 | vs rg pass 2 | rg pass 3 | fang pass 3 | vs rg pass 3 | peak RSS rg / fang (pass 2) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `createTextModel` | 54.53 ms | 30.64 ms | **1.78x** | 46.32 ms | 28.57 ms | **1.62x** | 15.8 MB / 30.7 MB |
+| `-n -i 'createtextmodel'` | 60.97 ms | 31.68 ms | **1.92x** | 51.38 ms | 29.09 ms | **1.77x** | 15.9 MB / 33.2 MB |
+| `--files` | 22.91 ms | 5.78 ms | **3.96x** | 22.63 ms | 5.34 ms | **4.23x** | 9.6 MB / 3.7 MB |
+| 32-literal alternation | 71.94 ms | 48.09 ms | **1.50x** | 73.66 ms | 43.31 ms | **1.70x** | 17.6 MB / 31.3 MB |
+| `\b\w{10,}\b` | 225.12 ms | 126.37 ms | **1.78x** | 209.83 ms | 118.16 ms | **1.78x** | 118.8 MB / 126.3 MB |
+| `-P '(?<=export interface )\w+'` | 513.46 ms | 31.34 ms | **16.39x** | 503.43 ms | 28.55 ms | **17.63x** | 15.7 MB / 31.5 MB |
+
+32-literal alternation (V4): `createTextModel|ITextModel|TextModelService|IEditorService|IInstantiationService|DisposableStore|Emitter|CancellationToken|ICodeEditor|IModelService|IConfigurationService|IWorkbenchLayoutService|IContextKeyService|ICommandService|INotificationService|IFileService|ILogService|IStorageService|IThemeService|IKeybindingService|registerAction2|RunOnceScheduler|MutableDisposable|DisposableMap|Event\.None|URI\.file|onDidChange|IQuickInputService|IProgressService|ILabelService|IOpenerService|IExtensionService`.
+
+fang is faster on 6 of the 6 workloads in both passes. On all 6, rg and fang returned the same exit code, line count, byte count, sorted `-c` counts (or sorted `--files` list), and sorted stdout sha256. Raw stdout order differs because both tools print directory results in nondeterministic parallel order.
+
+### Reproducing the gap suites
+
+```bash
+# 700 MB single file: SRC_DIR holds sherlock.txt, linux/, vscode/, go/ as listed in the script
+mkdir -p gapbench/corpora
+python3 bench/scripts/gap/build_bigfile.py SRC_DIR gapbench/corpora/big.txt
+sha256sum gapbench/corpora/big.txt   # de25f7b1...c5901b
+
+# vscode
+git clone https://github.com/microsoft/vscode.git gapbench/vscode
+git -C gapbench/vscode checkout 281d13b6dbb0010824c5a15b782d9f71639e9008
+
+# time both tools (RG_BIN / FANG_BIN override the binaries)
+bash bench/scripts/gap/run_bench.sh gapbench gapbench/results/pass
+GAP_BENCH_DIR=gapbench python3 bench/scripts/gap/parity.py
+GAP_BENCH_DIR=gapbench python3 bench/scripts/gap/parity_sorted.py
+python3 bench/scripts/gap/summarize.py gapbench/results/pass
+```
+
 ### Earlier single-file PCRE2 run
 
 | Workload | rg 16.0.0 | fang 0.2.0 | vs rg |

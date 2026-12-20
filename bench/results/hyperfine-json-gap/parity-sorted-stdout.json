@@ -1,0 +1,86 @@
+[
+ {
+  "id": "S1",
+  "args": "'Sherlock Holmes' big.txt",
+  "rg_sorted_stdout_sha256": "7fe6c319c1fc9d44e649ba4a6d3538116308127958ccd41f1c52c01b7400d8e2",
+  "fang_sorted_stdout_sha256": "7fe6c319c1fc9d44e649ba4a6d3538116308127958ccd41f1c52c01b7400d8e2",
+  "same": true
+ },
+ {
+  "id": "S2",
+  "args": "-i 'Sherlock Holmes' big.txt",
+  "rg_sorted_stdout_sha256": "2d602769c64b9ae7377faaf2c0961b327b4928ba738857f584353ff0dec111f0",
+  "fang_sorted_stdout_sha256": "2d602769c64b9ae7377faaf2c0961b327b4928ba738857f584353ff0dec111f0",
+  "same": true
+ },
+ {
+  "id": "S3",
+  "args": "'Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty' big.txt",
+  "rg_sorted_stdout_sha256": "fb31885cfd12469baa217f3d384d588b9f7f8bdb9a0e32daa792335a789ad820",
+  "fang_sorted_stdout_sha256": "fb31885cfd12469baa217f3d384d588b9f7f8bdb9a0e32daa792335a789ad820",
+  "same": true
+ },
+ {
+  "id": "S4",
+  "args": "-n 'Sherlock Holmes' big.txt",
+  "rg_sorted_stdout_sha256": "be5fb822cca016eb99363e2319b7d8a501750bfeacd85aa4c902b19f498c8ee3",
+  "fang_sorted_stdout_sha256": "be5fb822cca016eb99363e2319b7d8a501750bfeacd85aa4c902b19f498c8ee3",
+  "same": true
+ },
+ {
+  "id": "S5",
+  "args": "'\\b\\w{10,}\\b' big.txt",
+  "rg_sorted_stdout_sha256": "736f6e804ef56679ae47be01965ba266252b2a4bbf26b5793b2fa24447521e53",
+  "fang_sorted_stdout_sha256": "736f6e804ef56679ae47be01965ba266252b2a4bbf26b5793b2fa24447521e53",
+  "same": true
+ },
+ {
+  "id": "S6",
+  "args": "-P '(?<=Mr\\.\\s)Holmes' big.txt",
+  "rg_sorted_stdout_sha256": "b41415f2169538014570fd5c3129211b712bcbbe8a110bbaf75f1165db038ceb",
+  "fang_sorted_stdout_sha256": "b41415f2169538014570fd5c3129211b712bcbbe8a110bbaf75f1165db038ceb",
+  "same": true
+ },
+ {
+  "id": "V1",
+  "args": "createTextModel .",
+  "rg_sorted_stdout_sha256": "e1bc739cace99477faf7775b86b0477e2743532d0a1e49269f195e69ded82c45",
+  "fang_sorted_stdout_sha256": "e1bc739cace99477faf7775b86b0477e2743532d0a1e49269f195e69ded82c45",
+  "same": true
+ },
+ {
+  "id": "V2",
+  "args": "-n -i 'createtextmodel' .",
+  "rg_sorted_stdout_sha256": "83e0383c7c61b1658db667fe4496f4835cbfa17cfa633c7a5c9218e271b9bda4",
+  "fang_sorted_stdout_sha256": "83e0383c7c61b1658db667fe4496f4835cbfa17cfa633c7a5c9218e271b9bda4",
+  "same": true
+ },
+ {
+  "id": "V3",
+  "args": "--files .",
+  "rg_sorted_stdout_sha256": "f8115c0128185cc53aadcf315f8f5e9cc4785a71751e668dbd1a40d39b974dc3",
+  "fang_sorted_stdout_sha256": "f8115c0128185cc53aadcf315f8f5e9cc4785a71751e668dbd1a40d39b974dc3",
+  "same": true
+ },
+ {
+  "id": "V4",
+  "args": "'createTextModel|ITextModel|TextModelService|IEditorService|IInstantiationService|DisposableStore|Emitter|CancellationToken|ICodeEditor|IModelService|IConfigurationService|IWorkbenchLayoutService|IContextKeyService|ICommandService|INotificationService|IFileService|ILogService|IStorageService|IThemeService|IKeybindingService|registerAction2|RunOnceScheduler|MutableDisposable|DisposableMap|Event\\.None|URI\\.file|onDidChange|IQuickInputService|IProgressService|ILabelService|IOpenerService|IExtensionService' .",
+  "rg_sorted_stdout_sha256": "1d7fac87161382fb741ff0ef53d811575de0f8f1b01dddc90ff92698249fc02c",
+  "fang_sorted_stdout_sha256": "1d7fac87161382fb741ff0ef53d811575de0f8f1b01dddc90ff92698249fc02c",
+  "same": true
+ },
+ {
+  "id": "V5",
+  "args": "'\\b\\w{10,}\\b' .",
+  "rg_sorted_stdout_sha256": "d5b76597a7722c153aedc41526bb460834d1f334126d5df2864fcad199d5c1be",
+  "fang_sorted_stdout_sha256": "d5b76597a7722c153aedc41526bb460834d1f334126d5df2864fcad199d5c1be",
+  "same": true
+ },
+ {
+  "id": "V6",
+  "args": "-P '(?<=export interface )\\w+' .",
+  "rg_sorted_stdout_sha256": "9f01399a0e9c5567c3d6fdf36b6de6110b492e6bcbf11b72743eeab582de7326",
+  "fang_sorted_stdout_sha256": "9f01399a0e9c5567c3d6fdf36b6de6110b492e6bcbf11b72743eeab582de7326",
+  "same": true
+ }
+]
