@@ -73,12 +73,10 @@ mkdir -p "$FANG_INSTALL_DIR" || die "cannot create $FANG_INSTALL_DIR"
 staged="$FANG_INSTALL_DIR/.fang.tmp.$$"
 cp "$tmp/$ASSET" "$staged" || die "cannot write to $FANG_INSTALL_DIR"
 chmod 0755 "$staged"
-mv -f "$staged" "$FANG_INSTALL_DIR/fang" || { rm -f "$staged"; die "cannot install to $FANG_INSTALL_DIR/fang"; }
+mv -f "$staged" "$FANG_INSTALL_DIR/fng" || { rm -f "$staged"; die "cannot install to $FANG_INSTALL_DIR/fng"; }
 
-echo "fang install: installed to $FANG_INSTALL_DIR/fang"
-ln -sf fang "$FANG_INSTALL_DIR/fg" || die "cannot create $FANG_INSTALL_DIR/fg symlink"
-echo "fang install: linked $FANG_INSTALL_DIR/fg -> fang"
-"$FANG_INSTALL_DIR/fang" --version
+echo "fang install: installed to $FANG_INSTALL_DIR/fng"
+"$FANG_INSTALL_DIR/fng" --version
 
 case ":$PATH:" in
     *":$FANG_INSTALL_DIR:"*) ;;
@@ -88,6 +86,3 @@ case ":$PATH:" in
         echo "  export PATH=\"$FANG_INSTALL_DIR:\$PATH\""
         ;;
 esac
-
-echo ""
-echo "Note: 'fg' is a shell builtin in bash/zsh/fish — add \"alias fg='fang'\" to your shell config to invoke fang as fg."

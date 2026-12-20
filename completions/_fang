@@ -1,4 +1,4 @@
-#compdef fang fg
+#compdef fng
 # zsh completion for fang 0.2.0
 # Flags are taken from the fang 0.2.0 argument parser.
 

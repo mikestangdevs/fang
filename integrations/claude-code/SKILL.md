@@ -1,42 +1,42 @@
 ---
 name: fang
-description: Fast codebase search using fang (static Linux x86-64 ripgrep competitor) with ripgrep-compatible CLI and --json output.
+description: Fast codebase search using fang (command `fng`, static Linux x86-64) with ripgrep-compatible CLI and --json output.
 ---
 
 # fang: fast codebase search
 
 `fang` is a drop-in `rg`-style search tool. Same flags, same ignore rules, same exit codes. Use it anywhere you would use `rg` or `grep -r`.
 
-Check it is installed first: `fang --version`. If it is missing, fall back to `rg`.
+Check it is installed first: `fng --version`. If it is missing, fall back to `rg`.
 
 ## When to call fang
 
-- Find where a symbol, string, or regex appears: `fang -n 'parse_args' src`
-- Find which files mention something: `fang -l 'TODO'`
-- List the files fang would search (respects .gitignore): `fang --files`
-- Narrow to a language or glob: `fang -t py 'def main'`, `fang -g '*.ts' 'useState'`
-- Get machine-readable results: `fang --json 'needle'`
+- Find where a symbol, string, or regex appears: `fng -n 'parse_args' src`
+- Find which files mention something: `fng -l 'TODO'`
+- List the files fang would search (respects .gitignore): `fng --files`
+- Narrow to a language or glob: `fng -t py 'def main'`, `fng -g '*.ts' 'useState'`
+- Get machine-readable results: `fng --json 'needle'`
 
 ## Best flags
 
 | Goal | Command |
 |---|---|
-| Line numbers | `fang -n PATTERN` |
-| Only file names with matches | `fang -l PATTERN` |
-| List searchable files | `fang --files [PATH]` |
-| Restrict by file type | `fang -t <type> PATTERN` (`fang --type-list` shows types) |
-| Restrict by glob | `fang -g '*.rs' PATTERN` (prefix `!` to exclude) |
-| JSON stream (rg-compatible NDJSON) | `fang --json PATTERN` |
-| Literal string, no regex | `fang -F 'a.b(c)'` |
-| Case-insensitive | `fang -i PATTERN` |
-| Lines of context | `fang -C 2 PATTERN` |
-| Whole word only | `fang -w PATTERN` |
-| Search hidden files too | `fang --hidden PATTERN` |
-| Sort by path for stable output | `fang --sort path PATTERN` |
+| Line numbers | `fng -n PATTERN` |
+| Only file names with matches | `fng -l PATTERN` |
+| List searchable files | `fng --files [PATH]` |
+| Restrict by file type | `fng -t <type> PATTERN` (`fng --type-list` shows types) |
+| Restrict by glob | `fng -g '*.rs' PATTERN` (prefix `!` to exclude) |
+| JSON stream (rg-compatible NDJSON) | `fng --json PATTERN` |
+| Literal string, no regex | `fng -F 'a.b(c)'` |
+| Case-insensitive | `fng -i PATTERN` |
+| Lines of context | `fng -C 2 PATTERN` |
+| Whole word only | `fng -w PATTERN` |
+| Search hidden files too | `fng --hidden PATTERN` |
+| Sort by path for stable output | `fng --sort path PATTERN` |
 
 Exit codes match `rg`: `0` = match found, `1` = no match (not an error), `2` = error (bad regex, missing path, unknown flag). Message goes to stderr.
 
-Put `--` before a pattern or path that starts with `-`: `fang -- -pattern`.
+Put `--` before a pattern or path that starts with `-`: `fng -- -pattern`.
 
 ## Differences from rg
 

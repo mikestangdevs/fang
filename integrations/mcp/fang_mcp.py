@@ -5,7 +5,7 @@ Pure Python 3 standard library. Speaks MCP JSON-RPC 2.0 over stdio using
 newline-delimited JSON (MCP 2024-11-05 / 2025-03-26 stdio transport).
 
 The fang binary is located via the FANG_BIN environment variable, falling
-back to `fang` on PATH.
+back to `fng` on PATH, then `fang` (older installs).
 """
 
 import json
@@ -42,11 +42,12 @@ def find_fang():
         raise ToolError(
             "FANG_BIN is set to %r but that is not an executable file" % env_bin
         )
-    found = shutil.which("fang")
-    if found:
-        return found
+    for name in ("fng", "fang"):
+        found = shutil.which(name)
+        if found:
+            return found
     raise ToolError(
-        "fang binary not found: set FANG_BIN to the fang executable or put 'fang' on PATH"
+        "fang binary not found: set FANG_BIN to the fng executable or put 'fng' on PATH"
     )
 
 

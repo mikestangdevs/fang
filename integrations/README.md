@@ -9,7 +9,7 @@ fang works anywhere an agent would call `rg`: same flags, same exit codes, and `
 | [`mcp/fang_mcp.py`](mcp/fang_mcp.py) | Zero-dependency Python 3 MCP server (stdio, JSON-RPC 2.0) |
 | [`mcp/test_mcp.py`](mcp/test_mcp.py) | End-to-end smoke test for the MCP server |
 
-All of these need the `fang` binary installed (see the main [README](../README.md#install)). fang is Linux x86-64 with AVX2 only.
+All of these need fang installed as the `fng` command (see the main [README](../README.md#install)). fang is Linux x86-64 with AVX2 only.
 
 ## Claude Code skill
 
@@ -32,7 +32,7 @@ cat integrations/claude-code/CLAUDE.md.snippet >> CLAUDE.md
 
 ## MCP server
 
-`mcp/fang_mcp.py` uses only the Python 3 standard library, so there is nothing to `pip install`. It finds fang through the `FANG_BIN` environment variable, or `fang` on `PATH`.
+`mcp/fang_mcp.py` uses only the Python 3 standard library, so there is nothing to `pip install`. It finds fang through the `FANG_BIN` environment variable, or `fng` on `PATH` (falling back to `fang` if an older install put `fang` there).
 
 Register it with Claude Code:
 
@@ -40,10 +40,10 @@ Register it with Claude Code:
 claude mcp add fang -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
 ```
 
-If `fang` is not on `PATH`:
+If `fng` is not on `PATH`:
 
 ```bash
-claude mcp add fang -e FANG_BIN=/path/to/fang -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
+claude mcp add fang -e FANG_BIN=/path/to/fng -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
 ```
 
 For other MCP clients, use the same command in their server config, for example:
@@ -54,7 +54,7 @@ For other MCP clients, use the same command in their server config, for example:
     "fang": {
       "command": "python3",
       "args": ["/path/to/fang/integrations/mcp/fang_mcp.py"],
-      "env": { "FANG_BIN": "/path/to/fang" }
+      "env": { "FANG_BIN": "/path/to/fng" }
     }
   }
 }

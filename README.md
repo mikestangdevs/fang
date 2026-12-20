@@ -1,6 +1,6 @@
 # fang
 
-**fang** (`fg`) recursively searches directories for regex patterns at SIMD speed. Written in [Rattle](https://github.com/anthropics/rattle), it respects `.gitignore` rules and skips hidden and binary files by default.
+**fang** (`fng`) recursively searches directories for regex patterns at SIMD speed. Written in [Rattle](https://github.com/anthropics/rattle), it respects `.gitignore` rules and skips hidden and binary files by default.
 
 - **Version:** `0.2.0`
 - **Binary:** 1,731,936 bytes (~1.65 MiB), static-pie Linux x86-64 with AVX2 (no libc dependency). `rg 16.0.0` is 5,220,648 bytes (5.22 MB).
@@ -53,7 +53,7 @@ fang `v0.2.0` is a static binary for **Linux x86-64 with AVX2**. macOS and ARM64
 curl -fsSL https://raw.githubusercontent.com/mikestangdevs/fang/main/install.sh | sh
 ```
 
-The script checks the OS, CPU (AVX2) and SHA-256 checksum, then installs `fang` to `~/.local/bin` (or `/usr/local/bin` when run as root) and adds an `fg` symlink next to it (`fg -> fang`). Override with `FANG_VERSION`, `FANG_INSTALL_DIR` or `FANG_DOWNLOAD_BASE`.
+The script checks the OS, CPU (AVX2) and SHA-256 checksum, then installs the binary as `fng` in `~/.local/bin` (or `/usr/local/bin` when run as root). Override with `FANG_VERSION`, `FANG_INSTALL_DIR` or `FANG_DOWNLOAD_BASE`.
 
 ### Homebrew (Linuxbrew on x86-64)
 
@@ -71,8 +71,7 @@ From [GitHub Releases](https://github.com/mikestangdevs/fang/releases/tag/v0.2.0
 curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/fang-linux-x86_64
 curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
-install -m 0755 fang-linux-x86_64 ~/.local/bin/fang
-ln -sf fang ~/.local/bin/fg
+install -m 0755 fang-linux-x86_64 ~/.local/bin/fng
 ```
 
 Or unpack the full tarball:
@@ -82,18 +81,15 @@ curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/fang-
 curl -fsSLO https://github.com/mikestangdevs/fang/releases/download/v0.2.0/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 tar xzf fang-v0.2.0-x86_64-unknown-linux-static.tar.gz
-install -m 0755 fang-v0.2.0-x86_64-unknown-linux-static/fang ~/.local/bin/fang
-ln -sf fang ~/.local/bin/fg
+install -m 0755 fang-v0.2.0-x86_64-unknown-linux-static/fang ~/.local/bin/fng
 ```
-
-`fg` is a shell builtin in bash, zsh and fish, so add `alias fg='fang'` to your shell rc (`~/.bashrc`, `~/.zshrc`, or for fish `alias fg='fang'; funcsave fg`) to make `fg` run fang.
 
 ### Build from source
 
 Requires the Rattle toolchain (`rattle-run`) on Linux x86-64.
 
 ```bash
-rattle-run -O3 --build-only -o fang .
+rattle-run -O3 --build-only -o fng .
 
 # Check the 19 #![total] proofs in kernel/
 rattle-run --proved -O3 ./kernel
@@ -101,19 +97,19 @@ rattle-run --proved -O3 ./kernel
 
 ## Quick start
 
-fg accepts the common `rg` flags, so existing `rg` commands usually work unchanged:
+fng accepts the common `rg` flags, so existing `rg` commands usually work unchanged:
 
 ```bash
-fg needle
-fg -F 'literal text'
-fg -i café
-fg -P '(?<=EXPORT_SYMBOL\()\w+'
-fg -z needle logs/
-fg -n -e alpha -e beta
-fg -C 2 needle
-fg --json needle
-fg -t ts -g '!*test*' needle
-fg --files
+fng needle
+fng -F 'literal text'
+fng -i café
+fng -P '(?<=EXPORT_SYMBOL\()\w+'
+fng -z needle logs/
+fng -n -e alpha -e beta
+fng -C 2 needle
+fng --json needle
+fng -t ts -g '!*test*' needle
+fng --files
 ```
 
 Ignore precedence, lowest to highest, within each directory:
@@ -124,7 +120,7 @@ Ignore precedence, lowest to highest, within each directory:
 
 ## AI coding agents
 
-fang works anywhere an agent would call `rg`, including `--json` output and glob filters such as `fg --files -g '*.py' --sort=modified`. Full docs: [`integrations/README.md`](integrations/README.md).
+fang works anywhere an agent would call `rg`, including `--json` output and glob filters such as `fng --files -g '*.py' --sort=modified`. Full docs: [`integrations/README.md`](integrations/README.md).
 
 **Claude Code skill** (from a clone of this repo):
 
@@ -143,10 +139,10 @@ For one project only, copy it to `.claude/skills/fang/SKILL.md` instead. To nudg
 claude mcp add fang -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
 ```
 
-If the `fang` binary is not on `PATH`:
+If the `fng` binary is not on `PATH`:
 
 ```bash
-claude mcp add fang -e FANG_BIN=/path/to/fang -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
+claude mcp add fang -e FANG_BIN=/path/to/fng -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
 ```
 
 ## Limitations

@@ -2,20 +2,16 @@
 .SH NAME
 fang \- fast parallel regex and literal search written in Rattle
 .SH SYNOPSIS
-.B fg
-| \fBfang\fR
+.B fng
 [\fIOPTIONS\fR] \fIPATTERN\fR [\fIPATH\fR...]
 .br
-.B fg
-| \fBfang\fR
+.B fng
 [\fIOPTIONS\fR] \fB\-e\fR \fIPATTERN\fR... [\fIPATH\fR...]
 .br
-.B fg
-| \fBfang\fR
+.B fng
 [\fIOPTIONS\fR] \fB\-f\fR \fIFILE\fR... [\fIPATH\fR...]
 .br
-.B fg
-| \fBfang\fR
+.B fng
 [\fIOPTIONS\fR] \fB\-\-files\fR [\fIPATH\fR...]
 .SH DESCRIPTION
 .B fang
@@ -439,28 +435,28 @@ include searches matching hidden files, but not hidden directories, and does not
 .SH EXAMPLES
 .TP
 Search the current directory for a pattern:
-.B fang needle
+.B fng needle
 .TP
 Search for a literal string, ignoring case:
-.B fang \-F \-i \(aqliteral text\(aq
+.B fng \-F \-i \(aqliteral text\(aq
 .TP
 Show line numbers and search for either of two patterns:
-.B fang \-n \-e alpha \-e beta
+.B fng \-n \-e alpha \-e beta
 .TP
 Show two lines of context around each match:
-.B fang \-C 2 needle src/
+.B fng \-C 2 needle src/
 .TP
 Search only TypeScript files, excluding tests:
-.B fang \-t ts \-g \(aq!*test*\(aq needle
+.B fng \-t ts \-g \(aq!*test*\(aq needle
 .TP
 List the files that would be searched, sorted by path:
-.B fang \-\-files \-\-sort=path
+.B fng \-\-files \-\-sort=path
 .TP
 Print ripgrep\-compatible JSON:
-.B fang \-\-json needle
+.B fng \-\-json needle
 .TP
 Search standard input:
-.B dmesg | fang \-i error
+.B dmesg | fng \-i error
 .SH EXIT STATUS
 .TP
 .B 0

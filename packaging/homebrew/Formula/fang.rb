@@ -10,30 +10,20 @@ class Fang < Formula
     end
   end
 
+  # The v0.2.0 release tarball names the binary `fang`; install it as `fng`,
+  # fang's command name.
   def install
-    bin.install "fang"
-    bin.install_symlink "fang" => "fg"
+    bin.install "fang" => "fng"
     man1.install "doc/fang.1"
-    bash_completion.install "completions/fang.bash" => "fang"
-    zsh_completion.install "completions/_fang"
-    fish_completion.install "completions/fang.fish"
-  end
-
-  def caveats
-    <<~EOS
-      fang v0.2.0 ships a prebuilt static binary for Linux x86-64 with AVX2 only.
-      macOS and ARM64 are not supported yet.
-
-      fg is installed as a symlink to fang. fg is a shell builtin in bash, zsh
-      and fish, so add this to your shell config to invoke fang as fg:
-        alias fg='fang'
-    EOS
+    bash_completion.install "completions/fang.bash" => "fng"
+    zsh_completion.install "completions/_fang" => "_fng"
+    fish_completion.install "completions/fang.fish" => "fng.fish"
   end
 
   test do
     (testpath/"test.txt").write("hello needle world\n")
-    assert_match "fang 0.2.0", shell_output("#{bin}/fang --version")
-    assert_match "1:hello needle world", shell_output("#{bin}/fang -n needle #{testpath}/test.txt")
-    assert_match "needle", shell_output("#{bin}/fang -P '(?<=hello )[a-z]+' #{testpath}/test.txt")
+    assert_match "fang 0.2.0", shell_output("#{bin}/fng --version")
+    assert_match "1:hello needle world", shell_output("#{bin}/fng -n needle #{testpath}/test.txt")
+    assert_match "needle", shell_output("#{bin}/fng -P '(?<=hello )[a-z]+' #{testpath}/test.txt")
   end
 end
