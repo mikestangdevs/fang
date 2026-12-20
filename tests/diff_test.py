@@ -1270,6 +1270,97 @@ def main():
         print(f"compressed-file (-z) parity cases: {z_added}")
 
 
+
+        # ---- multi-literal alternations (Slim/Fat Teddy and fallbacks) ----
+        ml_dir = tempfile.mkdtemp(prefix="fang_multi_")
+        extra_tmp.append(ml_dir)
+        import random as _rnd
+        _r = _rnd.Random(20261219)
+        _alpha = b"abcdefghijklmnopqrstuvwxyz      \n\n0123_-"
+        def _rand_text(n):
+            return bytes(_r.choice(_alpha) for _ in range(n))
+        _words = ["mutex", "spinlock", "inode", "dentry", "skb", "kfree", "schedule", "printk",
+                  "jiffies", "semaphore", "notifier", "rcu_read", "completion", "workqueue", "kthread",
+                  "timer_list", "hrtimer", "dma_map", "ioremap", "kobject", "sysfs", "proc_create",
+                  "seq_printf", "kmem_cache", "slab", "vmalloc", "memcpy", "memset", "list_add",
+                  "list_del", "atomic_inc", "refcount", "module_init", "page_alloc", "bio_endio",
+                  "blk_queue", "net_device", "sock_recv", "tcp_send", "udp_rcv", "vfs_read", "vfs_write",
+                  "do_fork", "do_exit", "wake_up", "mmap_region", "filemap", "radix_tree", "xarray",
+                  "folio", "zone_dma", "migrate", "compaction", "swap_read", "shmem", "hugetlb",
+                  "mprotect", "madvise", "futex", "epoll", "io_uring", "signalfd", "timerfd", "eventfd"]
+        _sets = {}
+        for _n in (2, 4, 8, 9, 12, 15, 16, 17, 24, 32, 64):
+            _sets["n%d" % _n] = _words[:_n]
+        _sets["len1"] = ["q", "z", "x", "j", "v", "k", "w", "y", "Q", "Z", "p", "g"]
+        _sets["len2"] = ["qz", "zq", "xj", "jv", "vk", "kw", "wy", "yp", "pg", "gx", "qq", "zz"]
+        _sets["len3"] = ["qzx", "zxq", "xjv", "jvk", "vkw", "kwy", "wyp", "ypg", "pgx", "gxq", "qqq", "zzz"]
+        _sets["mixedlen"] = ["q", "qz", "qzx", "inode", "x", "vk", "timer_list", "jj", "wypg", "zz", "dentry", "kk"]
+        _sets["overlap"] = ["abc", "bcd", "abcd", "bc", "cd", "dab", "abcabc", "cabc", "bcda", "xyz", "yzx", "zxy"]
+        _sets["prefixes"] = ["read", "read_lock", "read_unlock", "reader", "write", "write_lock", "writer",
+                             "lock", "unlock", "readl", "writel", "reads"]
+        _sets["suffixes"] = ["lock", "unlock", "spinlock", "read_lock", "write_lock", "mutex_lock",
+                             "clock", "block", "flock", "unlock_irq", "locked", "locking"]
+        _sets["caseflip"] = ["Mutex", "SPINLOCK", "Inode", "dentry", "Skb", "KFREE", "Schedule", "Printk",
+                             "JIFFIES", "semaphore", "Notifier", "rcu_read"]
+        _corpus_parts = []
+        for _ in range(3000):
+            _line = _rand_text(_r.randint(0, 90))
+            if _r.random() < 0.5:
+                _w = _r.choice(_words + ["abcabcd", "read_unlock", "mutex_lock", "qz", "q", "Mutex", "QZX"])
+                _pos = _r.randint(0, len(_line))
+                _line = _line[:_pos] + _w.encode() + _line[(_pos + _r.randint(0, 2)):]
+            if _r.random() < 0.05:
+                _line = _line + bytes([_r.choice([0xe2, 0xc3, 0xff, 0x80, 0xa9])]) + _rand_text(5)
+            _corpus_parts.append(_line)
+        _corpus = b"\n".join(_corpus_parts) + b"\n"
+        _files = {"corpus.txt": _corpus, "empty.txt": b"",
+                  "repeat.txt": (b"abcabc bcdabcd qz x\n" * 400) + b"read_unlock writer\n" * 50}
+        for _sz in (1, 5, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 255, 256, 257, 300):
+            _t = bytearray(_rand_text(_sz))
+            for _w in (b"inode", b"qz", b"abc", b"lock"):
+                if _sz >= len(_w) + 2:
+                    _p = _r.randint(0, _sz - len(_w))
+                    _t[_p:_p + len(_w)] = _w
+            _files["tiny_%d.txt" % _sz] = bytes(_t)
+        _files["tiny_nomatch_20.txt"] = b"0123456789 012345678"
+        _files["startend.txt"] = b"inode\nxx inode\ninodex\nspinlock\nfoo\nmutex"
+        for _fn, _data in _files.items():
+            with open(os.path.join(ml_dir, _fn), "wb") as _fh:
+                _fh.write(_data)
+        for _n, _pats in _sets.items():
+            with open(os.path.join(ml_dir, "pats_%s.txt" % _n), "w") as _fh:
+                _fh.write("\n".join(_pats) + "\n")
+        ml_added = 0
+        ml_failed = 0
+        def ml_case(label, args):
+            nonlocal ml_added, ml_failed, passed, failed
+            ok, rc1, rc2, o1, o2 = run_both(args, cwd=ml_dir)
+            ml_added += 1
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                ml_failed += 1
+                print(f"FAIL [multi {label} {' '.join(args)}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}"[:400])
+                print(f"  FANG: {o2!r}"[:400])
+        _ml_flags = [[], ["-F"], ["-i"], ["-c"], ["-l"], ["-o"], ["-v"], ["-w"], ["-n"], ["-m", "1"],
+                     ["-o", "-b"], ["--count-matches"], ["-i", "-w"], ["-F", "-i"], ["-n", "-o"]]
+        for _n in _sets:
+            _pf = "pats_%s.txt" % _n
+            for _fl in _ml_flags:
+                ml_case(_n, _fl + ["-f", _pf, "corpus.txt"])
+            for _fn in sorted(_files):
+                if _fn.startswith("tiny_") or _fn in ("empty.txt", "startend.txt", "repeat.txt"):
+                    ml_case(_n + " " + _fn, ["-n", "-f", _pf, _fn])
+                    ml_case(_n + " " + _fn + " o", ["-o", "-f", _pf, _fn])
+            _alt = "|".join(_sets[_n])
+            ml_case(_n + " ^alt", ["-n", "^(?:" + _alt + ")", "corpus.txt"])
+            ml_case(_n + " alt$", ["-n", "(?:" + _alt + ")$", "corpus.txt"])
+            ml_case(_n + " -e", sum([["-e", _p] for _p in _sets[_n]], []) + ["-c", "corpus.txt"])
+        ml_case("dir", ["-f", "pats_12.txt", "."])
+        print(f"multi-literal parity cases: {ml_added}")
+
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)
     finally:
