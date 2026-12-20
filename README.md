@@ -1,23 +1,47 @@
 # fang
 
-**fang** is a standalone, drop-in `ripgrep` competitor written in [Rattle](https://github.com/anthropics/rattle). The source still contains `unsafe` blocks around libc `close` calls, so it is not zero-`unsafe`.
+**fang** is a line-oriented search tool that recursively searches the current directory for a regex pattern. By default, fang respects your gitignore rules and automatically skips hidden files/directories and binary files. It is written in [Rattle](https://github.com/anthropics/rattle) and accepts the common `rg` flags.
 
 - **Version:** `0.2.0`
 - **Binary:** 1,731,936 bytes (~1.65 MiB), static-pie Linux x86-64 with AVX2 (no libc dependency). `rg 16.0.0` is 5,220,648 bytes (5.22 MB).
-- **Differential tests:** **8,666/8,666** passing against `ripgrep 16.0.0` (`tests/diff_test.py`, 0 failed)
-- **Formal proofs:** **19/19** core functions proved `#![total]` (terminating and panic-free) in `kernel/`
+- **Formal proofs:** **19/19** core functions proved `#![total]` (terminating and panic-free) in `kernel/`. The source still contains `unsafe` blocks around libc `close` calls, so it is not zero-`unsafe`.
 
-![fang vs ripgrep on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+## Benchmarks
 
-fang beats `ripgrep 16.0.0` across core searches, 16–32 literal Fat Teddy multi-pattern queries, full Unicode `\w/\b/\d/\s/-i`, and pure-Rattle PCRE2 `-P` lookaround/backreferences, with 8,666/8,666 byte-for-byte differential parity.
+![fang 0.2.0 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-## What's new in v0.2.0
+`hyperfine` warm-cache medians on `torvalds/linux` (97,399 files, 2.1 GB), 3 warmups and 7 runs, `fang 0.2.0` vs `ripgrep 16.0.0` (PCRE2 10.45 JIT). Speedup is `rg / fang`.
 
-- **Pure-Rattle PCRE2 (`-P/--pcre2`, `--engine=pcre2|auto`):** Lookahead, lookbehind, numbered/named backreferences, atomic groups, possessive quantifiers, and `\K` with SIMD prefilter extraction — up to **30.42x** faster than `rg 16.0.0` (PCRE2 10.45 JIT) on `torvalds/linux`.
-- **Full Unicode `\w`, `\b`, `\d`, `\s`, `-i`, `-S` parity:** 100% parity across all 1,112,064 Unicode scalar values and 2,938 case-folding codepoints (**3.94x** faster than `rg` on Sherlock `\b\w{10,}\b`, **6.39x** on multilingual `-i café`).
-- **Pure-Rattle `-z/--search-zip`:** In-process decompression for `.gz`, `.bz2`, `.zst`, `.xz`, `.lzma`, `.br`, `.lz4`, and `.Z` with full CRC/xxHash verification and zero external CLI dependencies.
-- **256-bit AVX2 16-bucket Fat Teddy:** True `vpshufb %ymm` multi-literal search with 2B/3B/4B fingerprints, 2x unrolled in-loop bucket verification, and fingerprint-clustered buckets (**1.34x** faster than `rg` on 32 literals in `torvalds/linux`).
-- **UTF-16 LE/BE BOM auto-transcoding**, **full-file SIMD binary (NUL) detection** (including `--json` `binary_offset` and accurate stats), and **`./file` path-prefix parity** matching `rg 16.0.0`.
+| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+|---|---:|---:|---:|
+| `PM_RESUME` | 164.61 ms | 115.92 ms | **1.42x** |
+| `-n PM_RESUME` | 161.06 ms | 111.79 ms | **1.44x** |
+| `-n -i PM_RESUME` | 175.69 ms | 126.94 ms | **1.38x** |
+| `--files` | 49.37 ms | 18.04 ms | **2.74x** |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 188.04 ms | 141.75 ms | **1.33x** |
+| 16 literals | 186.42 ms | 160.34 ms | **1.16x** |
+| 32 literals | 179.55 ms | 183.72 ms | 0.98x |
+| 32 literals `-i` | 564.59 ms | 240.20 ms | **2.35x** |
+| `\b\w{10,}\b` | 1,139.38 ms | 1,620.06 ms | 0.70x |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,172.86 ms | 155.21 ms | **20.44x** |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,564.66 ms | 154.77 ms | **10.11x** |
+| `-P '(\w+)\s*==\s*\1'` | 773.06 ms | 225.05 ms | **3.44x** |
+
+On `-z/--search-zip` (pure Rattle, zero external CLI dependencies), fang beats `rg -z` on `.bz2` (**3.9x**), 100-file `.gz` directories (**2.0x**), mixed archive directories (**1.13x**), and 50 MB `.gz` (**1.1x**), while trailing single-file 50 MB `.zst`/`.xz`/`.br` where `rg` shells out to external C/asm decompressors.
+
+Full tables, the literal sets, raw `hyperfine` output, and earlier baselines: [BENCHMARKS.md](BENCHMARKS.md).
+
+## Features
+
+- Parallel SIMD literal and regex search.
+- 256-bit AVX2 Fat Teddy multi-literal search for alternations of many literals.
+- PCRE2 engine written in pure Rattle (`-P`/`--pcre2`, `--engine=pcre2|auto`): lookahead, lookbehind, backreferences, atomic groups, possessive quantifiers, and `\K`.
+- Full Unicode `\w`, `\b`, `\d`, `\s`, `-i`, and `-S`.
+- Compressed-file search (`-z`) in pure Rattle for `.gz`, `.bz2`, `.zst`, `.xz`, `.lzma`, `.br`, `.lz4`, and `.Z`.
+- UTF-16 LE/BE BOM auto-transcoding.
+- Full-file binary detection.
+- Ignore files: `.gitignore`, `.ignore`, `.rgignore`, and `.fgignore`.
+- `--json` output and agent-ready file listing (`--files`, globs, `--sort`).
 
 ## Install
 
@@ -94,51 +118,9 @@ Ignore precedence, lowest to highest, within each directory:
 
 `.fgignore` is fang's own ignore file and has the highest precedence. `.rgignore` is still read for drop-in compatibility. `.gitignore` applies only inside a git repo.
 
-Coding agents can call `fang` anywhere they would call `rg`, including `--json` output and glob filters such as `fang --files -g '*.py' --sort=modified`.
-
-## Verified benchmarks
-
-All v0.2.0 numbers below are `hyperfine` warm-cache runs against `ripgrep 16.0.0` (PCRE2 10.45 JIT). Speedup is `rg / fang`. Full tables (including v0.1.0 warm/cold BurntSushi baselines and raw logs): [BENCHMARKS.md](BENCHMARKS.md).
-
-### v0.2.0 highlights (`torvalds/linux` & Unicode/PCRE2)
-
-| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
-|---|---:|---:|---:|
-| `linux`: `PM_RESUME` | — | — | **1.49x** |
-| `linux`: `-n PM_RESUME` | — | — | **1.73x** |
-| `linux`: `--files` | — | — | **2.26x** |
-| `linux`: 24 literals (Fat Teddy) | 221.1 ms | 173.0 ms | **1.28x** |
-| `linux`: 32 literals (Fat Teddy) | 240.7 ms | 179.3 ms | **1.34x** |
-| `linux`: 32 literals `-i` | — | — | **1.87x** |
-| `linux`: `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,039.37 ms | 110.24 ms | **27.57x** (30.42x on `21d53c6`) |
-| `linux`: `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,277.42 ms | 109.06 ms | **11.71x** |
-| `linux`: `-P '(\w+)\s*==\s*\1'` | 671.88 ms | 197.63 ms | **3.40x** |
-| Sherlock: `\b\w{10,}\b` (Unicode) | 29.71 ms | 7.80 ms | **3.81x** (3.94x on `21d53c6`) |
-| Multilingual UTF-8: `-i café` | 111.61 ms | 17.48 ms | **6.39x** |
-| Multilingual UTF-8: `\d+` | 310.60 ms | 121.83 ms | **2.55x** |
-
-On `-z/--search-zip` (pure Rattle, zero external CLI dependencies): fang beats `rg -z` on `.bz2` (**3.9x**), 100-file `.gz` directories (**2.0x**), mixed archive directories (**1.13x**), and 50 MB `.gz` (**1.1x**), while trailing single-file 50 MB `.zst`/`.xz`/`.br` where `rg` shells out to external C/asm decompressors.
-
-### Running tests and benchmarks
-
-```bash
-RG=/path/to/rg python3 tests/diff_test.py
-cc -O2 -o bench/measure bench/measure.c
-CORPUS=/path/to/checkout LOG=/path/to/large.log python3 bench/run_bench.py
-```
-
-Full logs are in [`bench/results/`](bench/results/).
-
-## Limitations
-
-- Linux x86-64 with AVX2 only (macOS and ARM64 are blocked on Rattle compiler targets).
-- Unicode property escapes (`\p{...}`) are not yet implemented.
-- PCRE2 recursive subpatterns (`(?R)`), conditional groups, and backtracking verbs are not yet implemented.
-- Single-file 50 MB `.zst`/`.xz`/`.br` decompression in pure Rattle is slower than `rg -z` shelling out to native C/asm tools.
-
 ## AI coding agents
 
-fang works anywhere an agent would call `rg`, including `--json` output. Full docs: [`integrations/README.md`](integrations/README.md).
+fang works anywhere an agent would call `rg`, including `--json` output and glob filters such as `fang --files -g '*.py' --sort=modified`. Full docs: [`integrations/README.md`](integrations/README.md).
 
 **Claude Code skill** (from a clone of this repo):
 
@@ -163,13 +145,20 @@ If the `fang` binary is not on `PATH`:
 claude mcp add fang -e FANG_BIN=/path/to/fang -- python3 /path/to/fang/integrations/mcp/fang_mcp.py
 ```
 
+## Limitations
+
+- Linux x86-64 with AVX2 only (macOS and ARM64 are blocked on Rattle compiler targets).
+- Unicode property escapes (`\p{...}`) are not yet implemented.
+- PCRE2 recursive subpatterns (`(?R)`), conditional groups, and backtracking verbs are not yet implemented.
+- Single-file 50 MB `.zst`/`.xz`/`.br` decompression in pure Rattle is slower than `rg -z` shelling out to native C/asm tools.
+
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md): release notes and known limitations.
 - [doc/fang.1](doc/fang.1): man page. View it with `man -l doc/fang.1`.
 - [completions/](completions/): shell completions for bash (`fang.bash`), zsh (`_fang`) and fish (`fang.fish`).
 - [PARITY.md](PARITY.md): feature comparison with ripgrep 16.0.0.
-- [BENCHMARKS.md](BENCHMARKS.md): verified warm, cold, multi-literal, Unicode, PCRE2, and `-z` benchmarks.
+- [BENCHMARKS.md](BENCHMARKS.md): `torvalds/linux`, Unicode, PCRE2, `-z`, and warm/cold baseline benchmarks.
 
 ## License
 

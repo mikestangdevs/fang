@@ -2,50 +2,54 @@
 
 fang 0.2.0 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
-![fang vs ripgrep on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang 0.2.0 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-## fang 0.2.0 verified benchmarks (2026-12-20)
+## fang 0.2.0 on torvalds/linux (2026-12-20)
 
-- **fang 0.2.0 binary:** `1,731,936 bytes` (~1.65 MiB), static-pie Linux x86-64 (AVX2), zero libc dependency.
+- **fang 0.2.0 binary:** `1,731,936 bytes` (~1.65 MiB), static-pie Linux x86-64 (AVX2), zero libc dependency. sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`, the same binary as the `v0.2.0` release.
 - **ripgrep 16.0.0 binary:** `5,220,648 bytes` (5.22 MB), static-pie Linux x86-64.
-- **Parity:** **8,666/8,666** differential tests passing against `rg 16.0.0` (0 failed), plus byte-for-byte SHA-256 parity on all benchmarked `torvalds/linux` and Sherlock workloads.
-
-### Multi-literal Fat Teddy & core regressions (`torvalds/linux`, commit `21d53c6`)
-
-True 256-bit AVX2 `vpshufb %ymm` Fat Teddy with 0 stack spills, 2x unrolled in-loop bucket verification, fingerprint-clustered buckets, and 4-byte `FatTeddy4`:
-
-| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
-|---|---:|---:|---:|
-| `PM_RESUME` | — | — | **1.49x** |
-| `-n PM_RESUME` | — | — | **1.73x** |
-| `--files` | — | — | **2.26x** |
-| 16 literals | — | — | **1.20x** |
-| 24 literals | 221.1 ms | 173.0 ms | **1.28x** |
-| 32 literals | 240.7 ms | 179.3 ms | **1.34x** |
-| 32 literals (`-F -e`) | — | — | **1.32x** |
-| 32 literals (`-i`) | — | — | **1.87x** |
-| 32 long literals | 198.7 ms | 191.6 ms | **1.04x** |
-| 48 long literals | — | — | **1.09x** |
-| 48 short literals | 227.7 ms | 235.6 ms | 0.97x (2.46x faster than prior) |
-
-### Pure-Rattle PCRE2 (`-P`) vs `rg 16.0.0` (PCRE2 10.45 JIT)
-
-16/16 `hyperfine` wins (commit `8e74d81`, re-verified on `21d53c6`):
+- **Corpus:** shallow clone of torvalds/linux at `a7074f67f842`, 97,399 tracked files, 2.1 GB on disk. Each command runs inside the checkout with path `.`.
+- **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.
+- **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median.
+- **Raw output:** [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/). Chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
 
 | Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
 |---|---:|---:|---:|
-| `linux`: `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,039.37 ms | 110.24 ms | **27.57x** (30.42x on `21d53c6`) |
-| `linux`: `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,277.42 ms | 109.06 ms | **11.71x** |
-| `linux`: `-P '(\w+)\s*==\s*\1'` | 671.88 ms | 197.63 ms | **3.40x** |
+| `PM_RESUME` | 164.61 ms | 115.92 ms | **1.42x** |
+| `-n PM_RESUME` | 161.06 ms | 111.79 ms | **1.44x** |
+| `-n -i PM_RESUME` | 175.69 ms | 126.94 ms | **1.38x** |
+| `--files` | 49.37 ms | 18.04 ms | **2.74x** |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 188.04 ms | 141.75 ms | **1.33x** |
+| 16 literals | 186.42 ms | 160.34 ms | **1.16x** |
+| 32 literals | 179.55 ms | 183.72 ms | 0.98x |
+| 32 literals `-i` | 564.59 ms | 240.20 ms | **2.35x** |
+| `\b\w{10,}\b` | 1,139.38 ms | 1,620.06 ms | 0.70x |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,172.86 ms | 155.21 ms | **20.44x** |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,564.66 ms | 154.77 ms | **10.11x** |
+| `-P '(\w+)\s*==\s*\1'` | 773.06 ms | 225.05 ms | **3.44x** |
+
+fang is faster on 10 of the 12 workloads. 32 literals is a tie within run-to-run noise (a repeat sweep gave rg 185.72 ms, fang 178.43 ms, 1.04x), and `\b\w{10,}\b` across the whole tree is slower than rg.
+
+Literal sets:
+
+- 16 literals: `GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA`
+- 32 literals: `GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty`
+
+On every workload, rg and fang returned the same exit code and the same matching lines.
+
+### Earlier single-file PCRE2 run
+
+| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+|---|---:|---:|---:|
 | Sherlock: `-P 'Holmes(?= was)'` | 2.02 ms | 0.63 ms | **3.24x** |
 
 ### Full Unicode (`\w`, `\b`, `\d`, `\s`, `-i`)
 
-16/16 `hyperfine` wins (commit `614092c`, re-verified on `21d53c6`):
+Earlier single-file runs, `hyperfine`:
 
 | Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
 |---|---:|---:|---:|
-| Sherlock: `\b\w{10,}\b` | 29.71 ms | 7.80 ms | **3.81x** (3.94x on `21d53c6`) |
+| Sherlock: `\b\w{10,}\b` | 29.71 ms | 7.80 ms | **3.81x** |
 | Multilingual UTF-8: `-i café` | 111.61 ms | 17.48 ms | **6.39x** |
 | Multilingual UTF-8: `\d+` | 310.60 ms | 121.83 ms | **2.55x** |
 
