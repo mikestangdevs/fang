@@ -834,6 +834,7 @@ pub enum MultiStrategy {
     Teddy3,
     FatTeddy2,
     FatTeddy3,
+    FatTeddy4,
     GatedLut2,
     Lut3,
     Lut2,
@@ -2023,123 +2024,6 @@ fn choose_adaptive_multi_pairs(
 
 use std::simd::prelude::*;
 use std::simd::num::SimdUint;
-
-#[inline(always)]
-fn teddy_dup16(t: &[u8; 16]) -> Simd<u8, 16> {
-    Simd::<u8, 16>::from_array(*t)
-}
-
-/// 2-byte Slim Teddy, 16-byte SSE vpshufb blocks (two blocks per 32 bytes).
-#[inline(never)]
-fn scan_teddy2(
-    s0: &[u8],
-    s1: &[u8],
-    lo0: &[u8; 16],
-    hi0: &[u8; 16],
-    lo1: &[u8; 16],
-    hi1: &[u8; 16],
-) -> Option<usize> {
-    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
-    let vlo0 = teddy_dup16(lo0);
-    let vhi0 = teddy_dup16(hi0);
-    let vlo1 = teddy_dup16(lo1);
-    let vhi1 = teddy_dup16(hi1);
-    let lowmask = Simd::<u8, 16>::splat(0x0f);
-    let zero = Simd::<u8, 16>::splat(0);
-    let mut i = 0usize;
-    while i + 16 <= len {
-        let x = Simd::<u8, 16>::from_slice(&s0[i..i + 16]);
-        let y = Simd::<u8, 16>::from_slice(&s1[i..i + 16]);
-        let m = vlo0.swizzle_dyn(x & lowmask)
-            & vhi0.swizzle_dyn((x >> 4) & lowmask)
-            & vlo1.swizzle_dyn(y & lowmask)
-            & vhi1.swizzle_dyn((y >> 4) & lowmask);
-        if m != zero {
-            let arr = m.to_array();
-            let mut k = 0usize;
-            while k < 16 {
-                if arr[k] != 0 {
-                    return Some(i + k);
-                }
-                k += 1;
-            }
-        }
-        i += 16;
-    }
-    while i < len {
-        let x = s0[i];
-        let y = s1[i];
-        let m = lo0[(x & 15) as usize] & hi0[(x >> 4) as usize] & lo1[(y & 15) as usize] & hi1[(y >> 4) as usize];
-        if m != 0 {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// 3-byte Slim Teddy, 16-byte SSE vpshufb blocks.
-#[inline(never)]
-fn scan_teddy3(
-    s0: &[u8],
-    s1: &[u8],
-    s2: &[u8],
-    lo0: &[u8; 16],
-    hi0: &[u8; 16],
-    lo1: &[u8; 16],
-    hi1: &[u8; 16],
-    lo2: &[u8; 16],
-    hi2: &[u8; 16],
-) -> Option<usize> {
-    let mut len = s0.len();
-    if s1.len() < len { len = s1.len(); }
-    if s2.len() < len { len = s2.len(); }
-    let vlo0 = teddy_dup16(lo0);
-    let vhi0 = teddy_dup16(hi0);
-    let vlo1 = teddy_dup16(lo1);
-    let vhi1 = teddy_dup16(hi1);
-    let vlo2 = teddy_dup16(lo2);
-    let vhi2 = teddy_dup16(hi2);
-    let lowmask = Simd::<u8, 16>::splat(0x0f);
-    let zero = Simd::<u8, 16>::splat(0);
-    let mut i = 0usize;
-    while i + 16 <= len {
-        let x = Simd::<u8, 16>::from_slice(&s0[i..i + 16]);
-        let y = Simd::<u8, 16>::from_slice(&s1[i..i + 16]);
-        let z = Simd::<u8, 16>::from_slice(&s2[i..i + 16]);
-        let m = vlo0.swizzle_dyn(x & lowmask)
-            & vhi0.swizzle_dyn((x >> 4) & lowmask)
-            & vlo1.swizzle_dyn(y & lowmask)
-            & vhi1.swizzle_dyn((y >> 4) & lowmask)
-            & vlo2.swizzle_dyn(z & lowmask)
-            & vhi2.swizzle_dyn((z >> 4) & lowmask);
-        if m != zero {
-            let arr = m.to_array();
-            let mut k = 0usize;
-            while k < 16 {
-                if arr[k] != 0 {
-                    return Some(i + k);
-                }
-                k += 1;
-            }
-        }
-        i += 16;
-    }
-    while i < len {
-        let x = s0[i];
-        let y = s1[i];
-        let z = s2[i];
-        let m = lo0[(x & 15) as usize] & hi0[(x >> 4) as usize]
-            & lo1[(y & 15) as usize] & hi1[(y >> 4) as usize]
-            & lo2[(z & 15) as usize] & hi2[(z >> 4) as usize];
-        if m != 0 {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 use std::simd::cmp::SimdPartialEq;
 
 /// Duplicate a 16-byte chunk into both 128-bit lanes of a 256-bit register.
@@ -2148,46 +2032,231 @@ fn fat_dup(x: Simd<u8, 16>) -> Simd<u8, 32> {
     x.shuffle(x, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
 }
 
-/// First candidate position in a Fat Teddy result: lane byte k (low lane: buckets 0..7,
-/// high lane: buckets 8..15) is non-zero when position k may start a match.
-#[inline(always)]
-fn fat_first(m: Simd<u8, 32>, zero: Simd<u8, 32>) -> usize {
-    let bm = m.simd_ne(zero).to_bitmask();
-    let c = ((bm & 0xffff) | (bm >> 16)) as u32;
-    c.trailing_zeros() as usize
+/// 2-byte Slim Teddy (8 buckets), 32 input bytes per AVX2 iteration, in-loop bucket verification.
+#[inline(never)]
+fn find_teddy2_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let off0 = searcher.off0;
+    let off1 = searcher.off1;
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let lo0 = &searcher.teddy_lo[0];
+    let hi0 = &searcher.teddy_hi[0];
+    let lo1 = &searcher.teddy_lo[1];
+    let hi1 = &searcher.teddy_hi[1];
+    let mut i = 0usize;
+    if limit >= 32 {
+        let vlo0 = Simd::<u8, 32>::from_slice(lo0);
+        let vhi0 = Simd::<u8, 32>::from_slice(hi0);
+        let vlo1 = Simd::<u8, 32>::from_slice(lo1);
+        let vhi1 = Simd::<u8, 32>::from_slice(hi1);
+        let lowmask = Simd::<u8, 32>::splat(0x0f);
+        let zero = Simd::<u8, 32>::splat(0);
+        while i + 32 <= limit {
+            let x = Simd::<u8, 32>::from_slice(&s0[i..i + 32]);
+            let y = Simd::<u8, 32>::from_slice(&s1[i..i + 32]);
+            let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask);
+            if m != zero {
+                let mut bm = m.simd_ne(zero).to_bitmask() as u32;
+                let arr = m.to_array();
+                while bm != 0 {
+                    let k = bm.trailing_zeros() as usize;
+                    bm &= bm - 1;
+                    let cand = i + k;
+                    if let Some(end) = searcher.verify_slim_buckets(hay, cand, arr[k]) {
+                        return Some((cand, end));
+                    }
+                }
+            }
+            i += 32;
+        }
+    }
+    while i < limit {
+        let x = s0[i];
+        let y = s1[i];
+        let bmask = lo0[(x & 15) as usize] & hi0[(x >> 4) as usize]
+            & lo1[(y & 15) as usize] & hi1[(y >> 4) as usize];
+        if bmask != 0 {
+            if let Some(end) = searcher.verify_slim_buckets(hay, i, bmask) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
-/// 2-byte Fat Teddy (16 buckets), 16 input bytes per iteration.
+/// 3-byte Slim Teddy (8 buckets), 32 input bytes per AVX2 iteration, in-loop bucket verification.
 #[inline(never)]
-fn scan_fat_teddy2(
-    s0: &[u8],
-    s1: &[u8],
-    lo0: &[u8; 32],
-    hi0: &[u8; 32],
-    lo1: &[u8; 32],
-    hi1: &[u8; 32],
-) -> Option<usize> {
-    let len = if s0.len() < s1.len() { s0.len() } else { s1.len() };
-    let vlo0 = Simd::<u8, 32>::from_array(*lo0);
-    let vhi0 = Simd::<u8, 32>::from_array(*hi0);
-    let vlo1 = Simd::<u8, 32>::from_array(*lo1);
-    let vhi1 = Simd::<u8, 32>::from_array(*hi1);
-    let lowmask = Simd::<u8, 32>::splat(0x0f);
-    let zero = Simd::<u8, 32>::splat(0);
+fn find_teddy3_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let off0 = searcher.off0;
+    let off1 = searcher.off1;
+    let off2 = searcher.off2;
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let s2 = &hay[off2..limit + off2];
+    let lo0 = &searcher.teddy_lo[0];
+    let hi0 = &searcher.teddy_hi[0];
+    let lo1 = &searcher.teddy_lo[1];
+    let hi1 = &searcher.teddy_hi[1];
+    let lo2 = &searcher.teddy_lo[2];
+    let hi2 = &searcher.teddy_hi[2];
     let mut i = 0usize;
-    while i + 16 <= len {
-        let x = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16]));
-        let y = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16]));
-        let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
-            & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
-            & vlo1.swizzle_dyn_within::<16>(y & lowmask)
-            & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask);
-        if m != zero {
-            return Some(i + fat_first(m, zero));
+    if limit >= 32 {
+        let vlo0 = Simd::<u8, 32>::from_slice(lo0);
+        let vhi0 = Simd::<u8, 32>::from_slice(hi0);
+        let vlo1 = Simd::<u8, 32>::from_slice(lo1);
+        let vhi1 = Simd::<u8, 32>::from_slice(hi1);
+        let vlo2 = Simd::<u8, 32>::from_slice(lo2);
+        let vhi2 = Simd::<u8, 32>::from_slice(hi2);
+        let lowmask = Simd::<u8, 32>::splat(0x0f);
+        let zero = Simd::<u8, 32>::splat(0);
+        while i + 32 <= limit {
+            let x = Simd::<u8, 32>::from_slice(&s0[i..i + 32]);
+            let y = Simd::<u8, 32>::from_slice(&s1[i..i + 32]);
+            let z = Simd::<u8, 32>::from_slice(&s2[i..i + 32]);
+            let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z >> 4) & lowmask);
+            if m != zero {
+                let mut bm = m.simd_ne(zero).to_bitmask() as u32;
+                let arr = m.to_array();
+                while bm != 0 {
+                    let k = bm.trailing_zeros() as usize;
+                    bm &= bm - 1;
+                    let cand = i + k;
+                    if let Some(end) = searcher.verify_slim_buckets(hay, cand, arr[k]) {
+                        return Some((cand, end));
+                    }
+                }
+            }
+            i += 32;
         }
-        i += 16;
     }
-    while i < len {
+    while i < limit {
+        let x = s0[i];
+        let y = s1[i];
+        let z = s2[i];
+        let bmask = lo0[(x & 15) as usize] & hi0[(x >> 4) as usize]
+            & lo1[(y & 15) as usize] & hi1[(y >> 4) as usize]
+            & lo2[(z & 15) as usize] & hi2[(z >> 4) as usize];
+        if bmask != 0 {
+            if let Some(end) = searcher.verify_slim_buckets(hay, i, bmask) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 2-byte Fat Teddy (16 buckets), 16 input bytes per AVX2 iteration, in-loop bucket verification.
+#[inline(never)]
+fn find_fat_teddy2_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let off0 = searcher.off0;
+    let off1 = searcher.off1;
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let lo0 = &searcher.fat_lo[0];
+    let hi0 = &searcher.fat_hi[0];
+    let lo1 = &searcher.fat_lo[1];
+    let hi1 = &searcher.fat_hi[1];
+    let mut i = 0usize;
+    if limit >= 16 {
+        let vlo0 = Simd::<u8, 32>::from_slice(lo0);
+        let vhi0 = Simd::<u8, 32>::from_slice(hi0);
+        let vlo1 = Simd::<u8, 32>::from_slice(lo1);
+        let vhi1 = Simd::<u8, 32>::from_slice(hi1);
+        let zmask = Simd::<u8, 32>::from_slice(&searcher.fat_zero);
+        let lowmask = Simd::<u8, 32>::splat(0x0f);
+        let zero = Simd::<u8, 32>::splat(0);
+        while i + 32 <= limit {
+            let x0 = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16])) | zmask;
+            let y0 = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16])) | zmask;
+            let m0 = vlo0.swizzle_dyn_within::<16>(x0 & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x0 >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y0 & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y0 >> 4) & lowmask);
+            let x1 = fat_dup(Simd::<u8, 16>::from_slice(&s0[i + 16..i + 32])) | zmask;
+            let y1 = fat_dup(Simd::<u8, 16>::from_slice(&s1[i + 16..i + 32])) | zmask;
+            let m1 = vlo0.swizzle_dyn_within::<16>(x1 & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x1 >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y1 & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y1 >> 4) & lowmask);
+            if (m0 | m1) != zero {
+                if m0 != zero {
+                    let bm = m0.simd_ne(zero).to_bitmask();
+                    let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                    let arr = m0.to_array();
+                    while c != 0 {
+                        let k = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                        let cand = i + k;
+                        if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                            return Some((cand, end));
+                        }
+                    }
+                }
+                if m1 != zero {
+                    let bm = m1.simd_ne(zero).to_bitmask();
+                    let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                    let arr = m1.to_array();
+                    while c != 0 {
+                        let k = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                        let cand = i + 16 + k;
+                        if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                            return Some((cand, end));
+                        }
+                    }
+                }
+            }
+            i += 32;
+        }
+        while i + 16 <= limit {
+            let x = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16])) | zmask;
+            let y = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16])) | zmask;
+            let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask);
+            if m != zero {
+                let bm = m.simd_ne(zero).to_bitmask();
+                let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                let arr = m.to_array();
+                while c != 0 {
+                    let k = c.trailing_zeros() as usize;
+                    c &= c - 1;
+                    let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                    let cand = i + k;
+                    if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                        return Some((cand, end));
+                    }
+                }
+            }
+            i += 16;
+        }
+    }
+    while i < limit {
         let x = s0[i];
         let y = s1[i];
         let xl = (x & 15) as usize;
@@ -2196,55 +2265,126 @@ fn scan_fat_teddy2(
         let yh = (y >> 4) as usize;
         let ml = lo0[xl] & hi0[xh] & lo1[yl] & hi1[yh];
         let mh = lo0[16 + xl] & hi0[16 + xh] & lo1[16 + yl] & hi1[16 + yh];
-        if (ml | mh) != 0 {
-            return Some(i);
+        let bmask = (ml as u16) | ((mh as u16) << 8);
+        if bmask != 0 {
+            if let Some(end) = searcher.verify_fat_buckets(hay, i, bmask) {
+                return Some((i, end));
+            }
         }
         i += 1;
     }
     None
 }
 
-/// 3-byte Fat Teddy (16 buckets), 16 input bytes per iteration.
+/// 3-byte Fat Teddy (16 buckets), 16 input bytes per AVX2 iteration, in-loop bucket verification.
 #[inline(never)]
-fn scan_fat_teddy3(
-    s0: &[u8],
-    s1: &[u8],
-    s2: &[u8],
-    lo0: &[u8; 32],
-    hi0: &[u8; 32],
-    lo1: &[u8; 32],
-    hi1: &[u8; 32],
-    lo2: &[u8; 32],
-    hi2: &[u8; 32],
-) -> Option<usize> {
-    let mut len = s0.len();
-    if s1.len() < len { len = s1.len(); }
-    if s2.len() < len { len = s2.len(); }
-    let vlo0 = Simd::<u8, 32>::from_array(*lo0);
-    let vhi0 = Simd::<u8, 32>::from_array(*hi0);
-    let vlo1 = Simd::<u8, 32>::from_array(*lo1);
-    let vhi1 = Simd::<u8, 32>::from_array(*hi1);
-    let vlo2 = Simd::<u8, 32>::from_array(*lo2);
-    let vhi2 = Simd::<u8, 32>::from_array(*hi2);
-    let lowmask = Simd::<u8, 32>::splat(0x0f);
-    let zero = Simd::<u8, 32>::splat(0);
+fn find_fat_teddy3_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let off0 = searcher.off0;
+    let off1 = searcher.off1;
+    let off2 = searcher.off2;
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let s2 = &hay[off2..limit + off2];
+    let lo0 = &searcher.fat_lo[0];
+    let hi0 = &searcher.fat_hi[0];
+    let lo1 = &searcher.fat_lo[1];
+    let hi1 = &searcher.fat_hi[1];
+    let lo2 = &searcher.fat_lo[2];
+    let hi2 = &searcher.fat_hi[2];
     let mut i = 0usize;
-    while i + 16 <= len {
-        let x = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16]));
-        let y = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16]));
-        let z = fat_dup(Simd::<u8, 16>::from_slice(&s2[i..i + 16]));
-        let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
-            & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
-            & vlo1.swizzle_dyn_within::<16>(y & lowmask)
-            & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask)
-            & vlo2.swizzle_dyn_within::<16>(z & lowmask)
-            & vhi2.swizzle_dyn_within::<16>((z >> 4) & lowmask);
-        if m != zero {
-            return Some(i + fat_first(m, zero));
+    if limit >= 16 {
+        let vlo0 = Simd::<u8, 32>::from_slice(lo0);
+        let vhi0 = Simd::<u8, 32>::from_slice(hi0);
+        let vlo1 = Simd::<u8, 32>::from_slice(lo1);
+        let vhi1 = Simd::<u8, 32>::from_slice(hi1);
+        let vlo2 = Simd::<u8, 32>::from_slice(lo2);
+        let vhi2 = Simd::<u8, 32>::from_slice(hi2);
+        let zmask = Simd::<u8, 32>::from_slice(&searcher.fat_zero);
+        let lowmask = Simd::<u8, 32>::splat(0x0f);
+        let zero = Simd::<u8, 32>::splat(0);
+        while i + 32 <= limit {
+            let x0 = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16])) | zmask;
+            let y0 = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16])) | zmask;
+            let z0 = fat_dup(Simd::<u8, 16>::from_slice(&s2[i..i + 16])) | zmask;
+            let m0 = vlo0.swizzle_dyn_within::<16>(x0 & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x0 >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y0 & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y0 >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z0 & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z0 >> 4) & lowmask);
+            let x1 = fat_dup(Simd::<u8, 16>::from_slice(&s0[i + 16..i + 32])) | zmask;
+            let y1 = fat_dup(Simd::<u8, 16>::from_slice(&s1[i + 16..i + 32])) | zmask;
+            let z1 = fat_dup(Simd::<u8, 16>::from_slice(&s2[i + 16..i + 32])) | zmask;
+            let m1 = vlo0.swizzle_dyn_within::<16>(x1 & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x1 >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y1 & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y1 >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z1 & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z1 >> 4) & lowmask);
+            if (m0 | m1) != zero {
+                if m0 != zero {
+                    let bm = m0.simd_ne(zero).to_bitmask();
+                    let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                    let arr = m0.to_array();
+                    while c != 0 {
+                        let k = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                        let cand = i + k;
+                        if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                            return Some((cand, end));
+                        }
+                    }
+                }
+                if m1 != zero {
+                    let bm = m1.simd_ne(zero).to_bitmask();
+                    let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                    let arr = m1.to_array();
+                    while c != 0 {
+                        let k = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                        let cand = i + 16 + k;
+                        if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                            return Some((cand, end));
+                        }
+                    }
+                }
+            }
+            i += 32;
         }
-        i += 16;
+        while i + 16 <= limit {
+            let x = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16])) | zmask;
+            let y = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16])) | zmask;
+            let z = fat_dup(Simd::<u8, 16>::from_slice(&s2[i..i + 16])) | zmask;
+            let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z >> 4) & lowmask);
+            if m != zero {
+                let bm = m.simd_ne(zero).to_bitmask();
+                let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                let arr = m.to_array();
+                while c != 0 {
+                    let k = c.trailing_zeros() as usize;
+                    c &= c - 1;
+                    let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                    let cand = i + k;
+                    if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                        return Some((cand, end));
+                    }
+                }
+            }
+            i += 16;
+        }
     }
-    while i < len {
+    while i < limit {
         let x = s0[i];
         let y = s1[i];
         let z = s2[i];
@@ -2256,8 +2396,160 @@ fn scan_fat_teddy3(
         let zh = (z >> 4) as usize;
         let ml = lo0[xl] & hi0[xh] & lo1[yl] & hi1[yh] & lo2[zl] & hi2[zh];
         let mh = lo0[16 + xl] & hi0[16 + xh] & lo1[16 + yl] & hi1[16 + yh] & lo2[16 + zl] & hi2[16 + zh];
-        if (ml | mh) != 0 {
-            return Some(i);
+        let bmask = (ml as u16) | ((mh as u16) << 8);
+        if bmask != 0 {
+            if let Some(end) = searcher.verify_fat_buckets(hay, i, bmask) {
+                return Some((i, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 4-byte Fat Teddy (16 buckets), 16 input bytes per AVX2 iteration, in-loop bucket verification.
+#[inline(never)]
+fn find_fat_teddy4_inloop(
+    searcher: &MultiLiteralSearcher,
+    hay: &[u8],
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let off0 = searcher.off0;
+    let off1 = searcher.off1;
+    let off2 = searcher.off2;
+    let off3 = searcher.off3;
+    let s0 = &hay[off0..limit + off0];
+    let s1 = &hay[off1..limit + off1];
+    let s2 = &hay[off2..limit + off2];
+    let s3 = &hay[off3..limit + off3];
+    let lo0 = &searcher.fat_lo[0];
+    let hi0 = &searcher.fat_hi[0];
+    let lo1 = &searcher.fat_lo[1];
+    let hi1 = &searcher.fat_hi[1];
+    let lo2 = &searcher.fat_lo[2];
+    let hi2 = &searcher.fat_hi[2];
+    let lo3 = &searcher.fat_lo[3];
+    let hi3 = &searcher.fat_hi[3];
+    let mut i = 0usize;
+    if limit >= 16 {
+        let vlo0 = Simd::<u8, 32>::from_slice(lo0);
+        let vhi0 = Simd::<u8, 32>::from_slice(hi0);
+        let vlo1 = Simd::<u8, 32>::from_slice(lo1);
+        let vhi1 = Simd::<u8, 32>::from_slice(hi1);
+        let vlo2 = Simd::<u8, 32>::from_slice(lo2);
+        let vhi2 = Simd::<u8, 32>::from_slice(hi2);
+        let vlo3 = Simd::<u8, 32>::from_slice(lo3);
+        let vhi3 = Simd::<u8, 32>::from_slice(hi3);
+        let zmask = Simd::<u8, 32>::from_slice(&searcher.fat_zero);
+        let lowmask = Simd::<u8, 32>::splat(0x0f);
+        let zero = Simd::<u8, 32>::splat(0);
+        while i + 32 <= limit {
+            let x0 = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16])) | zmask;
+            let y0 = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16])) | zmask;
+            let z0 = fat_dup(Simd::<u8, 16>::from_slice(&s2[i..i + 16])) | zmask;
+            let w0 = fat_dup(Simd::<u8, 16>::from_slice(&s3[i..i + 16])) | zmask;
+            let m0 = vlo0.swizzle_dyn_within::<16>(x0 & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x0 >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y0 & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y0 >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z0 & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z0 >> 4) & lowmask)
+                & vlo3.swizzle_dyn_within::<16>(w0 & lowmask)
+                & vhi3.swizzle_dyn_within::<16>((w0 >> 4) & lowmask);
+            let x1 = fat_dup(Simd::<u8, 16>::from_slice(&s0[i + 16..i + 32])) | zmask;
+            let y1 = fat_dup(Simd::<u8, 16>::from_slice(&s1[i + 16..i + 32])) | zmask;
+            let z1 = fat_dup(Simd::<u8, 16>::from_slice(&s2[i + 16..i + 32])) | zmask;
+            let w1 = fat_dup(Simd::<u8, 16>::from_slice(&s3[i + 16..i + 32])) | zmask;
+            let m1 = vlo0.swizzle_dyn_within::<16>(x1 & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x1 >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y1 & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y1 >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z1 & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z1 >> 4) & lowmask)
+                & vlo3.swizzle_dyn_within::<16>(w1 & lowmask)
+                & vhi3.swizzle_dyn_within::<16>((w1 >> 4) & lowmask);
+            if (m0 | m1) != zero {
+                if m0 != zero {
+                    let bm = m0.simd_ne(zero).to_bitmask();
+                    let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                    let arr = m0.to_array();
+                    while c != 0 {
+                        let k = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                        let cand = i + k;
+                        if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                            return Some((cand, end));
+                        }
+                    }
+                }
+                if m1 != zero {
+                    let bm = m1.simd_ne(zero).to_bitmask();
+                    let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                    let arr = m1.to_array();
+                    while c != 0 {
+                        let k = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                        let cand = i + 16 + k;
+                        if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                            return Some((cand, end));
+                        }
+                    }
+                }
+            }
+            i += 32;
+        }
+        while i + 16 <= limit {
+            let x = fat_dup(Simd::<u8, 16>::from_slice(&s0[i..i + 16])) | zmask;
+            let y = fat_dup(Simd::<u8, 16>::from_slice(&s1[i..i + 16])) | zmask;
+            let z = fat_dup(Simd::<u8, 16>::from_slice(&s2[i..i + 16])) | zmask;
+            let w = fat_dup(Simd::<u8, 16>::from_slice(&s3[i..i + 16])) | zmask;
+            let m = vlo0.swizzle_dyn_within::<16>(x & lowmask)
+                & vhi0.swizzle_dyn_within::<16>((x >> 4) & lowmask)
+                & vlo1.swizzle_dyn_within::<16>(y & lowmask)
+                & vhi1.swizzle_dyn_within::<16>((y >> 4) & lowmask)
+                & vlo2.swizzle_dyn_within::<16>(z & lowmask)
+                & vhi2.swizzle_dyn_within::<16>((z >> 4) & lowmask)
+                & vlo3.swizzle_dyn_within::<16>(w & lowmask)
+                & vhi3.swizzle_dyn_within::<16>((w >> 4) & lowmask);
+            if m != zero {
+                let bm = m.simd_ne(zero).to_bitmask();
+                let mut c = ((bm & 0xffff) | (bm >> 16)) as u32;
+                let arr = m.to_array();
+                while c != 0 {
+                    let k = c.trailing_zeros() as usize;
+                    c &= c - 1;
+                    let bmask = (arr[k] as u16) | ((arr[k + 16] as u16) << 8);
+                    let cand = i + k;
+                    if let Some(end) = searcher.verify_fat_buckets(hay, cand, bmask) {
+                        return Some((cand, end));
+                    }
+                }
+            }
+            i += 16;
+        }
+    }
+    while i < limit {
+        let x = s0[i];
+        let y = s1[i];
+        let z = s2[i];
+        let w = s3[i];
+        let xl = (x & 15) as usize;
+        let xh = (x >> 4) as usize;
+        let yl = (y & 15) as usize;
+        let yh = (y >> 4) as usize;
+        let zl = (z & 15) as usize;
+        let zh = (z >> 4) as usize;
+        let wl = (w & 15) as usize;
+        let wh = (w >> 4) as usize;
+        let ml = lo0[xl] & hi0[xh] & lo1[yl] & hi1[yh] & lo2[zl] & hi2[zh] & lo3[wl] & hi3[wh];
+        let mh = lo0[16 + xl] & hi0[16 + xh] & lo1[16 + yl] & hi1[16 + yh] & lo2[16 + zl] & hi2[16 + zh] & lo3[16 + wl] & hi3[16 + wh];
+        let bmask = (ml as u16) | ((mh as u16) << 8);
+        if bmask != 0 {
+            if let Some(end) = searcher.verify_fat_buckets(hay, i, bmask) {
+                return Some((i, end));
+            }
         }
         i += 1;
     }
@@ -2274,6 +2566,7 @@ pub struct MultiLiteralSearcher {
     pub off0: usize,
     pub off1: usize,
     pub off2: usize,
+    pub off3: usize,
     pub strategy: MultiStrategy,
     pub pair_a: [u8; 16],
     pub pair_b: [u8; 16],
@@ -2287,12 +2580,18 @@ pub struct MultiLiteralSearcher {
     pub lut1: [u8; 256],
     pub lut2: [u8; 256],
     pub by_off0: Vec<Vec<usize>>,
-    /// Slim Teddy nibble LUTs (8 buckets, one bit each): [fingerprint byte 0..3][lo/hi nibble][16].
-    pub teddy_lo: [[u8; 16]; 3],
-    pub teddy_hi: [[u8; 16]; 3],
-    /// Fat Teddy nibble LUTs (16 buckets): [fingerprint byte][lo/hi nibble][32]; lanes 0..15 hold buckets 0..7, lanes 16..31 hold buckets 8..15.
-    pub fat_lo: [[u8; 32]; 3],
-    pub fat_hi: [[u8; 32]; 3],
+    /// Slim Teddy nibble LUTs (8 buckets, duplicated across both 128-bit lanes for 32B AVX2): [fingerprint byte 0..3][lo/hi nibble][32].
+    pub teddy_lo: [[u8; 32]; 3],
+    pub teddy_hi: [[u8; 32]; 3],
+    /// Fat Teddy nibble LUTs (16 buckets): [fingerprint byte 0..4][lo/hi nibble][32]; lanes 0..15 hold buckets 0..7, lanes 16..31 hold buckets 8..15.
+    pub fat_lo: [[u8; 32]; 4],
+    pub fat_hi: [[u8; 32]; 4],
+    /// All-zero mask kept as a struct field so LLVM keeps Fat Teddy in 256-bit YMM registers without splitting into 128-bit XMM with spills.
+    pub fat_zero: [u8; 32],
+    /// Pattern indices per Slim Teddy bucket (8 buckets), sorted ascending for leftmost-first verification.
+    pub slim_buckets: Vec<Vec<usize>>,
+    /// Pattern indices per Fat Teddy bucket (16 buckets), sorted ascending for leftmost-first verification.
+    pub fat_buckets: Vec<Vec<usize>>,
 }
 
 impl MultiLiteralSearcher {
@@ -2323,6 +2622,7 @@ impl MultiLiteralSearcher {
         let mut off0 = 0usize;
         let mut off1 = 0usize;
         let mut off2 = 0usize;
+        let mut off3 = 0usize;
         let mut strategy = MultiStrategy::Empty;
         let mut pair_a = [0u8; 16];
         let mut pair_b = [0u8; 16];
@@ -2335,10 +2635,13 @@ impl MultiLiteralSearcher {
         let mut lut0 = [0u8; 256];
         let mut lut1 = [0u8; 256];
         let mut lut2 = [0u8; 256];
-        let mut teddy_lo = [[0u8; 16]; 3];
-        let mut teddy_hi = [[0u8; 16]; 3];
-        let mut fat_lo = [[0u8; 32]; 3];
-        let mut fat_hi = [[0u8; 32]; 3];
+        let mut teddy_lo = [[0u8; 32]; 3];
+        let mut teddy_hi = [[0u8; 32]; 3];
+        let mut fat_lo = [[0u8; 32]; 4];
+        let mut fat_hi = [[0u8; 32]; 4];
+        let fat_zero = [0u8; 32];
+        let mut slim_buckets: Vec<Vec<usize>> = vec![Vec::new(); 8];
+        let mut fat_buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
         let mut by_off0: Vec<Vec<usize>> = vec![Vec::new(); 256];
 
         if !has_empty && !needles.is_empty() && min_len >= 1 {
@@ -2593,12 +2896,12 @@ impl MultiLiteralSearcher {
             }
         }
 
-        // Slim Teddy (8 buckets) for 5..=64 patterns with min_len >= 2.
-        // 3-byte fingerprint when min_len >= 3, else 2-byte. Uses the already chosen rare offsets.
+        // Slim Teddy (8 buckets) and Fat Teddy (16 buckets) for 4..=64 patterns with min_len >= 2.
+        // 3-byte fingerprint when min_len >= 3, 4-byte Fat Teddy when min_len >= 4 and N >= 17.
         if !has_empty && needles.len() >= 4 && needles.len() <= 64 && min_len >= 2 {
             let use3 = min_len >= 3;
+            let use4 = min_len >= 4 && needles.len() >= 33;
             if use3 && off2 == off0 {
-                // off2 may be unset if we did not take the Lut3 upgrade; pick a third offset.
                 let max_o = if min_len < 32 { min_len } else { 32 };
                 let mut best_o2 = 0usize;
                 let mut best_o2_score = u64::MAX;
@@ -2625,38 +2928,93 @@ impl MultiLiteralSearcher {
                     off2 = best_o2;
                 }
             }
-            let mut idx = 0usize;
-            while idx < needles.len() {
-                let bit = 1u8 << (idx & 7);
-                let offs = [off0, off1, off2];
-                let nb = if use3 { 3usize } else { 2usize };
-                let mut k = 0usize;
-                while k < nb {
-                    let o = offs[k];
-                    let b = if ignore_case { needles_lower[idx][o] } else { needles[idx][o] };
-                    teddy_lo[k][(b & 15) as usize] |= bit;
-                    teddy_hi[k][(b >> 4) as usize] |= bit;
-                    if ignore_case {
-                        let b2 = ascii_other_case(b);
-                        teddy_lo[k][(b2 & 15) as usize] |= bit;
-                        teddy_hi[k][(b2 >> 4) as usize] |= bit;
+            if use4 {
+                let max_o = if min_len < 32 { min_len } else { 32 };
+                let mut best_o3 = 0usize;
+                let mut best_o3_score = u64::MAX;
+                let mut cand_o = 0usize;
+                let mut found = false;
+                while cand_o < max_o {
+                    if cand_o != off0 && cand_o != off1 && cand_o != off2 {
+                        let mut sc = 0u64;
+                        let mut idx = 0usize;
+                        while idx < needles.len() {
+                            let b = if ignore_case { needles_lower[idx][cand_o] } else { needles[idx][cand_o] };
+                            sc += byte_freq_score(b, ignore_case);
+                            idx += 1;
+                        }
+                        if !found || sc < best_o3_score {
+                            best_o3_score = sc;
+                            best_o3 = cand_o;
+                            found = true;
+                        }
                     }
-                    k += 1;
+                    cand_o += 1;
                 }
-                idx += 1;
+                if found {
+                    off3 = best_o3;
+                }
             }
-            strategy = if use3 { MultiStrategy::Teddy3 } else { MultiStrategy::Teddy2 };
-            // Fat Teddy (16 buckets) once there are more patterns than Slim Teddy's 8 buckets:
-            // with 9+ patterns Slim buckets hold 2+ patterns each, so 16 buckets roughly halves
-            // the candidates that reach verification. Same fingerprint offsets and length.
-            if needles.len() >= 9 {
+
+            if needles.len() <= 8 {
+                let nb = if use3 { 3usize } else { 2usize };
+                let offs = [off0, off1, off2];
                 let mut idx = 0usize;
                 while idx < needles.len() {
-                    let bucket = idx & 15;
+                    let bucket = idx & 7;
+                    slim_buckets[bucket].push(idx);
+                    let bit = 1u8 << bucket;
+                    let mut k = 0usize;
+                    while k < nb {
+                        let o = offs[k];
+                        let b = if ignore_case { needles_lower[idx][o] } else { needles[idx][o] };
+                        let bl = (b & 15) as usize;
+                        let bh = (b >> 4) as usize;
+                        teddy_lo[k][bl] |= bit;
+                        teddy_lo[k][16 + bl] |= bit;
+                        teddy_hi[k][bh] |= bit;
+                        teddy_hi[k][16 + bh] |= bit;
+                        if ignore_case {
+                            let b2 = ascii_other_case(b);
+                            let bl2 = (b2 & 15) as usize;
+                            let bh2 = (b2 >> 4) as usize;
+                            teddy_lo[k][bl2] |= bit;
+                            teddy_lo[k][16 + bl2] |= bit;
+                            teddy_hi[k][bh2] |= bit;
+                            teddy_hi[k][16 + bh2] |= bit;
+                        }
+                        k += 1;
+                    }
+                    idx += 1;
+                }
+                strategy = if use3 { MultiStrategy::Teddy3 } else { MultiStrategy::Teddy2 };
+            } else {
+                // Fat Teddy (16 buckets): cluster patterns sharing fingerprint bytes into the same
+                // bucket to minimize nibble cross-term false positives while keeping bucket sizes balanced.
+                let nb = if use4 { 4usize } else if use3 { 3usize } else { 2usize };
+                let offs = [off0, off1, off2, off3];
+                let n = needles.len();
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by(|&a, &b| {
+                    let mut k = 0usize;
+                    while k < nb {
+                        let o = offs[k];
+                        let ba = if ignore_case { needles_lower[a][o] } else { needles[a][o] };
+                        let bb = if ignore_case { needles_lower[b][o] } else { needles[b][o] };
+                        if ba != bb {
+                            return ba.cmp(&bb);
+                        }
+                        k += 1;
+                    }
+                    a.cmp(&b)
+                });
+                let mut rank = 0usize;
+                while rank < n {
+                    let idx = order[rank];
+                    let bucket = (rank * 16) / n;
+                    fat_buckets[bucket].push(idx);
                     let lane = if bucket < 8 { 0usize } else { 16usize };
                     let bit = 1u8 << (bucket & 7);
-                    let offs = [off0, off1, off2];
-                    let nb = if use3 { 3usize } else { 2usize };
                     let mut k = 0usize;
                     while k < nb {
                         let o = offs[k];
@@ -2670,9 +3028,21 @@ impl MultiLiteralSearcher {
                         }
                         k += 1;
                     }
-                    idx += 1;
+                    rank += 1;
                 }
-                strategy = if use3 { MultiStrategy::FatTeddy3 } else { MultiStrategy::FatTeddy2 };
+                // Sort each bucket ascending by pattern index to preserve exact leftmost-first semantics.
+                let mut b = 0usize;
+                while b < 16 {
+                    fat_buckets[b].sort_unstable();
+                    b += 1;
+                }
+                strategy = if use4 {
+                    MultiStrategy::FatTeddy4
+                } else if use3 {
+                    MultiStrategy::FatTeddy3
+                } else {
+                    MultiStrategy::FatTeddy2
+                };
             }
         }
 
@@ -2685,6 +3055,7 @@ impl MultiLiteralSearcher {
             off0,
             off1,
             off2,
+            off3,
             strategy,
             pair_a,
             pair_b,
@@ -2702,6 +3073,9 @@ impl MultiLiteralSearcher {
             teddy_hi,
             fat_lo,
             fat_hi,
+            fat_zero,
+            slim_buckets,
+            fat_buckets,
         }
     }
 
@@ -2718,6 +3092,16 @@ impl MultiLiteralSearcher {
         let mut off0 = self.off0;
         let mut off1 = self.off1;
         let mut strat = self.strategy;
+
+        // In-loop verified AVX2 Teddy / Fat Teddy kernels (handle all buffer lengths directly with exact bucket masks)
+        match strat {
+            MultiStrategy::Teddy2 => return find_teddy2_inloop(self, hay, limit),
+            MultiStrategy::Teddy3 => return find_teddy3_inloop(self, hay, limit),
+            MultiStrategy::FatTeddy2 => return find_fat_teddy2_inloop(self, hay, limit),
+            MultiStrategy::FatTeddy3 => return find_fat_teddy3_inloop(self, hay, limit),
+            MultiStrategy::FatTeddy4 => return find_fat_teddy4_inloop(self, hay, limit),
+            _ => {}
+        }
 
         // Zero-prologue fast path for short buffers (< 256 bytes) on multi-pair strategies
         if limit < 256 && self.min_len >= 2 {
@@ -2837,38 +3221,11 @@ impl MultiLiteralSearcher {
                         scan_triple3_u8(s0, s1, s2, &pa, &pb, &self.pair_c)
                     }
                 }
-                MultiStrategy::Teddy2 => {
-                    let s0 = &hay[pos + off0..limit + off0];
-                    let s1 = &hay[pos + off1..limit + off1];
-                    scan_teddy2(s0, s1, &self.teddy_lo[0], &self.teddy_hi[0], &self.teddy_lo[1], &self.teddy_hi[1])
-                }
-                MultiStrategy::Teddy3 => {
-                    let s0 = &hay[pos + off0..limit + off0];
-                    let s1 = &hay[pos + off1..limit + off1];
-                    let s2 = &hay[pos + self.off2..limit + self.off2];
-                    scan_teddy3(
-                        s0, s1, s2,
-                        &self.teddy_lo[0], &self.teddy_hi[0],
-                        &self.teddy_lo[1], &self.teddy_hi[1],
-                        &self.teddy_lo[2], &self.teddy_hi[2],
-                    )
-                }
-                MultiStrategy::FatTeddy2 => {
-                    let s0 = &hay[pos + off0..limit + off0];
-                    let s1 = &hay[pos + off1..limit + off1];
-                    scan_fat_teddy2(s0, s1, &self.fat_lo[0], &self.fat_hi[0], &self.fat_lo[1], &self.fat_hi[1])
-                }
-                MultiStrategy::FatTeddy3 => {
-                    let s0 = &hay[pos + off0..limit + off0];
-                    let s1 = &hay[pos + off1..limit + off1];
-                    let s2 = &hay[pos + self.off2..limit + self.off2];
-                    scan_fat_teddy3(
-                        s0, s1, s2,
-                        &self.fat_lo[0], &self.fat_hi[0],
-                        &self.fat_lo[1], &self.fat_hi[1],
-                        &self.fat_lo[2], &self.fat_hi[2],
-                    )
-                }
+                MultiStrategy::Teddy2
+                | MultiStrategy::Teddy3
+                | MultiStrategy::FatTeddy2
+                | MultiStrategy::FatTeddy3
+                | MultiStrategy::FatTeddy4 => return None,
                 MultiStrategy::Lut3 => {
                     let s0 = &hay[pos + off0..limit + off0];
                     let s1 = &hay[pos + off1..limit + off1];
@@ -2932,6 +3289,102 @@ impl MultiLiteralSearcher {
             }
         }
         None
+    }
+
+    #[inline(always)]
+    fn verify_slim_buckets(&self, hay: &[u8], pos: usize, mut bmask: u8) -> Option<usize> {
+        let hlen = hay.len();
+        if (bmask & (bmask - 1)) == 0 {
+            let b = bmask.trailing_zeros() as usize;
+            let bucket = &self.slim_buckets[b];
+            for &idx in bucket {
+                let nlen = self.needles[idx].len();
+                if pos + nlen <= hlen {
+                    if self.ignore_case {
+                        if eq_bytes_icase(&hay[pos..pos + nlen], &self.needles_lower[idx]) {
+                            return Some(pos + nlen);
+                        }
+                    } else if &hay[pos..pos + nlen] == &self.needles[idx][..] {
+                        return Some(pos + nlen);
+                    }
+                }
+            }
+            return None;
+        }
+        let mut best_idx = usize::MAX;
+        let mut best_end = 0usize;
+        while bmask != 0 {
+            let b = bmask.trailing_zeros() as usize;
+            bmask &= bmask - 1;
+            let bucket = &self.slim_buckets[b];
+            for &idx in bucket {
+                if idx >= best_idx {
+                    break;
+                }
+                let nlen = self.needles[idx].len();
+                if pos + nlen <= hlen {
+                    let matched = if self.ignore_case {
+                        eq_bytes_icase(&hay[pos..pos + nlen], &self.needles_lower[idx])
+                    } else {
+                        &hay[pos..pos + nlen] == &self.needles[idx][..]
+                    };
+                    if matched {
+                        best_idx = idx;
+                        best_end = pos + nlen;
+                        break;
+                    }
+                }
+            }
+        }
+        if best_idx != usize::MAX { Some(best_end) } else { None }
+    }
+
+    #[inline(always)]
+    fn verify_fat_buckets(&self, hay: &[u8], pos: usize, mut bmask: u16) -> Option<usize> {
+        let hlen = hay.len();
+        if (bmask & (bmask - 1)) == 0 {
+            let b = bmask.trailing_zeros() as usize;
+            let bucket = &self.fat_buckets[b];
+            for &idx in bucket {
+                let nlen = self.needles[idx].len();
+                if pos + nlen <= hlen {
+                    if self.ignore_case {
+                        if eq_bytes_icase(&hay[pos..pos + nlen], &self.needles_lower[idx]) {
+                            return Some(pos + nlen);
+                        }
+                    } else if &hay[pos..pos + nlen] == &self.needles[idx][..] {
+                        return Some(pos + nlen);
+                    }
+                }
+            }
+            return None;
+        }
+        let mut best_idx = usize::MAX;
+        let mut best_end = 0usize;
+        while bmask != 0 {
+            let b = bmask.trailing_zeros() as usize;
+            bmask &= bmask - 1;
+            let bucket = &self.fat_buckets[b];
+            for &idx in bucket {
+                if idx >= best_idx {
+                    break;
+                }
+                let nlen = self.needles[idx].len();
+                if pos + nlen <= hlen {
+                    let matched = if self.ignore_case {
+                        eq_bytes_icase(&hay[pos..pos + nlen], &self.needles_lower[idx])
+                    } else {
+                        &hay[pos..pos + nlen] == &self.needles[idx][..]
+                    };
+                    if matched {
+                        best_idx = idx;
+                        best_end = pos + nlen;
+                        break;
+                    }
+                }
+            }
+        }
+        if best_idx != usize::MAX { Some(best_end) } else { None }
     }
 
     #[inline]
