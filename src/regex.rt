@@ -1737,6 +1737,15 @@ pub struct NfaScratch {
     pub file_cache: Vec<u8>,
     /// UTF-16 transcoded files: decoded byte length of each transcoder read (empty otherwise).
     pub utf16_chunks: Vec<usize>,
+    /// -z: this search runs on the thread that owns stdout ordering, so a
+    /// NUL-free decompressed file may flush its output as it is produced.
+    pub zip_stream_ok: bool,
+    /// -z: decompressed bytes searched straight from memory (0 = read from fd).
+    pub zip_mem_addr: usize,
+    pub zip_mem_len: usize,
+    pub zip_mem_pos: usize,
+    /// -z: the current search input is decompressed data.
+    pub zip_active: bool,
 }
 
 impl NfaScratch {
@@ -1759,6 +1768,11 @@ impl NfaScratch {
             bytes_read: 0,
             file_cache: Vec::new(),
             utf16_chunks: Vec::new(),
+            zip_stream_ok: false,
+            zip_mem_addr: 0,
+            zip_mem_len: 0,
+            zip_mem_pos: 0,
+            zip_active: false,
         }
     }
 

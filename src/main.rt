@@ -9,6 +9,7 @@ mod types;
 mod walk;
 mod binary;
 mod encoding;
+mod zip;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -54,6 +55,8 @@ FILTERING OPTIONS:
         --no-ignore           Do not respect .gitignore / .ignore / .rgignore / .fgignore
         --hidden, -.          Search hidden files and directories
     -a, --text                Search binary files as if they were text
+    -z, --search-zip          Search compressed files (gz, bz2, xz, lz4, lzma, br, zst, Z)
+        --no-search-zip       Do not search compressed files (default)
     -u, --unrestricted        -u: no-ignore, -uu: +hidden, -uuu: +binary
     -L, --follow              Follow symbolic links (with cycle detection)
         --no-follow           Do not follow symbolic links (default)
@@ -220,6 +223,7 @@ fn main() -> ExitCode {
     let mut search_binary = false;
     let mut binary_flag = false;
     let mut no_encoding = false;
+    let mut search_zip = false;
     let mut follow_symlinks = false;
     let mut max_depth: Option<usize> = None;
     let mut sort_mode: u8 = 0; // 0=none, 1=path, 2=modified, 3=accessed, 4=created
@@ -290,6 +294,8 @@ fn main() -> ExitCode {
         if a == "--no-heading" { force_heading = Some(false); i += 1; continue; }
         if a == "--no-ignore" { no_ignore = true; i += 1; continue; }
         if a == "--hidden" { hidden = true; i += 1; continue; }
+        if a == "-z" || a == "--search-zip" { search_zip = true; i += 1; continue; }
+        if a == "--no-search-zip" { search_zip = false; i += 1; continue; }
         if a == "--text" || a == "-a" { search_binary = true; binary_flag = false; i += 1; continue; }
         if a == "--binary" { binary_flag = true; i += 1; continue; }
         if a == "--no-binary" || a == "--no-text" { binary_flag = false; i += 1; continue; }
@@ -543,6 +549,7 @@ fn main() -> ExitCode {
                     b'.' => hidden = true,
                     b'u' => unrestricted += 1,
                     b'a' => search_binary = true,
+                    b'z' => search_zip = true,
                     b'j' | b'A' | b'B' | b'C' | b'm' | b'd' | b'e' | b'g' | b't' | b'T' | b'r' | b'f' => {
                         let flag = bytes[k];
                         let rest = &a[k + 1..];
@@ -693,6 +700,12 @@ fn main() -> ExitCode {
                 None => explicit_mmap = false,
             }
         }
+    // With -z ripgrep reads every file through a buffered reader (the decompressor
+    // pipe or a plain buffered read), never mmap, so explicit files use buffered
+    // binary semantics too.
+    if search_zip {
+        explicit_mmap = false;
+    }
     }
 
     let cfg = Config {
@@ -729,6 +742,7 @@ fn main() -> ExitCode {
         binary_flag,
         explicit_mmap,
         no_encoding,
+        search_zip,
         follow_symlinks,
         max_depth,
         sort_mode,

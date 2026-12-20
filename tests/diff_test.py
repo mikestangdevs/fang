@@ -1168,6 +1168,107 @@ def main():
                     print(f"  FANG: {o2!r}"[:400])
         print(f"utf-16 BOM transcoding parity cases: {u16_added}")
 
+        # ---- compressed-file search (-z / --search-zip) ----
+        z_root = tempfile.mkdtemp(prefix="fang_zip_")
+        extra_tmp.append(z_root)
+        z_dir = os.path.join(z_root, "d")
+        os.makedirs(z_dir)
+        z_text = b"needle one\nplain line\nsecond needle\nlast needle"
+        z_text_nl = z_text + b"\n"
+        def z_write(name, data):
+            with open(os.path.join(z_dir, name), "wb") as fh:
+                fh.write(data)
+        def z_run(cmd, data):
+            return subprocess.run(cmd, input=data, stdout=subprocess.PIPE, check=True).stdout
+        z_write("a.txt", z_text_nl)
+        z_write("a.txt.gz", z_run(["gzip", "-c"], z_text_nl))
+        z_write("a.tgz", z_run(["gzip", "-c"], z_text_nl))
+        z_write("b.txt.bz2", z_run(["bzip2", "-c"], z_text_nl))
+        z_write("b.tbz2", z_run(["bzip2", "-c"], z_text_nl))
+        z_write("c.txt.xz", z_run(["xz", "-c"], z_text_nl))
+        z_write("c.txz", z_run(["xz", "-c"], z_text_nl))
+        z_write("d.txt.lz4", z_run(["lz4", "-q", "-c"], z_text_nl))
+        z_write("e.txt.lzma", z_run(["lzma", "-c"], z_text_nl))
+        z_write("f.txt.br", z_run(["brotli", "-c"], z_text_nl))
+        z_write("g.txt.zst", z_run(["zstd", "-q", "-c"], z_text_nl))
+        z_write("g.zstd", z_run(["zstd", "-q", "-c"], z_text_nl))
+        z_write("h.txt.Z", z_run(["compress", "-c"], z_text_nl))
+        z_write("noext", z_run(["gzip", "-c"], z_text_nl))
+        z_write("magic.dat", z_run(["zstd", "-q", "-c"], z_text_nl))
+        z_write("upper.GZ", z_run(["gzip", "-c"], z_text_nl))
+        z_write("gz-notes.txt", b"needle in plain notes\n")
+        z_write("plain.txt", b"needle plain\nno match here\n")
+        # multi-member gzip
+        z_write("multi.gz", z_run(["gzip", "-c"], b"needle m1\n") + z_run(["gzip", "-c"], b"needle m2\n"))
+        # empty files
+        z_write("empty.gz", b"")
+        z_write("empty.br", z_run(["brotli", "-c"], b""))
+        z_write("emptyvalid.gz", z_run(["gzip", "-c"], b""))
+        # truncated
+        g = z_run(["gzip", "-9", "-c"], z_text_nl * 50)
+        z_write("trunc.gz", g[:len(g)//2])
+        b2 = z_run(["bzip2", "-c"], z_text_nl * 50)
+        z_write("trunc.bz2", b2[:len(b2)//2])
+        xz = z_run(["xz", "-c"], z_text_nl * 50)
+        z_write("trunc.xz", xz[:len(xz)//2])
+        zs = z_run(["zstd", "-q", "-c"], z_text_nl * 50)
+        z_write("trunc.zst", zs[:len(zs)//2])
+        br = z_run(["brotli", "-c"], z_text_nl * 50)
+        z_write("trunc.br", br[:len(br)//2])
+        # trailing garbage
+        z_write("trail.gz", z_run(["gzip", "-c"], z_text_nl) + b"junk")
+        z_write("trail.br", z_run(["brotli", "-c"], z_text_nl) + b"junk")
+        z_write("trail.zst", z_run(["zstd", "-q", "-c"], z_text_nl) + b"junk")
+        z_write("concat.br", z_run(["brotli", "-c"], z_text_nl) * 2)
+        # corrupt crc
+        bad = bytearray(z_run(["gzip", "-c"], z_text_nl))
+        bad[-8] ^= 0xFF
+        z_write("crc.gz", bytes(bad))
+        # not compressed despite extension
+        z_write("fake.gz", b"needle not gzip\n")
+        # binary inside gz
+        z_write("bin.txt.gz", z_run(["gzip", "-c"], b"needle\x00bin\nmid\nneedle2\n"))
+        z_write("plainbin.txt", b"needle\x00bin\nneedle2\n")
+        # utf-16 inside gz
+        z_write("u16.gz", z_run(["gzip", "-c"], b"\xff\xfe" + "needle utf\nsecond needle\n".encode("utf-16-le")))
+        # no trailing newline
+        z_write("nonl.gz", z_run(["gzip", "-c"], b"needle one\nneedle tail"))
+        z_write("nonltrunc.gz", (z_run(["gzip", "-c"], b"needle one\nneedle two\nneedle tail"))[:-4])
+
+        z_flags = [
+            ["-z"], ["--search-zip"], ["-z", "-n"], ["-zn"], ["-z", "-c"], ["-zc"],
+            ["-z", "-l"], ["-zl"], ["-z", "-o"], ["-z", "-C", "1"], ["-z", "--json"],
+            ["-z", "-a"], ["-z", "-i"], ["-z", "-w"], ["-z", "-v"], ["-z", "-b"],
+            ["-z", "--count-matches"], ["-z", "-N"], ["-z", "--files-without-match"],
+            ["-z", "-m", "1"], ["--no-search-zip"], ["-z", "--no-search-zip"],
+            ["-z", "--heading", "-n"], ["-z", "-U"],
+        ]
+        z_added = 0
+        z_failed = 0
+        def z_case(label, args, cwd=None):
+            nonlocal z_added, z_failed, passed, failed
+            is_json = "--json" in args
+            ok, rc1, rc2, o1, o2 = run_both(args, cwd=cwd, sort_lines=True, check_json=is_json)
+            z_added += 1
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                z_failed += 1
+                print(f"FAIL [zip {label} {' '.join(args)}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}"[:400])
+                print(f"  FANG: {o2!r}"[:400])
+        z_files = sorted(os.listdir(z_dir))
+        for fl in z_flags:
+            z_case("dir", fl + ["needle", z_dir])
+            z_case("walkdot", fl + ["needle", "."], cwd=z_dir)
+            for fn in z_files:
+                z_case("file " + fn, fl + ["needle", os.path.join(z_dir, fn)])
+            z_case("NEEDLE", fl + ["NEEDLE", z_dir])
+        for fn in z_files:
+            z_case("noz " + fn, ["-n", "needle", os.path.join(z_dir, fn)])
+        print(f"compressed-file (-z) parity cases: {z_added}")
+
 
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)

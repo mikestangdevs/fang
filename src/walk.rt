@@ -21,6 +21,7 @@ use crate::search::{
     count_newlines, find_line_end, find_line_start, is_binary_chunk, memchr_byte, push_usize,
 };
 use crate::types::TypeMatcher;
+use crate::zip::{self, FMT_NONE};
 use crate::encoding::{bom_kind, transcode_utf16, transcode_utf16_chunks, utf16_chunk_lengths, Utf16Stream};
 use crate::binary::{find_nul, memfd_with, read_all_pread, read_all_stream, simulate_fills, fd_has_nul, line_index_of, line_start_of, line_end_of};
 
@@ -98,6 +99,8 @@ pub struct Config {
     pub explicit_mmap: bool,
     /// -E none: disable BOM sniffing (no UTF-8 BOM stripping, no UTF-16 transcoding).
     pub no_encoding: bool,
+    /// -z/--search-zip: decompress compressed files before searching.
+    pub search_zip: bool,
 }
 
 pub struct RunStats {
@@ -108,6 +111,8 @@ pub struct RunStats {
     pub matched_lines: AtomicUsize,
     pub total_matches: AtomicUsize,
     pub bytes_searched: AtomicUsize,
+    /// A -z decompressor failed on some file (exit code 2).
+    pub zip_error: AtomicBool,
 }
 
 impl RunStats {
@@ -120,6 +125,7 @@ impl RunStats {
             matched_lines: AtomicUsize::new(0),
             total_matches: AtomicUsize::new(0),
             bytes_searched: AtomicUsize::new(0),
+            zip_error: AtomicBool::new(false),
         }
     }
 }
@@ -585,6 +591,23 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
                 }
             }
         }
+        if can_parallel_huge && cfg.search_zip {
+            let mut fmt = zip::format_by_extension(disp);
+            if fmt == FMT_NONE {
+                let pfd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
+                if pfd >= 0 {
+                    let mut hdr = [0u8; 8];
+                    let pn = linux::pread64(pfd as u32, &mut hdr, 0usize);
+                    unsafe { linux::close(pfd as u32); }
+                    if pn > 0 {
+                        fmt = zip::format_by_magic(&hdr[..pn as usize]);
+                    }
+                }
+            }
+            if fmt != FMT_NONE {
+                can_parallel_huge = false;
+            }
+        }
         if can_parallel_huge {
             let (mut matched, par_nul) = search_huge_file_parallel(disp, cpath, *size, cfg, &out_lock, &stats, &had_error);
             if par_nul {
@@ -615,6 +638,7 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
             let mut rbuf = vec![0u8; READ_BUF_SIZE];
             let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
             let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+            scratch.zip_stream_ok = true;
             let fd = linux::openat(AT_FDCWD, cpath, O_RDONLY | O_CLOEXEC, 0);
             if fd >= 0 {
                 if *size >= HUGE_FILE_THRESHOLD {
@@ -683,6 +707,7 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
                 let mut rbuf = vec![0u8; READ_BUF_SIZE];
                 let mut obuf = Vec::with_capacity(OUT_FLUSH_THRESHOLD);
                 let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+                scratch.zip_stream_ok = true;
                 for f in &all_files {
                     if stop_early.load(Ordering::Relaxed) {
                         break;
@@ -770,7 +795,7 @@ pub fn run_search(paths: &[Vec<u8>], cfg: &Config, implicit_cwd: bool) -> (bool,
         write_all_stdout(report.as_bytes());
     }
 
-    (found_any.load(Ordering::Relaxed), had_error.load(Ordering::Relaxed))
+    (found_any.load(Ordering::Relaxed), had_error.load(Ordering::Relaxed) || stats.zip_error.load(Ordering::Relaxed))
 }
 
 fn can_use_fast_huge_parallel(cfg: &Config) -> bool {
@@ -1485,6 +1510,7 @@ fn worker_loop(
     let mut ign_scratch: Vec<u8> = Vec::with_capacity(512);
     let mut local_subdirs: Vec<DirTask> = Vec::new();
     let mut scratch = NfaScratch::new(cfg.matcher.prog.len());
+    scratch.zip_stream_ok = true;
     let mut deferred_files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut defer_files = cfg.threads > 1
         && !cfg.files_list_only
@@ -1606,7 +1632,10 @@ fn worker_loop(
                     }
                 }
             }
-            if !deferred_files.is_empty() && deferred_files.len() < 48 {
+            // Compressed files cost far more to decode than to search, so with -z
+            // fan out even small directories.
+            let defer_min = if cfg.search_zip { 2usize } else { 48usize };
+            if !deferred_files.is_empty() && deferred_files.len() < defer_min {
                 for (disp, name) in deferred_files.iter() {
                     if stop_early.load(Ordering::Relaxed) {
                         break;
@@ -1655,7 +1684,20 @@ fn worker_loop(
                 }
                 deferred_files.clear();
             }
-            if !deferred_files.is_empty() && deferred_files.len() >= 48 {
+            if !deferred_files.is_empty() && deferred_files.len() >= defer_min {
+                if cfg.search_zip {
+                    // Start the slowest-to-decode formats first so they don't tail the run.
+                    let cost = |name: &[u8]| -> u8 {
+                        match zip::format_by_extension(name) {
+                            zip::FMT_BZIP2 => 5,
+                            zip::FMT_XZ | zip::FMT_LZMA | zip::FMT_BROTLI => 4,
+                            zip::FMT_ZSTD | zip::FMT_COMPRESS | zip::FMT_LZ4 => 2,
+                            zip::FMT_GZIP => 1,
+                            _ => 0,
+                        }
+                    };
+                    deferred_files.sort_by(|a, b| cost(&b.1).cmp(&cost(&a.1)));
+                }
                 let par_found = search_deferred_files(dfd, &deferred_files, cfg, out_lock, stats, stop_early, had_error, cur_dir.local_fs);
                 if par_found {
                     local_found = true;
@@ -1767,6 +1809,24 @@ fn search_fd(
     search_fd_walk(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, false)
 }
 
+
+/// read() for a search input: from the in-memory decompressed buffer when set.
+#[inline]
+fn zread(fd: u32, buf: &mut [u8], scratch: &mut NfaScratch) -> isize {
+    if scratch.zip_mem_addr != 0 {
+        let pos = scratch.zip_mem_pos;
+        let n = buf.len().min(scratch.zip_mem_len - pos);
+        if n > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping((scratch.zip_mem_addr as *const u8).add(pos), buf.as_mut_ptr(), n);
+            }
+        }
+                scratch.zip_mem_pos = pos + n;
+        return n as isize;
+    }
+    linux::read(fd, buf)
+}
+
 fn search_fd_walk(
     fd: u32,
     display_path: &[u8],
@@ -1827,7 +1887,7 @@ fn search_fd_fast(
             read_buf.resize(new_len, 0);
         }
         let cap = read_buf.len();
-        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        let n = zread(fd, &mut read_buf[carry..cap], scratch);
         if n < 0 {
             break;
         }
@@ -2235,7 +2295,7 @@ fn search_fd_general(
             read_buf.resize(new_len, 0);
         }
         let cap = read_buf.len();
-        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        let n = zread(fd, &mut read_buf[carry..cap], scratch);
         if n < 0 {
             break;
         }
@@ -2663,7 +2723,7 @@ fn search_fd_multiline(
     let mut data = Vec::new();
     let mut tmp = vec![0u8; 64 * 1024];
     loop {
-        let n = linux::read(fd, &mut tmp);
+        let n = zread(fd, &mut tmp, scratch);
         if n <= 0 {
             break;
         }
@@ -3514,7 +3574,7 @@ fn search_fd_fast_multi(
             read_buf.resize(new_len, 0);
         }
         let cap = read_buf.len();
-        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        let n = zread(fd, &mut read_buf[carry..cap], scratch);
         if n < 0 { break; }
         let nread = n as usize;
         if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
@@ -3781,7 +3841,7 @@ fn search_fd_fast_json(
             read_buf.resize(new_len, 0);
         }
         let cap = read_buf.len();
-        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        let n = zread(fd, &mut read_buf[carry..cap], scratch);
         if n < 0 { break; }
         let nread = n as usize;
         if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
@@ -3965,7 +4025,7 @@ fn search_fd_fast_dfa_count(
             read_buf.resize(new_len, 0);
         }
         let cap = read_buf.len();
-        let n = linux::read(fd, &mut read_buf[carry..cap]);
+        let n = zread(fd, &mut read_buf[carry..cap], scratch);
         if n < 0 { break; }
         let nread = n as usize;
         if nread > 0 && !scratch.saw_nul && find_nul(&read_buf[carry..carry + nread]).is_some() { scratch.saw_nul = true; }
@@ -4781,6 +4841,125 @@ fn search_binary_aware(
     is_stdin: bool,
     short_read_is_eof: bool,
 ) -> bool {
+    if cfg.search_zip && !is_stdin && !cfg.files_list_only {
+        let mut fmt = zip::format_by_extension(display_path);
+        if fmt == FMT_NONE {
+            let mut hdr = [0u8; 8];
+            let n = linux::pread64(fd, &mut hdr, 0usize);
+            if n > 0 {
+                fmt = zip::format_by_magic(&hdr[..n as usize]);
+            }
+        }
+        if fmt != FMT_NONE {
+            let src = read_all_pread(fd, 0);
+            let mut dec = zip::decode(fmt, &src);
+            if dec.error {
+                stats.zip_error.store(true, Ordering::Relaxed);
+                // ripgrep reads the decompressor pipe and, when the decompressor
+                // fails, drops the trailing unterminated line.
+                if dec.data.last() != Some(&b'
+') {
+                    match dec.data.iter().rposition(|&b| b == b'
+') {
+                        Some(i) => dec.data.truncate(i + 1),
+                        None => dec.data.clear(),
+                    }
+                }
+            }
+            // NUL-free, non-UTF-16 output is searched straight from memory; files
+            // that need re-reads (binary fallback, UTF-16) go through a memfd.
+            let mem_ok = !dec.data.is_empty()
+                && find_nul(&dec.data).is_none()
+                && !(dec.data.len() >= 2 && bom_kind(dec.data[0], dec.data[1]) != 0);
+            let mfd = if mem_ok {
+                scratch.zip_mem_addr = dec.data.as_ptr() as usize;
+                scratch.zip_mem_len = dec.data.len();
+                scratch.zip_mem_pos = 0;
+                0
+            } else {
+                memfd_with(&dec.data)
+            };
+            if mfd < 0 {
+                return false;
+            }
+            // Decompressed data is searched with buffered-reader semantics, like
+            // ripgrep reading the decompressor's pipe.
+            let zmode = if mode == BIN_EXPLICIT_MMAP { BIN_CONVERT } else { mode };
+            if !dec.error {
+                let prev_stream = scratch.zip_stream_ok;
+                scratch.zip_stream_ok = prev_stream && find_nul(&dec.data).is_none();
+                scratch.zip_active = true;
+                let m = search_binary_aware_encoded(mfd as u32, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, zmode, false, false);
+                scratch.zip_stream_ok = prev_stream;
+                scratch.zip_active = false;
+                if mem_ok { scratch.zip_mem_addr = 0; } else { unsafe { linux::close(mfd as u32); } }
+                return m;
+            }
+            // The decompressor failed: ripgrep reports the error and prints matches
+            // found in the data read so far, but treats the search as errored, so
+            // end-of-file output (counts, --files-without-match, JSON "end") and
+            // statistics for this file are not produced.
+            let snap = (
+                stats.files_searched.load(Ordering::Relaxed),
+                stats.files_with_match.load(Ordering::Relaxed),
+                stats.matched_lines.load(Ordering::Relaxed),
+                stats.total_matches.load(Ordering::Relaxed),
+                stats.bytes_searched.load(Ordering::Relaxed),
+            );
+            let before = out_buf.len();
+            let prev_capture = scratch.capture_no_flush;
+            scratch.capture_no_flush = true;
+            let m = search_binary_aware_encoded(mfd as u32, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, zmode, false, false);
+            scratch.capture_no_flush = prev_capture;
+            if mem_ok { scratch.zip_mem_addr = 0; } else { unsafe { linux::close(mfd as u32); } }
+            stats.files_searched.store(snap.0, Ordering::Relaxed);
+            stats.files_with_match.store(snap.1, Ordering::Relaxed);
+            stats.matched_lines.store(snap.2, Ordering::Relaxed);
+            stats.total_matches.store(snap.3, Ordering::Relaxed);
+            stats.bytes_searched.store(snap.4, Ordering::Relaxed);
+            if cfg.count_only || cfg.count_matches || cfg.files_without_match {
+                out_buf.truncate(before);
+            } else if cfg.out.json {
+                // Drop the trailing JSON "end" record for this file, if present.
+                let tail = out_buf[before..].to_vec();
+                let mut lines: Vec<&[u8]> = tail.split(|&b| b == b'\n').collect();
+                let had_nl = tail.last() == Some(&b'\n');
+                if had_nl {
+                    lines.pop();
+                }
+                if let Some(last) = lines.last() {
+                    if last.starts_with(b"{\"type\":\"end\"") {
+                        lines.pop();
+                        let mut rebuilt: Vec<u8> = Vec::with_capacity(tail.len());
+                        for l in lines {
+                            rebuilt.extend_from_slice(l);
+                            rebuilt.push(b'\n');
+                        }
+                        out_buf.truncate(before);
+                        out_buf.extend_from_slice(&rebuilt);
+                    }
+                }
+            }
+            return m;
+        }
+    }
+    search_binary_aware_encoded(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof)
+}
+
+fn search_binary_aware_encoded(
+    fd: u32,
+    display_path: &[u8],
+    cfg: &Config,
+    read_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+    scratch: &mut NfaScratch,
+    out_lock: &Mutex<()>,
+    stats: &RunStats,
+    stop_early: &AtomicBool,
+    mode: u8,
+    is_stdin: bool,
+    short_read_is_eof: bool,
+) -> bool {
     if cfg.no_encoding || cfg.files_list_only {
         return search_binary_aware_raw(fd, display_path, cfg, read_buf, out_buf, scratch, out_lock, stats, stop_early, mode, is_stdin, short_read_is_eof);
     }
@@ -4913,7 +5092,7 @@ fn search_binary_aware_raw(
         let prev_ctx_file = stats.printed_context_file.load(Ordering::Relaxed);
         let prev_heading_file = stats.printed_heading_file.load(Ordering::Relaxed);
         let ccfg = cfg;
-        scratch.capture_no_flush = true;
+        scratch.capture_no_flush = !(scratch.zip_stream_ok && scratch.zip_active);
         scratch.saw_nul = false;
         scratch.bytes_read = 0;
         scratch.file_cache.clear();
