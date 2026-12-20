@@ -73,7 +73,8 @@ The script checks the OS, CPU (AVX2) and SHA-256 checksum, then installs the bin
 ### Homebrew (Linuxbrew on x86-64)
 
 ```bash
-brew install mikestangdevs/tap/fang
+brew tap mikestangdevs/fang
+brew install fang
 ```
 
 The tap formula installs the prebuilt Linux x86-64 binary, so it works on Linuxbrew x86-64 with AVX2, not on macOS.
