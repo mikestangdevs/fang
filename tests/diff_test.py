@@ -1361,6 +1361,98 @@ def main():
         ml_case("dir", ["-f", "pats_12.txt", "."])
         print(f"multi-literal parity cases: {ml_added}")
 
+
+        # Unicode parity (word/digit/space classes, boundaries, -w, -i, -S, -F -i, (?-u), --no-unicode, bracket classes)
+        uni_dir = tempfile.mkdtemp(prefix="fang_uni_")
+        extra_tmp.append(uni_dir)
+        _u_lines = [
+            "café CAFÉ Café cafe",
+            "naïve NAÏVE résumé RÉSUMÉ",
+            "Straße STRASSE straße STRASẞE",
+            "über ÜBER Über uber",
+            "Ångström ångström ÄÖÜ äöü",
+            "Ωμέγα ωμέγα ΩΜΈΓΑ ωμέγα",
+            "σοφός σοφόσ ΣΟΦΌΣ σ Σ ς",
+            "λόγος λόγoς ΛΌΓΟΣ",
+            "привет ПРИВЕТ Привет мир МИР",
+            "Москва москва МОСКВА",
+            "مرحبا بالعالم",
+            "١٢٣ ٤٥٦ 789 ०१२ ௩௪௫ ０１２",
+            "हिन्दी नमस्ते देवनागरी",
+            "日本語 テスト 東京 中文字符 한국어",
+            "é é combining ä ö",
+            "non breaking space ideographic　space",
+            "em space thin space line sep",
+            "word_1 2nd _under_ 123abc",
+            " Kelvin K sign Kelvin",
+            "İstanbul istanbul i̇stanbul",
+            "ı İ i I",
+            "ﬃ ﬂ ﬁ ligature",
+            "①②③ Ⅳ Ⅷ",
+            "🙂 emoji 🚀 test",
+            "zero​width​joiner",
+            "end-of-line café",
+        ]
+        _u_text = "\n".join(_u_lines).encode("utf-8") + b"\n"
+        _u_files = {
+            "uni.txt": _u_text,
+            "ascii.txt": b"Holmes holmes HOLMES Watson\nSherlock Holmes 221B\nfoo_bar baz 42\n",
+            "bad_utf8.txt": b"caf\xe9 latin1\n\xff\xfe junk \xc3 \xa9 end\nword\x80word w\xc3\n\xed\xa0\x80 surrogate\n\xc3\n",
+            "mixed.txt": b"ascii only line\ncaf\xc3\xa9 mixed\n\x80 stray\n\xe2\x80 bad3\n",
+            "empty_u.txt": b"",
+            "nonl_u.txt": "café Ωμέγα".encode("utf-8"),
+        }
+        for _fn, _data in _u_files.items():
+            with open(os.path.join(uni_dir, _fn), "wb") as _fh:
+                _fh.write(_data)
+        os.makedirs(os.path.join(uni_dir, "d"))
+        with open(os.path.join(uni_dir, "d", "a.txt"), "wb") as _fh:
+            _fh.write(_u_text)
+        with open(os.path.join(uni_dir, "d", "b.txt"), "wb") as _fh:
+            _fh.write(_u_files["bad_utf8.txt"])
+        uni_added = 0
+        uni_failed = 0
+        def uni_case(args):
+            nonlocal uni_added, uni_failed, passed, failed
+            ok, rc1, rc2, o1, o2 = run_both(args, cwd=uni_dir)
+            uni_added += 1
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                uni_failed += 1
+                print(f"FAIL [unicode {' '.join(args)}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}"[:500])
+                print(f"  FANG: {o2!r}"[:500])
+        _u_pats = [r"\w+", r"\W+", r"\d+", r"\D+", r"\s+", r"\S+", r"\b", r"\B", r".", r".+",
+                   r"\w", r"\d", r"\s", r"\b\w+\b", r"\b\w{4,}\b", r"\B\w",
+                   r"[\w]+", r"[^\w]+", r"[\d]", r"[^\s]+", r"[\w\s]+",
+                   "café", "CAFÉ", "straße", "Ωμέγα", "σ", "ς", "Σ", "привет", "ПРИВЕТ",
+                   "①", "１２", "١٢", "०१", "日本語", "é", " ", "K", "İ", "ı",
+                   r"\bcafé\b", r"\bΩμέγα\b", r"café|naïve", r"^\w+", r"\w+$",
+                   r"(?-u)\w+", r"(?-u)\d+", r"(?-u)\s+", r"(?-u)\b", r"(?i)café", r"(?i)\w+",
+                   r"\w{2,4}", r"\d{2}", r"[a-zé]+", r"[^\x00-\x7F]+"]
+        _u_flags = [[], ["-o"], ["-c"], ["-n"], ["-v"], ["-i"], ["-S"], ["-F"], ["-F", "-i"],
+                    ["-w"], ["-i", "-w"], ["--no-unicode"], ["-o", "-b"], ["--count-matches"], ["-n", "-o"]]
+        for _p in _u_pats:
+            for _fl in _u_flags:
+                uni_case(_fl + ["-e", _p, "uni.txt"])
+        _u_sub = [r"\w+", r"\d+", r"\s", r"\b", "café", "σ", "ς", r"(?-u)\w+", r"[\w]", r"\S+"]
+        for _fn in ["ascii.txt", "bad_utf8.txt", "mixed.txt", "empty_u.txt", "nonl_u.txt"]:
+            for _p in _u_sub:
+                for _fl in [[], ["-o"], ["-i"], ["-w"], ["-n", "-c"], ["--no-unicode"], ["-v"]]:
+                    uni_case(_fl + ["-e", _p, _fn])
+        for _p in [r"\w+", "café", r"\bΩμέγα\b", r"\d+"]:
+            for _fl in [[], ["-i"], ["-l"], ["-c"], ["-n", "-H"]]:
+                uni_case(["--sort", "path"] + _fl + ["-e", _p, "d"])
+        for _p in ["Holmes", "holmes"]:
+            for _fl in [["-S"], ["-S", "-w"], ["-S", "-o"], ["-w"], ["-i", "-S"]]:
+                uni_case(_fl + ["-e", _p, "ascii.txt"])
+        for _p in [r"[^\x00-\x7F]+", r"[\x{0}-\x7f]", r"\x63af\xc3\xa9", r"caf\xc3\xa9", "(?P<Name>caf\w+)", "(?<nom>\w+)", r"\xc3\xa9", r"\xc3\x89", r"\w+", "\d+"]:
+            for _fl in [["-S"], ["-S", "-o"], ["-S", "-c"], ["-S", "-w"], ["-S", "-n"]]:
+                uni_case(_fl + ["-e", _p, "uni.txt"])
+        print(f"unicode parity cases: {uni_added} ({uni_failed} failed)")
+
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)
     finally:

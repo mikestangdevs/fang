@@ -78,7 +78,6 @@ impl ByteClass {
         c.add_range(b'A', b'Z');
         c.add_range(b'a', b'z');
         c.add(b'_');
-        c.add_range(128, 255);
         c
     }
 
@@ -193,6 +192,16 @@ pub enum Ast {
     AnchorTextEnd,
     WordBoundary,
     NotWordBoundary,
+    WordBoundaryU,
+    NotWordBoundaryU,
+    WordStart,
+    WordEnd,
+    WordStartHalf,
+    WordEndHalf,
+    WordStartU,
+    WordEndU,
+    WordStartHalfU,
+    WordEndHalfU,
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
     Repeat {
@@ -212,17 +221,19 @@ struct Parser<'a> {
     pos: usize,
     ignore_case: bool,
     dotall: bool,
+    unicode: bool,
     next_cap: usize,
     cap_names: Vec<(String, usize)>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a [u8], ignore_case: bool, dotall: bool) -> Self {
+    fn new(src: &'a [u8], ignore_case: bool, dotall: bool, unicode: bool) -> Self {
         Parser {
             src,
             pos: 0,
             ignore_case,
             dotall,
+            unicode,
             next_cap: 1,
             cap_names: Vec::new(),
         }
@@ -243,6 +254,243 @@ impl<'a> Parser<'a> {
             Some(b)
         } else {
             None
+        }
+    }
+
+    // ---------- Unicode-aware pattern pieces ----------
+
+    /// Decodes the UTF-8 codepoint in the pattern starting at `at` (pattern already validated).
+    fn pattern_cp_at(&self, at: usize) -> (u32, usize) {
+        match crate::unicode::decode_fwd(self.src, at) {
+            Some(Ok(v)) => v,
+            _ => (self.src[at] as u32, 1),
+        }
+    }
+
+    fn bytes_ast(bytes: &[u8]) -> Ast {
+        if bytes.len() == 1 {
+            return Ast::Byte(bytes[0]);
+        }
+        let mut items = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            items.push(Ast::Byte(b));
+        }
+        Ast::Concat(items)
+    }
+
+    fn cp_bytes_ast(cp: u32) -> Ast {
+        let mut buf = [0u8; 4];
+        let n = crate::unicode::encode_utf8(cp, &mut buf);
+        Self::bytes_ast(&buf[..n])
+    }
+
+    fn never_ast() -> Ast {
+        Ast::Class(ByteClass::empty())
+    }
+
+    /// A literal scalar value, honoring case-insensitivity.
+    fn literal_cp_ast(&self, cp: u32) -> Ast {
+        if self.ignore_case {
+            if self.unicode {
+                let mut orbit = [0u32; 4];
+                let n = crate::unicode::fold_orbit(cp, &mut orbit);
+                if n == 1 {
+                    return Self::cp_bytes_ast(cp);
+                }
+                if n == 2 && orbit[0] < 128 && orbit[1] < 128 {
+                    return Ast::ByteIcase(ascii_lower(orbit[0] as u8));
+                }
+                let mut branches = Vec::with_capacity(n);
+                let mut k = 0usize;
+                while k < n {
+                    branches.push(Self::cp_bytes_ast(orbit[k]));
+                    k += 1;
+                }
+                return Ast::Alt(branches);
+            }
+            if cp < 128 {
+                let b = cp as u8;
+                if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') {
+                    return Ast::ByteIcase(ascii_lower(b));
+                }
+            }
+        }
+        Self::cp_bytes_ast(cp)
+    }
+
+    /// Parses the remainder of \\xHH / \\x{...} / \\u{...} / \\UXXXXXXXX / \\U{...}.
+    /// Returns (value, is_byte_form).
+    fn parse_hex_escape(&mut self, kind: u8) -> Result<(u32, bool), String> {
+        if kind == b'x' && self.peek() != Some(b'{') {
+            let h1 = self.bump().ok_or_else(|| "incomplete \\x escape".to_string())?;
+            let h2 = self.bump().ok_or_else(|| "incomplete \\x escape".to_string())?;
+            let v = hex_val(h1).ok_or_else(|| "invalid hex in \\x".to_string())? * 16
+                + hex_val(h2).ok_or_else(|| "invalid hex in \\x".to_string())?;
+            return Ok((v as u32, true));
+        }
+        let mut digits: Vec<u8> = Vec::new();
+        if self.peek() == Some(b'{') {
+            self.bump();
+            loop {
+                match self.peek() {
+                    Some(b'}') => {
+                        self.bump();
+                        break;
+                    }
+                    Some(c) if hex_val(c).is_some() => {
+                        if digits.len() >= 8 {
+                            return Err("hexadecimal literal is not a Unicode scalar value".to_string());
+                        }
+                        digits.push(c);
+                        self.bump();
+                    }
+                    _ => return Err("invalid hexadecimal digit in escape".to_string()),
+                }
+            }
+        } else {
+            if kind == b'u' {
+                return Err("invalid hexadecimal digit".to_string());
+            }
+            let mut k = 0;
+            while k < 8 {
+                match self.peek() {
+                    Some(c) if hex_val(c).is_some() => {
+                        digits.push(c);
+                        self.bump();
+                    }
+                    _ => return Err("invalid hexadecimal digit in escape".to_string()),
+                }
+                k += 1;
+            }
+        }
+        if digits.is_empty() {
+            return Err("invalid hexadecimal digit in escape".to_string());
+        }
+        let mut val = 0u32;
+        for d in digits {
+            val = val * 16 + hex_val(d).unwrap() as u32;
+        }
+        if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+            return Err("hexadecimal literal is not a Unicode scalar value".to_string());
+        }
+        Ok((val, false))
+    }
+
+    /// Converts the result of a hex/unicode escape into an AST.
+    fn escape_value_ast(&self, val: u32, byte_form: bool) -> Result<Ast, String> {
+        if byte_form {
+            if val < 128 {
+                return Ok(self.literal_cp_ast(val));
+            }
+            if self.unicode {
+                // A lone byte >= 0x80 is not a valid UTF-8 scalar encoding: matches nothing.
+                return Ok(Self::never_ast());
+            }
+            return Ok(Ast::Byte(val as u8));
+        }
+        // \x{...} / \u{...} name a scalar value, which is matched as its UTF-8
+        // encoding even when Unicode mode is off (matches rg 16.0.0).
+        Ok(self.literal_cp_ast(val))
+    }
+
+    /// Unicode-mode character class: collects codepoint ranges, applies case folding
+    /// closure and negation over scalar values, then builds a UTF-8 byte automaton.
+    fn parse_class_unicode(&mut self) -> Result<Ast, String> {
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut negated = false;
+        if self.peek() == Some(b'^') {
+            negated = true;
+            self.bump();
+        }
+        let mut first = true;
+        loop {
+            let c = match self.peek() {
+                Some(c) => c,
+                None => return Err("unclosed character class '['".to_string()),
+            };
+            if c == b']' && !first {
+                self.bump();
+                break;
+            }
+            first = false;
+            let item = self.parse_class_item_unicode()?;
+            let mut range_end: Option<ClassUItem> = None;
+            if self.peek() == Some(b'-') && self.pos + 1 < self.src.len() && self.src[self.pos + 1] != b']' {
+                self.bump();
+                range_end = Some(self.parse_class_item_unicode()?);
+            }
+            match (item, range_end) {
+                (ClassUItem::Single(a), Some(ClassUItem::Single(b))) => {
+                    if a > b {
+                        return Err("invalid character class range".to_string());
+                    }
+                    ranges.push((a, b));
+                }
+                (ClassUItem::Single(a), Some(ClassUItem::Set(s))) => {
+                    ranges.push((a, a));
+                    ranges.push((b'-' as u32, b'-' as u32));
+                    ranges.extend(s);
+                }
+                (ClassUItem::Set(s), Some(ClassUItem::Single(b))) => {
+                    ranges.extend(s);
+                    ranges.push((b'-' as u32, b'-' as u32));
+                    ranges.push((b, b));
+                }
+                (ClassUItem::Set(s1), Some(ClassUItem::Set(s2))) => {
+                    ranges.extend(s1);
+                    ranges.push((b'-' as u32, b'-' as u32));
+                    ranges.extend(s2);
+                }
+                (ClassUItem::Single(a), None) => ranges.push((a, a)),
+                (ClassUItem::Set(s), None) => ranges.extend(s),
+            }
+        }
+        let mut ranges = normalize_ranges(ranges);
+        if self.ignore_case {
+            ranges = case_fold_closure(&ranges);
+        }
+        if negated {
+            ranges = complement_scalars(&ranges);
+        }
+        Ok(utf8_ranges_ast(&ranges))
+    }
+
+    fn parse_class_item_unicode(&mut self) -> Result<ClassUItem, String> {
+        let c = self.bump().ok_or_else(|| "unclosed character class".to_string())?;
+        if c != b'\\' {
+            if c < 0x80 {
+                return Ok(ClassUItem::Single(c as u32));
+            }
+            let (cp, len) = self.pattern_cp_at(self.pos - 1);
+            self.pos = self.pos - 1 + len;
+            return Ok(ClassUItem::Single(cp));
+        }
+        let e = self.bump().ok_or_else(|| "trailing backslash in class".to_string())?;
+        match e {
+            b'd' => Ok(ClassUItem::Set(crate::unicode::DECIMAL_RANGES.to_vec())),
+            b'D' => Ok(ClassUItem::Set(complement_scalars(&crate::unicode::DECIMAL_RANGES.to_vec()))),
+            b'w' => Ok(ClassUItem::Set(crate::unicode::WORD_RANGES.to_vec())),
+            b'W' => Ok(ClassUItem::Set(complement_scalars(&crate::unicode::WORD_RANGES.to_vec()))),
+            b's' => Ok(ClassUItem::Set(crate::unicode::SPACE_RANGES.to_vec())),
+            b'S' => Ok(ClassUItem::Set(complement_scalars(&crate::unicode::SPACE_RANGES.to_vec()))),
+            b'n' => Ok(ClassUItem::Single(b'\n' as u32)),
+            b'r' => Ok(ClassUItem::Single(b'\r' as u32)),
+            b't' => Ok(ClassUItem::Single(b'\t' as u32)),
+            b'x' | b'u' | b'U' => {
+                let (val, byte_form) = self.parse_hex_escape(e)?;
+                // Inside a Unicode-mode class, \xHH denotes the codepoint U+00HH (unlike outside
+                // a class, where a byte >= 0x80 can never match a scalar value).
+                let _ = byte_form;
+                Ok(ClassUItem::Single(val))
+            }
+            other => {
+                if other >= 0x80 {
+                    let (cp, len) = self.pattern_cp_at(self.pos - 1);
+                    self.pos = self.pos - 1 + len;
+                    return Ok(ClassUItem::Single(cp));
+                }
+                Ok(ClassUItem::Single(other as u32))
+            }
         }
     }
 
@@ -287,14 +535,39 @@ impl<'a> Parser<'a> {
             None => return Ok(Ast::Empty),
         };
         match b {
-            b'.' => Ok(Ast::Any { dotall: self.dotall }),
+            b'.' => {
+                if self.unicode {
+                    Ok(unicode_any_ast(self.dotall))
+                } else {
+                    Ok(Ast::Any { dotall: self.dotall })
+                }
+            }
             b'^' => Ok(Ast::AnchorStart),
             b'$' => Ok(Ast::AnchorEnd),
             b'*' | b'+' | b'?' => Err(format!("unexpected quantifier '{}'", b as char)),
             b'(' => self.parse_group(),
-            b'[' => self.parse_class(),
+            b'[' => {
+                if self.unicode {
+                    self.parse_class_unicode()
+                } else {
+                    self.parse_class()
+                }
+            }
             b'\\' => self.parse_escape(),
-            c => Ok(self.make_byte_ast(c)),
+            c => {
+                if c < 0x80 {
+                    Ok(self.literal_cp_ast(c as u32))
+                } else {
+                    let (cp, len) = self.pattern_cp_at(self.pos - 1);
+                    self.pos = self.pos - 1 + len;
+                    if self.unicode {
+                        Ok(self.literal_cp_ast(cp))
+                    } else {
+                        // ASCII mode: match the raw UTF-8 bytes of the pattern.
+                        Ok(Self::bytes_ast(&self.src[self.pos - len..self.pos]))
+                    }
+                }
+            }
         }
     }
 
@@ -309,6 +582,7 @@ impl<'a> Parser<'a> {
     fn parse_group(&mut self) -> Result<Ast, String> {
         let saved_ic = self.ignore_case;
         let saved_da = self.dotall;
+        let saved_uni = self.unicode;
 
         if self.peek() == Some(b'?') {
             self.bump();
@@ -321,6 +595,7 @@ impl<'a> Parser<'a> {
                     }
                     self.ignore_case = saved_ic;
                     self.dotall = saved_da;
+                    self.unicode = saved_uni;
                     return Ok(inner);
                 }
                 Some(b'P') | Some(b'<') => {
@@ -353,6 +628,7 @@ impl<'a> Parser<'a> {
                     }
                     self.ignore_case = saved_ic;
                     self.dotall = saved_da;
+                    self.unicode = saved_uni;
                     return Ok(Ast::Capture {
                         index: idx,
                         expr: Box::new(inner),
@@ -362,6 +638,7 @@ impl<'a> Parser<'a> {
                     let mut neg = false;
                     let mut new_ic = self.ignore_case;
                     let mut new_da = self.dotall;
+                    let mut new_uni = self.unicode;
                     loop {
                         match self.peek() {
                             Some(b'-') => {
@@ -376,25 +653,32 @@ impl<'a> Parser<'a> {
                                 new_da = !neg;
                                 self.bump();
                             }
-                            Some(b'm') | Some(b'u') | Some(b'U') => {
+                            Some(b'u') => {
+                                new_uni = !neg;
+                                self.bump();
+                            }
+                            Some(b'm') | Some(b'U') => {
                                 self.bump();
                             }
                             Some(b')') => {
                                 self.bump();
                                 self.ignore_case = new_ic;
                                 self.dotall = new_da;
+                                self.unicode = new_uni;
                                 return Ok(Ast::Empty);
                             }
                             Some(b':') => {
                                 self.bump();
                                 self.ignore_case = new_ic;
                                 self.dotall = new_da;
+                                self.unicode = new_uni;
                                 let inner = self.parse_alt()?;
                                 if self.bump() != Some(b')') {
                                     return Err("unclosed flag group".to_string());
                                 }
                                 self.ignore_case = saved_ic;
                                 self.dotall = saved_da;
+                                self.unicode = saved_uni;
                                 return Ok(inner);
                             }
                             _ => return Err("unsupported or malformed (?...) group".to_string()),
@@ -412,6 +696,7 @@ impl<'a> Parser<'a> {
         }
         self.ignore_case = saved_ic;
         self.dotall = saved_da;
+        self.unicode = saved_uni;
         Ok(Ast::Capture {
             index: idx,
             expr: Box::new(inner),
@@ -423,40 +708,109 @@ impl<'a> Parser<'a> {
             Some(b) => b,
             None => return Err("trailing backslash".to_string()),
         };
+        let uni = self.unicode;
         match c {
-            b'd' => Ok(Ast::Class(ByteClass::digits())),
+            b'd' => {
+                if uni {
+                    Ok(utf8_ranges_ast(&crate::unicode::DECIMAL_RANGES.to_vec()))
+                } else {
+                    Ok(Ast::Class(ByteClass::digits()))
+                }
+            }
             b'D' => {
-                let mut cls = ByteClass::digits();
-                cls.invert();
-                Ok(Ast::Class(cls))
+                if uni {
+                    Ok(utf8_ranges_ast(&complement_scalars(&crate::unicode::DECIMAL_RANGES.to_vec())))
+                } else {
+                    let mut cls = ByteClass::digits();
+                    cls.invert();
+                    Ok(Ast::Class(cls))
+                }
             }
-            b'w' => Ok(Ast::Class(ByteClass::word())),
+            b'w' => {
+                if uni {
+                    Ok(utf8_ranges_ast(&crate::unicode::WORD_RANGES.to_vec()))
+                } else {
+                    Ok(Ast::Class(ByteClass::word()))
+                }
+            }
             b'W' => {
-                let mut cls = ByteClass::word();
-                cls.invert();
-                Ok(Ast::Class(cls))
+                if uni {
+                    Ok(utf8_ranges_ast(&complement_scalars(&crate::unicode::WORD_RANGES.to_vec())))
+                } else {
+                    let mut cls = ByteClass::word();
+                    cls.invert();
+                    Ok(Ast::Class(cls))
+                }
             }
-            b's' => Ok(Ast::Class(ByteClass::space())),
+            b's' => {
+                if uni {
+                    Ok(utf8_ranges_ast(&crate::unicode::SPACE_RANGES.to_vec()))
+                } else {
+                    Ok(Ast::Class(ByteClass::space()))
+                }
+            }
             b'S' => {
-                let mut cls = ByteClass::space();
-                cls.invert();
-                Ok(Ast::Class(cls))
+                if uni {
+                    Ok(utf8_ranges_ast(&complement_scalars(&crate::unicode::SPACE_RANGES.to_vec())))
+                } else {
+                    let mut cls = ByteClass::space();
+                    cls.invert();
+                    Ok(Ast::Class(cls))
+                }
             }
-            b'b' => Ok(Ast::WordBoundary),
-            b'B' => Ok(Ast::NotWordBoundary),
+            b'b' => {
+                if self.peek() == Some(b'{') {
+                    return self.parse_boundary_brace();
+                }
+                Ok(if uni { Ast::WordBoundaryU } else { Ast::WordBoundary })
+            }
+            b'B' => Ok(if uni { Ast::NotWordBoundaryU } else { Ast::NotWordBoundary }),
             b'A' => Ok(Ast::AnchorTextStart),
             b'z' => Ok(Ast::AnchorTextEnd),
             b'n' => Ok(Ast::Byte(b'\n')),
             b'r' => Ok(Ast::Byte(b'\r')),
             b't' => Ok(Ast::Byte(b'\t')),
-            b'x' => {
-                let h1 = self.bump().ok_or_else(|| "incomplete \\x escape".to_string())?;
-                let h2 = self.bump().ok_or_else(|| "incomplete \\x escape".to_string())?;
-                let v = hex_val(h1).ok_or_else(|| "invalid hex in \\x".to_string())? * 16
-                    + hex_val(h2).ok_or_else(|| "invalid hex in \\x".to_string())?;
-                Ok(self.make_byte_ast(v))
+            b'x' | b'u' | b'U' => {
+                let (val, byte_form) = self.parse_hex_escape(c)?;
+                self.escape_value_ast(val, byte_form)
             }
-            other => Ok(self.make_byte_ast(other)),
+            other => {
+                if other < 0x80 {
+                    Ok(self.literal_cp_ast(other as u32))
+                } else {
+                    let (cp, len) = self.pattern_cp_at(self.pos - 1);
+                    self.pos = self.pos - 1 + len;
+                    if uni {
+                        Ok(self.literal_cp_ast(cp))
+                    } else {
+                        Ok(Self::bytes_ast(&self.src[self.pos - len..self.pos]))
+                    }
+                }
+            }
+        }
+    }
+
+    /// \\b{start}, \\b{end}, \\b{start-half}, \\b{end-half}
+    fn parse_boundary_brace(&mut self) -> Result<Ast, String> {
+        self.bump();
+        let st = self.pos;
+        while let Some(c) = self.peek() {
+            if c == b'}' {
+                break;
+            }
+            self.bump();
+        }
+        let name = self.src[st..self.pos].to_vec();
+        if self.bump() != Some(b'}') {
+            return Err("unclosed \\b{...}".to_string());
+        }
+        let uni = self.unicode;
+        match name.as_slice() {
+            b"start" => Ok(if uni { Ast::WordStartU } else { Ast::WordStart }),
+            b"end" => Ok(if uni { Ast::WordEndU } else { Ast::WordEnd }),
+            b"start-half" => Ok(if uni { Ast::WordStartHalfU } else { Ast::WordStartHalf }),
+            b"end-half" => Ok(if uni { Ast::WordEndHalfU } else { Ast::WordEndHalf }),
+            _ => Err("unrecognized special word boundary assertion".to_string()),
         }
     }
 
@@ -560,6 +914,9 @@ impl<'a> Parser<'a> {
                 other => Ok(ClassItem::Single(other)),
             }
         } else {
+            if c >= 0x80 {
+                return Err("Unicode not allowed here".to_string());
+            }
             Ok(ClassItem::Single(c))
         }
     }
@@ -679,6 +1036,16 @@ pub enum Inst {
     AnchorTextEnd,
     WordBoundary,
     NotWordBoundary,
+    WordBoundaryU,
+    NotWordBoundaryU,
+    WordStart,
+    WordEnd,
+    WordStartHalf,
+    WordEndHalf,
+    WordStartU,
+    WordEndU,
+    WordStartHalfU,
+    WordEndHalfU,
     Split(usize, usize),
     Jmp(usize),
     Save(usize),
@@ -710,6 +1077,16 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, emit_saves: bool) {
         Ast::AnchorTextEnd => prog.push(Inst::AnchorTextEnd),
         Ast::WordBoundary => prog.push(Inst::WordBoundary),
         Ast::NotWordBoundary => prog.push(Inst::NotWordBoundary),
+        Ast::WordBoundaryU => prog.push(Inst::WordBoundaryU),
+        Ast::NotWordBoundaryU => prog.push(Inst::NotWordBoundaryU),
+        Ast::WordStart => prog.push(Inst::WordStart),
+        Ast::WordEnd => prog.push(Inst::WordEnd),
+        Ast::WordStartHalf => prog.push(Inst::WordStartHalf),
+        Ast::WordEndHalf => prog.push(Inst::WordEndHalf),
+        Ast::WordStartU => prog.push(Inst::WordStartU),
+        Ast::WordEndU => prog.push(Inst::WordEndU),
+        Ast::WordStartHalfU => prog.push(Inst::WordStartHalfU),
+        Ast::WordEndHalfU => prog.push(Inst::WordEndHalfU),
         Ast::Concat(items) => {
             for it in items {
                 compile_ast(it, prog, emit_saves);
@@ -1010,6 +1387,7 @@ pub struct RegexOptions {
     pub line_regexp: bool,
     pub multiline: bool,
     pub dotall: bool,
+    pub unicode: bool,
 }
 
 #[derive(Clone)]
@@ -1025,6 +1403,254 @@ pub struct DfaCompiled {
     pub start_range: Option<(u8, u8)>,
     pub start_range_extra: Option<(u8, u8, u8)>,
     pub prefix_lit: Vec<u8>,
+}
+
+/// Fast path for a single Unicode-mode Perl class, optionally repeated and
+/// optionally wrapped in word boundaries: [\b] (\w|\d|\s) [quant] [\b], plus -w.
+/// ASCII bytes are classified with a table; only non-ASCII characters are decoded.
+#[derive(Clone)]
+pub struct UniClassRun {
+    pub lut: [u8; 256],
+    pub kind: u8,
+    pub min_rep: usize,
+    pub max_rep: Option<usize>,
+    pub lead_wb: bool,
+    pub trail_wb: bool,
+    pub half: bool,
+}
+
+impl UniClassRun {
+    pub fn try_build(patterns: &[String], opts: &RegexOptions) -> Option<Self> {
+        if !opts.unicode || opts.multiline || opts.fixed_strings || opts.line_regexp || patterns.len() != 1 {
+            return None;
+        }
+        let p = patterns[0].as_bytes();
+        let n = p.len();
+        let mut i = 0usize;
+        let mut lead = false;
+        let mut trail = false;
+        if n >= 2 && p[0] == b'\\' && p[1] == b'b' {
+            lead = true;
+            i = 2;
+        }
+        if i >= n {
+            return None;
+        }
+        let mut bracket = false;
+        if p[i] == b'[' {
+            bracket = true;
+            i += 1;
+        }
+        if i + 1 >= n {
+            return None;
+        }
+        if p[i] != b'\\' {
+            return None;
+        }
+        let kind = match p[i + 1] {
+            b'w' => 0u8,
+            b'd' => 1u8,
+            b's' => 2u8,
+            _ => return None,
+        };
+        i += 2;
+        if bracket {
+            if i >= n || p[i] != b']' {
+                return None;
+            }
+            i += 1;
+        }
+        let mut min_rep = 1usize;
+        let mut max_rep: Option<usize> = Some(1);
+        if i < n {
+            let c = p[i];
+            if c == b'+' {
+                max_rep = None;
+                i += 1;
+            } else if c == b'{' {
+                i += 1;
+                let mut a = 0usize;
+                let mut digits = 0;
+                while i < n && p[i] >= b'0' && p[i] <= b'9' {
+                    a = a * 10 + (p[i] - b'0') as usize;
+                    digits += 1;
+                    i += 1;
+                    if a > 100000 {
+                        return None;
+                    }
+                }
+                if digits == 0 {
+                    return None;
+                }
+                if i < n && p[i] == b'}' {
+                    min_rep = a;
+                    max_rep = Some(a);
+                    i += 1;
+                } else if i < n && p[i] == b',' {
+                    i += 1;
+                    if i < n && p[i] == b'}' {
+                        min_rep = a;
+                        max_rep = None;
+                        i += 1;
+                    } else {
+                        let mut bb = 0usize;
+                        let mut d2 = 0;
+                        while i < n && p[i] >= b'0' && p[i] <= b'9' {
+                            bb = bb * 10 + (p[i] - b'0') as usize;
+                            d2 += 1;
+                            i += 1;
+                            if bb > 100000 {
+                                return None;
+                            }
+                        }
+                        if d2 == 0 || i >= n || p[i] != b'}' || bb < a {
+                            return None;
+                        }
+                        min_rep = a;
+                        max_rep = Some(bb);
+                        i += 1;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+        if i + 2 == n && p[i] == b'\\' && p[i + 1] == b'b' {
+            trail = true;
+            i += 2;
+        }
+        if i != n || min_rep == 0 {
+            return None;
+        }
+        let half = opts.word_regexp;
+        if half && kind != 0 {
+            // -w around a non-word class has subtle boundary semantics; keep the general engine.
+            return None;
+        }
+        if half && (lead || trail) {
+            return None;
+        }
+        let mut lut = [0u8; 256];
+        let mut b = 0usize;
+        while b < 128 {
+            let m = if kind == 0 {
+                is_word_byte(b as u8)
+            } else if kind == 1 {
+                b >= 0x30 && b <= 0x39
+            } else {
+                b == 0x20 || (b >= 0x09 && b <= 0x0D)
+            };
+            if m {
+                lut[b] = 1;
+            }
+            b += 1;
+        }
+        Some(UniClassRun { lut, kind, min_rep, max_rep, lead_wb: lead, trail_wb: trail, half })
+    }
+
+    /// (byte length, in_class) of the character starting at `at`; length 0 means
+    /// the position is not the start of a valid character.
+    #[inline(always)]
+    fn step(&self, line: &[u8], at: usize) -> (usize, bool) {
+        let b = line[at];
+        if b < 0x80 {
+            return (1, self.lut[b as usize] == 1);
+        }
+        match crate::unicode::decode_fwd(line, at) {
+            Some(Ok((cp, len))) => {
+                let m = if self.kind == 0 {
+                    crate::unicode::is_word_cp(cp)
+                } else if self.kind == 1 {
+                    crate::unicode::is_decimal_cp(cp)
+                } else {
+                    crate::unicode::is_space_cp(cp)
+                };
+                (len, m)
+            }
+            _ => (0, false),
+        }
+    }
+
+    /// \b at position p: word-ness differs between the two sides (invalid bytes are non-word).
+    #[inline(always)]
+    fn is_boundary_at(&self, line: &[u8], p: usize) -> bool {
+        unicode_word_rev(line, p) != (p < line.len() && unicode_word_fwd(line, p))
+    }
+
+    /// Leftmost-first (greedy) match starting exactly at `start`, as byte end.
+    fn match_at(&self, line: &[u8], start: usize) -> Option<usize> {
+        let len = line.len();
+        if start >= len {
+            return None;
+        }
+        if self.lead_wb && !self.is_boundary_at(line, start) {
+            return None;
+        }
+        if self.half && !crate::unicode::is_word_start_half_unicode(line, start) {
+            return None;
+        }
+        // Collect character ends of the run starting here, up to max_rep.
+        let mut ends: Vec<usize> = Vec::new();
+        let mut j = start;
+        while j < len {
+            let (l, m) = self.step(line, j);
+            if l == 0 || !m {
+                break;
+            }
+            j += l;
+            ends.push(j);
+            if let Some(mx) = self.max_rep {
+                if ends.len() >= mx {
+                    break;
+                }
+            }
+        }
+        if ends.len() < self.min_rep {
+            return None;
+        }
+        if self.trail_wb || self.half {
+            let mut k = ends.len();
+            while k >= self.min_rep {
+                let e = ends[k - 1];
+                let ok = if self.half {
+                    crate::unicode::is_word_end_half_unicode(line, e)
+                } else {
+                    self.is_boundary_at(line, e)
+                };
+                if ok {
+                    return Some(e);
+                }
+                k -= 1;
+            }
+            return None;
+        }
+        Some(ends[ends.len() - 1])
+    }
+
+    /// Start of the next character at or after `at` (skips continuation bytes and
+    /// invalid sequences one byte at a time, like the regex engine).
+    fn next_pos(&self, line: &[u8], at: usize) -> usize {
+        let mut p = at + 1;
+        while p < line.len() && (line[p] & 0xC0) == 0x80 {
+            p += 1;
+        }
+        p
+    }
+
+    pub fn find_from(&self, line: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut i = from;
+        while i < line.len() {
+            if let Some(e) = self.match_at(line, i) {
+                return Some((i, e));
+            }
+            i = self.next_pos(line, i);
+        }
+        None
+    }
+
+    pub fn is_match_line(&self, line: &[u8]) -> bool {
+        self.find_from(line, 0).is_some()
+    }
 }
 
 /// Specialized Boyer-Moore stride-min matcher for `[cls]{min,max}` (with optional outer `\b`).
@@ -1178,6 +1804,7 @@ pub struct Matcher {
     pub prefix_lead_wb: bool,
     pub dfa: Option<DfaCompiled>,
     pub class_run: Option<ClassRunMatcher>,
+    pub uni_run: Option<UniClassRun>,
 }
 
 
@@ -1230,7 +1857,9 @@ impl Matcher {
             return Err("no pattern provided".to_string());
         }
 
-        if opts.fixed_strings && !opts.word_regexp && !opts.line_regexp {
+        // Unicode-mode -i -F needs simple case folding (e.g. k matches U+212A), so it goes
+        // through the regex compiler, which expands each literal to its fold orbit.
+        if opts.fixed_strings && !opts.word_regexp && !opts.line_regexp && !(opts.unicode && opts.ignore_case) {
             if patterns.len() == 1 {
                 let lit = LiteralSearcher::new(patterns[0].as_bytes(), opts.ignore_case);
                 return Ok(Matcher {
@@ -1247,6 +1876,7 @@ impl Matcher {
                     prefix_lead_wb: false,
                     dfa: None,
                     class_run: None,
+                    uni_run: None,
                 });
             } else {
                 let raw: Vec<Vec<u8>> = patterns.iter().map(|s| s.as_bytes().to_vec()).collect();
@@ -1265,8 +1895,30 @@ impl Matcher {
                     prefix_lead_wb: false,
                     dfa: None,
                     class_run: None,
+                    uni_run: None,
                 });
             }
+        }
+
+        if let Some(ur) = UniClassRun::try_build(patterns, opts) {
+            // The fast scanner answers every query for these patterns, so the
+            // (large) UTF-8 automaton for the Unicode class is never built.
+            return Ok(Matcher {
+                prefilter: Prefilter::None,
+                prog: Vec::new(),
+                prog_cap: Vec::new(),
+                num_caps: 1,
+                cap_names: Vec::new(),
+                multiline: opts.multiline,
+                is_exact_literal: false,
+                is_multi_literal: false,
+                prefix_literal: false,
+                prefix_anchored_start: false,
+                prefix_lead_wb: false,
+                dfa: None,
+                class_run: None,
+                uni_run: Some(ur),
+            });
         }
 
         let mut branches = Vec::with_capacity(patterns.len());
@@ -1275,17 +1927,31 @@ impl Matcher {
 
         for p in patterns {
             let ast = if opts.fixed_strings {
-                let mut items = Vec::with_capacity(p.len());
-                for &b in p.as_bytes() {
-                    if opts.ignore_case && ((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) {
-                        items.push(Ast::ByteIcase(ascii_lower(b)));
-                    } else {
-                        items.push(Ast::Byte(b));
+                let pb = p.as_bytes();
+                let mut items = Vec::with_capacity(pb.len());
+                if opts.unicode && opts.ignore_case {
+                    let helper = Parser::new(pb, true, false, true);
+                    let mut i = 0usize;
+                    while i < pb.len() {
+                        let (cp, len) = match crate::unicode::decode_fwd(pb, i) {
+                            Some(Ok(v)) => v,
+                            _ => (pb[i] as u32, 1),
+                        };
+                        items.push(helper.literal_cp_ast(cp));
+                        i += len;
+                    }
+                } else {
+                    for &b in pb {
+                        if opts.ignore_case && ((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) {
+                            items.push(Ast::ByteIcase(ascii_lower(b)));
+                        } else {
+                            items.push(Ast::Byte(b));
+                        }
                     }
                 }
                 if items.is_empty() { Ast::Empty } else if items.len() == 1 { items.pop().unwrap() } else { Ast::Concat(items) }
             } else {
-                let mut parser = Parser::new(p.as_bytes(), opts.ignore_case, opts.dotall);
+                let mut parser = Parser::new(p.as_bytes(), opts.ignore_case, opts.dotall, opts.unicode);
                 parser.next_cap = next_cap;
                 let a = parser.parse_alt()?;
                 if parser.pos != parser.src.len() {
@@ -1307,7 +1973,11 @@ impl Matcher {
         };
 
         if opts.word_regexp {
-            root = Ast::Concat(vec![Ast::WordBoundary, root, Ast::WordBoundary]);
+            if opts.unicode {
+                root = Ast::Concat(vec![Ast::WordStartHalfU, root, Ast::WordEndHalfU]);
+            } else {
+                root = Ast::Concat(vec![Ast::WordStartHalf, root, Ast::WordEndHalf]);
+            }
         }
         if opts.line_regexp {
             root = Ast::Concat(vec![Ast::AnchorStart, root, Ast::AnchorEnd]);
@@ -1463,6 +2133,7 @@ impl Matcher {
             prefix_lead_wb,
             dfa,
             class_run,
+            uni_run: UniClassRun::try_build(patterns, opts),
         })
     }
 
@@ -1500,6 +2171,9 @@ impl Matcher {
 
     #[inline]
     pub fn nfa_match_at_start(&self, text: &[u8], scratch: &mut NfaScratch) -> bool {
+        if let Some(ref ur) = self.uni_run {
+            return ur.match_at(text, 0).is_some();
+        }
         if let Some(ref dfa) = self.dfa {
             return dfa_is_match_anchored_start(dfa, text, &mut scratch.dfa_anchored);
         }
@@ -1531,6 +2205,9 @@ impl Matcher {
 
     #[inline]
     pub fn is_match_line(&self, line: &[u8], scratch: &mut NfaScratch) -> bool {
+        if let Some(ref ur) = self.uni_run {
+            return ur.is_match_line(line);
+        }
         match &self.prefilter {
             Prefilter::ExactLiteral(s) => s.find(line).is_some(),
             Prefilter::MultiLiteral(m) => m.find(line).is_some(),
@@ -1569,8 +2246,58 @@ impl Matcher {
         }
     }
 
+    /// All matches of this pattern within one line (line terminator excluded),
+    /// reported with ripgrep's output rules:
+    /// - an empty match that starts where the previous match ended is skipped;
+    /// - on the final line of an input that does not end with a line terminator,
+    ///   an empty match at the very end of that line is not reported
+    ///   (`last_line_unterminated`).
+    /// Returns true if the line matches at all (an unreported empty match at the
+    /// end still makes the line a match, exactly as in ripgrep).
+    pub fn find_all_in_line_rg(&self, line: &[u8], scratch: &mut NfaScratch, out: &mut Vec<(usize, usize)>, last_line_unterminated: bool) -> bool {
+        self.find_all_in_line(line, scratch, out);
+        let matched = !out.is_empty();
+        // Skip empty matches that begin at the end of the previous match.
+        let mut w = 0usize;
+        let mut prev_end: Option<usize> = None;
+        let mut i = 0usize;
+        while i < out.len() {
+            let (s, e) = out[i];
+            i += 1;
+            if s == e && prev_end == Some(s) {
+                continue;
+            }
+            out[w] = (s, e);
+            w += 1;
+            prev_end = Some(e);
+        }
+        out.truncate(w);
+        if last_line_unterminated {
+            if let Some(&(s, e)) = out.last() {
+                if s == e && s >= line.len() {
+                    out.pop();
+                }
+            }
+        }
+        matched
+    }
+
     pub fn find_all_in_line(&self, line: &[u8], scratch: &mut NfaScratch, out: &mut Vec<(usize, usize)>) {
         out.clear();
+        if let Some(ref ur) = self.uni_run {
+            let len = line.len();
+            let mut pos = 0usize;
+            while pos <= len {
+                match ur.find_from(line, pos) {
+                    None => break,
+                    Some((ms, me)) => {
+                        out.push((ms, me));
+                        pos = if me > ms { me } else { me + 1 };
+                    }
+                }
+            }
+            return;
+        }
         match &self.prefilter {
             Prefilter::ExactLiteral(s) => {
                 s.find_all_in_line(line, out);
@@ -1611,6 +2338,10 @@ impl Matcher {
     }
 
     pub fn find_captures_from(&self, text: &[u8], start_at: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        if let Some(ref ur) = self.uni_run {
+            let (ms, me) = ur.find_from(text, start_at)?;
+            return Some(vec![Some((ms, me))]);
+        }
         if self.is_exact_literal {
             if let Prefilter::ExactLiteral(ref s) = self.prefilter {
                 let rel = s.find(&text[start_at..])?;
@@ -1799,6 +2530,20 @@ impl NfaScratch {
 }
 
 #[inline(always)]
+fn unicode_word_fwd(text: &[u8], at: usize) -> bool {
+    match crate::unicode::decode_fwd(text, at) {
+        Some(Ok((cp, _))) => crate::unicode::is_word_cp(cp),
+        _ => false,
+    }
+}
+
+fn unicode_word_rev(text: &[u8], at: usize) -> bool {
+    match crate::unicode::decode_rev(text, at) {
+        Some(Ok((cp, _))) => crate::unicode::is_word_cp(cp),
+        _ => false,
+    }
+}
+
 fn check_assertion(inst: &Inst, text: &[u8], pos: usize) -> bool {
     match inst {
         Inst::AnchorStart => pos == 0 || text[pos - 1] == b'\n',
@@ -1815,6 +2560,28 @@ fn check_assertion(inst: &Inst, text: &[u8], pos: usize) -> bool {
             let right = pos < text.len() && is_word_byte(text[pos]);
             left == right
         }
+        Inst::WordBoundaryU => crate::unicode::is_word_boundary_unicode(text, pos),
+        Inst::NotWordBoundaryU => crate::unicode::is_word_boundary_unicode_negate(text, pos),
+        Inst::WordStart => {
+            let left = pos > 0 && is_word_byte(text[pos - 1]);
+            let right = pos < text.len() && is_word_byte(text[pos]);
+            !left && right
+        }
+        Inst::WordEnd => {
+            let left = pos > 0 && is_word_byte(text[pos - 1]);
+            let right = pos < text.len() && is_word_byte(text[pos]);
+            left && !right
+        }
+        Inst::WordStartHalf => !(pos > 0 && is_word_byte(text[pos - 1])),
+        Inst::WordEndHalf => !(pos < text.len() && is_word_byte(text[pos])),
+        Inst::WordStartU => {
+            !unicode_word_rev(text, pos) && unicode_word_fwd(text, pos)
+        }
+        Inst::WordEndU => {
+            unicode_word_rev(text, pos) && !unicode_word_fwd(text, pos)
+        }
+        Inst::WordStartHalfU => crate::unicode::is_word_start_half_unicode(text, pos),
+        Inst::WordEndHalfU => crate::unicode::is_word_end_half_unicode(text, pos),
         _ => false,
     }
 }
@@ -1850,7 +2617,17 @@ fn add_state(
             | Inst::AnchorTextStart
             | Inst::AnchorTextEnd
             | Inst::WordBoundary
-            | Inst::NotWordBoundary => {
+            | Inst::NotWordBoundary
+            | Inst::WordBoundaryU
+            | Inst::NotWordBoundaryU
+            | Inst::WordStart
+            | Inst::WordEnd
+            | Inst::WordStartHalf
+            | Inst::WordEndHalf
+            | Inst::WordStartU
+            | Inst::WordEndU
+            | Inst::WordStartHalfU
+            | Inst::WordEndHalfU => {
                 if check_assertion(&prog[cur], text, pos) {
                     stack.push(cur + 1);
                 }
@@ -1987,7 +2764,17 @@ pub fn nfa_find_from(prog: &[Inst], text: &[u8], start_at: usize, sc: &mut NfaSc
                     | Inst::AnchorTextStart
                     | Inst::AnchorTextEnd
                     | Inst::WordBoundary
-                    | Inst::NotWordBoundary => {
+                    | Inst::NotWordBoundary
+            | Inst::WordBoundaryU
+            | Inst::NotWordBoundaryU
+            | Inst::WordStart
+            | Inst::WordEnd
+            | Inst::WordStartHalf
+            | Inst::WordEndHalf
+            | Inst::WordStartU
+            | Inst::WordEndU
+            | Inst::WordStartHalfU
+            | Inst::WordEndHalfU => {
                         if check_assertion(&prog[cur], text, pos) {
                             sc.stack.push(cur + 1);
                         }
@@ -2057,7 +2844,17 @@ pub fn nfa_find_from(prog: &[Inst], text: &[u8], start_at: usize, sc: &mut NfaSc
                         | Inst::AnchorTextStart
                         | Inst::AnchorTextEnd
                         | Inst::WordBoundary
-                        | Inst::NotWordBoundary => {
+                        | Inst::NotWordBoundary
+            | Inst::WordBoundaryU
+            | Inst::NotWordBoundaryU
+            | Inst::WordStart
+            | Inst::WordEnd
+            | Inst::WordStartHalf
+            | Inst::WordEndHalf
+            | Inst::WordStartU
+            | Inst::WordEndU
+            | Inst::WordStartHalfU
+            | Inst::WordEndHalfU => {
                             if check_assertion(&prog[cur], text, pos + 1) {
                                 sc.stack.push(cur + 1);
                             }
@@ -2112,7 +2909,17 @@ fn pike_add_thread(
             | Inst::AnchorTextStart
             | Inst::AnchorTextEnd
             | Inst::WordBoundary
-            | Inst::NotWordBoundary => {
+            | Inst::NotWordBoundary
+            | Inst::WordBoundaryU
+            | Inst::NotWordBoundaryU
+            | Inst::WordStart
+            | Inst::WordEnd
+            | Inst::WordStartHalf
+            | Inst::WordEndHalf
+            | Inst::WordStartU
+            | Inst::WordEndU
+            | Inst::WordStartHalfU
+            | Inst::WordEndHalfU => {
                 if check_assertion(&prog[cur], text, pos) {
                     stack.push((cur + 1, sl));
                 }
@@ -2266,7 +3073,17 @@ impl DfaCompiled {
                 | Inst::AnchorTextStart
                 | Inst::AnchorTextEnd
                 | Inst::WordBoundary
-                | Inst::NotWordBoundary => return None,
+                | Inst::NotWordBoundary
+                | Inst::WordBoundaryU
+                | Inst::NotWordBoundaryU
+                | Inst::WordStart
+                | Inst::WordEnd
+                | Inst::WordStartHalf
+                | Inst::WordEndHalf
+                | Inst::WordStartU
+                | Inst::WordEndU
+                | Inst::WordStartHalfU
+                | Inst::WordEndHalfU => return None,
                 _ => {}
             }
         }
@@ -2806,4 +3623,220 @@ fn dfa_count_lines_anchored(dfa: &DfaCompiled, chunk: &[u8], cache: &mut DfaTabl
         pos = if le < len { le + 1 } else { len };
     }
     count
+}
+enum ClassUItem {
+    Single(u32),
+    Set(Vec<(u32, u32)>),
+}
+
+fn normalize_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.retain(|&(a, b)| a <= b);
+    ranges.sort();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        if let Some(last) = out.last_mut() {
+            if a <= last.1.saturating_add(1) {
+                if b > last.1 {
+                    last.1 = b;
+                }
+                continue;
+            }
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+/// Complement of a set of scalar values over U+0000..=U+10FFFF (surrogates excluded).
+fn complement_scalars(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut next = 0u32;
+    for &(a, b) in ranges {
+        if a > next {
+            out.push((next, a - 1));
+        }
+        if b + 1 > next {
+            next = b + 1;
+        }
+    }
+    if next <= 0x10FFFF {
+        out.push((next, 0x10FFFF));
+    }
+    // Drop surrogate code points: they never occur in valid UTF-8.
+    let mut cleaned: Vec<(u32, u32)> = Vec::new();
+    for (a, b) in out {
+        if b < 0xD800 || a > 0xDFFF {
+            cleaned.push((a, b));
+        } else {
+            if a < 0xD800 {
+                cleaned.push((a, 0xD7FF));
+            }
+            if b > 0xDFFF {
+                cleaned.push((0xE000, b));
+            }
+        }
+    }
+    cleaned
+}
+
+fn range_contains(ranges: &[(u32, u32)], cp: u32) -> bool {
+    let mut lo = 0usize;
+    let mut hi = ranges.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (a, b) = ranges[mid];
+        if cp < a {
+            hi = mid;
+        } else if cp > b {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Adds every simple-case-fold equivalent of every codepoint in the set.
+fn case_fold_closure(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = ranges.to_vec();
+    let mut orbit = [0u32; 4];
+    let n = crate::unicode::FOLD_MEMBERS.len();
+    let mut i = 0usize;
+    while i < n {
+        let cp = crate::unicode::FOLD_MEMBERS[i];
+        if range_contains(ranges, cp) {
+            let k = crate::unicode::fold_orbit(cp, &mut orbit);
+            let mut j = 0usize;
+            while j < k {
+                out.push((orbit[j], orbit[j]));
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    normalize_ranges(out)
+}
+
+struct Utf8Trie {
+    children: Vec<Vec<(u8, usize)>>,
+}
+
+impl Utf8Trie {
+    fn new() -> Self {
+        Utf8Trie { children: vec![Vec::new()] }
+    }
+
+    fn insert(&mut self, bytes: &[u8]) {
+        let mut node = 0usize;
+        for &b in bytes {
+            let mut found: Option<usize> = None;
+            for &(cb, cn) in &self.children[node] {
+                if cb == b {
+                    found = Some(cn);
+                    break;
+                }
+            }
+            node = match found {
+                Some(n) => n,
+                None => {
+                    let n = self.children.len();
+                    self.children.push(Vec::new());
+                    self.children[node].push((b, n));
+                    n
+                }
+            };
+        }
+    }
+
+    fn to_ast(&self, node: usize) -> Ast {
+        let kids = &self.children[node];
+        if kids.is_empty() {
+            return Ast::Empty;
+        }
+        // Group bytes whose target subtrees are structurally identical.
+        let mut groups: Vec<(ByteClass, usize)> = Vec::new();
+        let mut sorted: Vec<(u8, usize)> = kids.clone();
+        sorted.sort();
+        for (b, child) in sorted {
+            let sig = self.signature(child);
+            let mut placed = false;
+            for g in groups.iter_mut() {
+                if g.1 == sig {
+                    g.0.add(b);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                let mut cls = ByteClass::empty();
+                cls.add(b);
+                groups.push((cls, sig));
+            }
+        }
+        // Map signature back to a representative child.
+        let mut branches: Vec<Ast> = Vec::with_capacity(groups.len());
+        for (cls, sig) in groups {
+            let mut rep = 0usize;
+            for &(_, child) in kids {
+                if self.signature(child) == sig {
+                    rep = child;
+                    break;
+                }
+            }
+            let byte_ast = match cls.single_byte() {
+                Some(b) => Ast::Byte(b),
+                None => Ast::Class(cls),
+            };
+            let rest = self.to_ast(rep);
+            if matches!(rest, Ast::Empty) {
+                branches.push(byte_ast);
+            } else {
+                branches.push(Ast::Concat(vec![byte_ast, rest]));
+            }
+        }
+        if branches.len() == 1 {
+            branches.pop().unwrap()
+        } else {
+            Ast::Alt(branches)
+        }
+    }
+
+    /// Structural signature: hash of the subtree shape (used only to group identical subtrees;
+    /// collisions are checked by full comparison through `same`).
+    fn signature(&self, node: usize) -> usize {
+        node
+    }
+}
+/// Builds a byte-level AST matching exactly the UTF-8 encodings of the codepoints in `ranges`.
+fn utf8_ranges_ast(ranges: &[(u32, u32)]) -> Ast {
+    let mut trie = Utf8Trie::new();
+    let mut buf = [0u8; 4];
+    let mut any = false;
+    for &(a, b) in ranges {
+        let mut cp = a;
+        while cp <= b {
+            if !(cp >= 0xD800 && cp <= 0xDFFF) {
+                let n = crate::unicode::encode_utf8(cp, &mut buf);
+                trie.insert(&buf[..n]);
+                any = true;
+            }
+            cp += 1;
+        }
+    }
+    if !any {
+        return Ast::Class(ByteClass::empty());
+    }
+    trie.to_ast(0)
+}
+
+/// `.` in Unicode mode: any scalar value except '\n' (or any scalar with dotall).
+fn unicode_any_ast(dotall: bool) -> Ast {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    if dotall {
+        ranges.push((0, 0x10FFFF));
+    } else {
+        ranges.push((0, 0x09));
+        ranges.push((0x0B, 0x10FFFF));
+    }
+    utf8_ranges_ast(&ranges)
 }

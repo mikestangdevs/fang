@@ -2406,9 +2406,13 @@ fn search_fd_general(
             let line = &read_buf[pos..le];
             let line_abs = abs_offset + pos;
 
+            let last_unterminated = !(le < search_end && read_buf[le] == b'
+');
+            let mut rg_no_spans = false;
             let mut is_match = if need_spans && !cfg.invert_match {
-                cfg.matcher.find_all_in_line(line, scratch, &mut spans);
-                !spans.is_empty()
+                let m = cfg.matcher.find_all_in_line_rg(line, scratch, &mut spans, last_unterminated);
+                rg_no_spans = m && spans.is_empty();
+                m
             } else {
                 spans.clear();
                 cfg.matcher.is_match_line(line, scratch)
@@ -2510,6 +2514,14 @@ fn search_fd_general(
                                 file_out.push(b'\n');
                             }
                         }
+                    } else if cfg.out.only_matching && rg_no_spans {
+                        // Every match on this line was an unreported empty match at the end
+                        // of an unterminated final line: ripgrep prints the line itself.
+                        let bo = if cfg.out.byte_offset { Some(line_abs) } else { None };
+                        emit_prefix(&mut file_out, display_path, line_num, None, bo, b':', &cfg.out);
+                        file_out.extend_from_slice(line);
+                        file_out.push(b'
+');
                     } else if cfg.out.only_matching {
                         for &(s, e) in &spans {
                             let col = if cfg.out.column { Some(s + 1) } else { None };
