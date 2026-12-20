@@ -2,33 +2,45 @@
 
 fang 0.2.0 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
-![fang 0.2.0 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang main vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-## fang 0.2.0 on torvalds/linux (2026-12-20)
+## fang main (after v0.2.0) on torvalds/linux (2026-12-20)
 
-- **fang 0.2.0 binary:** `1,731,936 bytes` (~1.65 MiB), static-pie Linux x86-64 (AVX2), zero libc dependency. sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`, the same binary as the `v0.2.0` release.
+- **fang binary:** `main` after `v0.2.0`, with the zero-alloc strided `UniClassRun` and `SlimTeddy4` cost-model changes. Built from source with `rattle-run -O3 --build-only`; the measured build reports `fang 0.2.0 (rattle)`. The `v0.2.0` release binary (sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`) predates these changes.
 - **ripgrep 16.0.0 binary:** `5,220,648 bytes` (5.22 MB), static-pie Linux x86-64.
 - **Corpus:** shallow clone of torvalds/linux at `a7074f67f842`, 97,399 tracked files, 2.1 GB on disk. Each command runs inside the checkout with path `.`.
 - **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.
 - **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median.
-- **Raw output:** [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/). Chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
+- **Raw output:** [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-main-perf/`](bench/results/hyperfine-json-main-perf/). The earlier `v0.2.0` release-binary sweep is kept in [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/) and [`bench/results/2026-12-20-v0.2.0-release-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-release-hyperfine.txt). Chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
 
-| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+| Workload | rg 16.0.0 | fang main | vs rg |
 |---|---:|---:|---:|
-| `PM_RESUME` | 164.61 ms | 115.92 ms | **1.42x** |
-| `-n PM_RESUME` | 161.06 ms | 111.79 ms | **1.44x** |
-| `-n -i PM_RESUME` | 175.69 ms | 126.94 ms | **1.38x** |
-| `--files` | 49.37 ms | 18.04 ms | **2.74x** |
-| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 188.04 ms | 141.75 ms | **1.33x** |
-| 16 literals | 186.42 ms | 160.34 ms | **1.16x** |
-| 32 literals | 179.55 ms | 183.72 ms | 0.98x |
-| 32 literals `-i` | 564.59 ms | 240.20 ms | **2.35x** |
-| `\b\w{10,}\b` | 1,139.38 ms | 1,620.06 ms | 0.70x |
-| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,172.86 ms | 155.21 ms | **20.44x** |
-| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,564.66 ms | 154.77 ms | **10.11x** |
-| `-P '(\w+)\s*==\s*\1'` | 773.06 ms | 225.05 ms | **3.44x** |
+| `PM_RESUME` | 158.84 ms | 107.44 ms | **1.48x** |
+| `-n PM_RESUME` | 153.10 ms | 102.63 ms | **1.49x** |
+| `-n -i PM_RESUME` | 166.44 ms | 112.37 ms | **1.48x** |
+| `--files` | 41.37 ms | 17.51 ms | **2.36x** |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 177.01 ms | 110.48 ms | **1.60x** |
+| 16 literals | 168.70 ms | 115.51 ms | **1.46x** |
+| 32 literals | 175.16 ms | 139.27 ms | **1.26x** |
+| 32 literals `-i` | 685.90 ms | 209.18 ms | **3.28x** |
+| `\b\w{10,}\b` | 1,048.66 ms | 605.17 ms | **1.73x** |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,164.14 ms | 102.77 ms | **30.79x** |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,299.23 ms | 113.13 ms | **11.48x** |
+| `-P '(\w+)\s*==\s*\1'` | 679.86 ms | 224.91 ms | **3.02x** |
 
-fang is faster on 10 of the 12 workloads. 32 literals is a tie within run-to-run noise (a repeat sweep gave rg 185.72 ms, fang 178.43 ms, 1.04x), and `\b\w{10,}\b` across the whole tree is slower than rg.
+fang is faster on 12 of the 12 workloads. In the `v0.2.0` release sweep, 32 literals was 0.98x and `\b\w{10,}\b` was 0.70x.
+
+### Independent generalization workloads
+
+Three workloads that were not in the 12-row table, same corpus, machine, and settings (`hyperfine --warmup 3 --runs 7`, warm-cache medians):
+
+| Workload | rg 16.0.0 | fang main | vs rg |
+|---|---:|---:|---:|
+| Indep 32 literals | 220.47 ms | 146.42 ms | **1.51x** |
+| `\b\w{6,12}\b` | 1,007.07 ms | 501.14 ms | **2.01x** |
+| `\d{4,}` | 678.93 ms | 367.20 ms | **1.85x** |
+
+Indep 32 literals: `spin_lock_irqsave|spin_unlock_irqrestore|mutex_lock_interruptible|rcu_read_lock|rcu_read_unlock|kfree_skb|consume_skb|alloc_skb|skb_put_data|netif_rx|netdev_err|netdev_info|dev_queue_xmit|sock_create_kern|inode_lock|dput_parent|filp_open|vfs_read|vfs_write|seq_printf|proc_create|sysfs_create_file|kobject_put|schedule_work|queue_work|cancel_work_sync|wait_event_interruptible|wake_up_interruptible|mod_timer|del_timer_sync|hrtimer_start|task_struct`
 
 Literal sets:
 

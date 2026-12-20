@@ -1,416 +1,123 @@
-fang 0.2.0 vs ripgrep 16.0.0 on torvalds/linux - unified hyperfine sweep
-date: 2026-12-20T08:27:51.002566-06:00
-/workspace/fang/fang --version -> fang 0.2.0 (rattle)
-/workspace/fang-toolchain/bin/rg --version -> ripgrep 16.0.0 (rev 669cb4c755) |  | features:+pcre2 | simd(compile):+SSE2,-SSSE3,-AVX2 | simd(runtime):+SSE2,+SSSE3,+AVX2 |  | PCRE2 10.45 is available (JIT is available)
-/workspace/fang-toolchain/bin/rg --pcre2-version -> PCRE2 10.45 is available (JIT is available)
-/home/box/.local/bin/hyperfine --version -> hyperfine 2.0.0
-fang sha256: 3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d (matches v0.2.0 release fang-linux-x86_64)
+fang main (0.2.0 source + perf patch: zero-alloc strided UniClassRun + SlimTeddy4 cost model) vs ripgrep 16.0.0 on torvalds/linux
+source: hyperfine 2.0.0 JSON exports bench/results/hyperfine-json-main-perf/*.json (hf-01..hf-12, hf-I1..hf-I3)
+first export start_time: 2026-12-20T15:07:04Z (UTC)
+fang binary in these runs: /tmp/fang-opt/fang, built from the same src/ as this commit (src/*.rt identical byte-for-byte)
+/workspace/fang-toolchain/bin/rg --version -> ripgrep 16.0.0 (rev 669cb4c755), PCRE2 10.45 JIT
 corpus: /workspace/fang-bench/linux, torvalds/linux a7074f67f842, 97,399 tracked files
-cpu: Model name:                              Intel(R) Xeon(R) Processor, 8 vCPUs
-settings: hyperfine --warmup 3 --runs 7, warm cache, run inside the checkout with path '.', stdout to /dev/null
-agreement: for every case, rg and fang exit codes match and sorted output lines match (after dropping rg/fang's leading './')
+cpu: Intel(R) Xeon(R) Processor, 8 vCPUs
+settings: hyperfine --warmup 3 --runs 7, warm cache, run inside the checkout with path '.'
+tables use median wall-clock ms over the 7 runs; speedup = rg median / fang median
 
 === [01] PM_RESUME
-    rg:   rg PM_RESUME .
-    fang: fang PM_RESUME .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    168.0 ms  ±     6.9 ms     160.9 ms  …   176.4 ms
-  Memory        13.0 MiB ±     0.4 MiB     12.5 MiB …    13.8 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    121.7 ms  ±    15.9 ms     104.7 ms  …   154.4 ms           -27.5%
-  Memory         4.8 MiB ±     0.1 MiB      4.7 MiB …     5.0 MiB          -62.8%  (2.7x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg 'PM_RESUME' '.'
+    fang: /tmp/fang-opt/fang 'PM_RESUME' '.'
+  rg: 7 runs, mean 161.0 ms +/- 5.2 ms, median 158.8 ms, min 155.4 ms, max 168.3 ms, exit codes [0], mean peak RSS 13.2 MiB
+  fang: 7 runs, mean 107.3 ms +/- 4.1 ms, median 107.4 ms, min 102.0 ms, max 114.9 ms, exit codes [0], mean peak RSS 4.9 MiB
 
 === [02] -n PM_RESUME
-    rg:   rg -n PM_RESUME .
-    fang: fang -n PM_RESUME .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    162.9 ms  ±     4.5 ms     157.9 ms  …   169.9 ms
-  Memory        13.0 MiB ±     0.2 MiB     12.8 MiB …    13.4 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    110.6 ms  ±     2.1 ms     107.8 ms  …   113.0 ms           -32.1%  (1.5x faster)
-  Memory         4.8 MiB ±     0.1 MiB      4.7 MiB …     4.8 MiB          -63.4%  (2.7x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '-n' 'PM_RESUME' '.'
+    fang: /tmp/fang-opt/fang '-n' 'PM_RESUME' '.'
+  rg: 7 runs, mean 153.5 ms +/- 2.1 ms, median 153.1 ms, min 150.8 ms, max 157.2 ms, exit codes [0], mean peak RSS 13.2 MiB
+  fang: 7 runs, mean 105.7 ms +/- 8.2 ms, median 102.6 ms, min 99.4 ms, max 123.3 ms, exit codes [0], mean peak RSS 4.9 MiB
 
 === [03] -n -i PM_RESUME
-    rg:   rg -n -i PM_RESUME .
-    fang: fang -n -i PM_RESUME .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    176.1 ms  ±     5.6 ms     168.9 ms  …   186.5 ms
-  Memory        13.3 MiB ±     0.3 MiB     12.9 MiB …    13.8 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    131.7 ms  ±    13.5 ms     119.6 ms  …   154.7 ms           -25.2%
-  Memory         4.8 MiB ±     0.1 MiB      4.7 MiB …     5.0 MiB          -63.4%  (2.7x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '-n' '-i' 'PM_RESUME' '.'
+    fang: /tmp/fang-opt/fang '-n' '-i' 'PM_RESUME' '.'
+  rg: 7 runs, mean 166.1 ms +/- 1.2 ms, median 166.4 ms, min 164.2 ms, max 167.6 ms, exit codes [0], mean peak RSS 13.3 MiB
+  fang: 7 runs, mean 113.0 ms +/- 2.9 ms, median 112.4 ms, min 109.5 ms, max 117.5 ms, exit codes [0], mean peak RSS 5.0 MiB
 
 === [04] --files
-    rg:   rg --files .
-    fang: fang --files .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time     49.4 ms  ±     2.9 ms      46.1 ms  …    54.9 ms
-  Memory        12.8 MiB ±     0.3 MiB     12.2 MiB …    13.3 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time     18.4 ms  ±     1.0 ms      17.7 ms  …    20.2 ms           -62.7%  (2.7x faster)
-  Memory         5.2 MiB ±     0.1 MiB      5.1 MiB …     5.3 MiB          -59.8%  (2.5x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '--files' '.'
+    fang: /tmp/fang-opt/fang '--files' '.'
+  rg: 7 runs, mean 41.3 ms +/- 0.8 ms, median 41.4 ms, min 40.1 ms, max 42.7 ms, exit codes [0], mean peak RSS 12.4 MiB
+  fang: 7 runs, mean 17.7 ms +/- 0.8 ms, median 17.5 ms, min 16.8 ms, max 18.8 ms, exit codes [0], mean peak RSS 5.1 MiB
 
 === [05] PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE
-    rg:   rg 'PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE' .
-    fang: fang 'PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    190.4 ms  ±    11.8 ms     178.5 ms  …   210.9 ms
-  Memory        13.1 MiB ±     0.2 MiB     12.9 MiB …    13.3 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    143.4 ms  ±    10.8 ms     131.1 ms  …   163.1 ms           -24.7%
-  Memory         4.9 MiB ±     0.2 MiB      4.5 MiB …     5.2 MiB          -62.9%  (2.7x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg 'PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE' '.'
+    fang: /tmp/fang-opt/fang 'PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE' '.'
+  rg: 7 runs, mean 176.4 ms +/- 4.5 ms, median 177.0 ms, min 170.5 ms, max 183.5 ms, exit codes [0], mean peak RSS 13.2 MiB
+  fang: 7 runs, mean 111.1 ms +/- 2.4 ms, median 110.5 ms, min 108.1 ms, max 115.4 ms, exit codes [0], mean peak RSS 5.0 MiB
 
 === [06] 16 literals
-    rg:   rg 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA' .
-    fang: fang 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    186.6 ms  ±     6.2 ms     178.6 ms  …   195.7 ms
-  Memory        13.8 MiB ±     0.2 MiB     13.6 MiB …    14.2 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    167.9 ms  ±    20.2 ms     149.0 ms  …   209.6 ms           -10.0%
-  Memory         7.0 MiB ±     0.2 MiB      6.8 MiB …     7.2 MiB          -48.9%  (2.0x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA' '.'
+    fang: /tmp/fang-opt/fang 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA' '.'
+  rg: 7 runs, mean 168.8 ms +/- 2.9 ms, median 168.7 ms, min 165.0 ms, max 172.4 ms, exit codes [0], mean peak RSS 13.4 MiB
+  fang: 7 runs, mean 114.5 ms +/- 3.0 ms, median 115.5 ms, min 109.5 ms, max 117.7 ms, exit codes [0], mean peak RSS 7.1 MiB
 
 === [07] 32 literals
-    rg:   rg 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-    fang: fang 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    184.3 ms  ±     9.2 ms     177.6 ms  …   199.6 ms
-  Memory        13.7 MiB ±     0.3 MiB     13.3 MiB …    14.2 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    182.0 ms  ±    14.9 ms     162.1 ms  …   203.9 ms            -1.2%
-  Memory         7.0 MiB ±     0.1 MiB      6.7 MiB …     7.1 MiB          -49.1%  (2.0x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' '.'
+    fang: /tmp/fang-opt/fang 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' '.'
+  rg: 7 runs, mean 174.2 ms +/- 3.1 ms, median 175.2 ms, min 170.4 ms, max 178.2 ms, exit codes [0], mean peak RSS 13.7 MiB
+  fang: 7 runs, mean 145.6 ms +/- 12.7 ms, median 139.3 ms, min 131.3 ms, max 164.4 ms, exit codes [0], mean peak RSS 7.2 MiB
 
 === [08] 32 literals -i
-    rg:   rg -i 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-    fang: fang -i 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    564.2 ms  ±     9.0 ms     554.4 ms  …   578.6 ms
-  Memory        14.0 MiB ±     0.3 MiB     13.8 MiB …    14.5 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    256.8 ms  ±    30.9 ms     228.7 ms  …   313.0 ms           -54.5%  (2.2x faster)
-  Memory         8.9 MiB ±     0.1 MiB      8.7 MiB …     9.1 MiB          -36.5%  (1.6x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '-i' 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' '.'
+    fang: /tmp/fang-opt/fang '-i' 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' '.'
+  rg: 7 runs, mean 684.5 ms +/- 23.3 ms, median 685.9 ms, min 647.8 ms, max 721.0 ms, exit codes [0], mean peak RSS 13.9 MiB
+  fang: 7 runs, mean 214.0 ms +/- 28.1 ms, median 209.2 ms, min 182.0 ms, max 254.4 ms, exit codes [0], mean peak RSS 8.9 MiB
 
 === [09] \b\w{10,}\b
-    rg:   rg '\b\w{10,}\b' .
-    fang: fang '\b\w{10,}\b' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    1.161 s   ±   0.062 s      1.093 s   …   1.278 s
-  Memory       276.6 MiB ±    18.2 MiB    243.6 MiB …   298.8 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    1.634 s   ±   0.059 s      1.567 s   …   1.720 s            +40.7%  (1.4x slower)
-  Memory       274.4 MiB ±    13.0 MiB    253.0 MiB …   286.9 MiB           -0.8%
- 
+    rg:   /workspace/fang-toolchain/bin/rg '\b\w{10,}\b' '.'
+    fang: /tmp/fang-opt/fang '\b\w{10,}\b' '.'
+  rg: 7 runs, mean 1.057 s +/- 24.8 ms, median 1.049 s, min 1.038 s, max 1.110 s, exit codes [0], mean peak RSS 274.6 MiB
+  fang: 7 runs, mean 581.9 ms +/- 46.5 ms, median 605.2 ms, min 522.6 ms, max 639.1 ms, exit codes [0], mean peak RSS 278.1 MiB
 
 === [10] -P '(?<=EXPORT_SYMBOL\()\w+'
-    rg:   rg -P '(?<=EXPORT_SYMBOL\()\w+' .
-    fang: fang -P '(?<=EXPORT_SYMBOL\()\w+' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    3.166 s   ±   0.052 s      3.096 s   …   3.240 s
-  Memory        13.4 MiB ±     0.3 MiB     13.3 MiB …    14.0 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    0.161 s   ±   0.021 s      0.141 s   …   0.190 s            -94.9%  (19.7x faster)
-  Memory         5.9 MiB ±     0.1 MiB      5.7 MiB …     6.1 MiB          -56.2%  (2.3x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '-P' '(?<=EXPORT_SYMBOL\()\w+' '.'
+    fang: /tmp/fang-opt/fang '-P' '(?<=EXPORT_SYMBOL\()\w+' '.'
+  rg: 7 runs, mean 3.172 s +/- 83.2 ms, median 3.164 s, min 3.075 s, max 3.318 s, exit codes [0], mean peak RSS 13.5 MiB
+  fang: 7 runs, mean 102.8 ms +/- 1.1 ms, median 102.8 ms, min 101.6 ms, max 104.1 ms, exit codes [0], mean peak RSS 5.9 MiB
 
 === [11] -P '(?<=CONFIG_)[A-Z0-9_]+'
-    rg:   rg -P '(?<=CONFIG_)[A-Z0-9_]+' .
-    fang: fang -P '(?<=CONFIG_)[A-Z0-9_]+' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    1.540 s   ±   0.063 s      1.437 s   …   1.609 s
-  Memory        14.8 MiB ±     0.4 MiB     14.1 MiB …    15.1 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    0.153 s   ±   0.023 s      0.127 s   …   0.183 s            -90.1%  (10.1x faster)
-  Memory         7.2 MiB ±     0.2 MiB      7.0 MiB …     7.5 MiB          -51.2%  (2.0x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '-P' '(?<=CONFIG_)[A-Z0-9_]+' '.'
+    fang: /tmp/fang-opt/fang '-P' '(?<=CONFIG_)[A-Z0-9_]+' '.'
+  rg: 7 runs, mean 1.314 s +/- 50.3 ms, median 1.299 s, min 1.247 s, max 1.394 s, exit codes [0], mean peak RSS 14.7 MiB
+  fang: 7 runs, mean 114.8 ms +/- 7.6 ms, median 113.1 ms, min 108.8 ms, max 131.0 ms, exit codes [0], mean peak RSS 7.4 MiB
 
 === [12] -P '(\w+)\s*==\s*\1'
-    rg:   rg -P '(\w+)\s*==\s*\1' .
-    fang: fang -P '(\w+)\s*==\s*\1' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    762.7 ms  ±    34.6 ms     693.4 ms  …   800.7 ms
-  Memory        13.5 MiB ±     0.3 MiB     13.0 MiB …    14.0 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    228.8 ms  ±    14.4 ms     220.2 ms  …   261.1 ms           -70.0%  (3.3x faster)
-  Memory         5.7 MiB ±     0.1 MiB      5.6 MiB …     5.8 MiB          -57.5%  (2.4x less)
- 
+    rg:   /workspace/fang-toolchain/bin/rg '-P' '(\w+)\s*==\s*\1' '.'
+    fang: /tmp/fang-opt/fang '-P' '(\w+)\s*==\s*\1' '.'
+  rg: 7 runs, mean 680.9 ms +/- 8.7 ms, median 679.9 ms, min 670.7 ms, max 696.3 ms, exit codes [0], mean peak RSS 13.5 MiB
+  fang: 7 runs, mean 220.5 ms +/- 17.7 ms, median 224.9 ms, min 181.0 ms, max 232.5 ms, exit codes [0], mean peak RSS 5.7 MiB
 
-DONE
+=== [I1] Indep 32 literals
+    rg:   /workspace/fang-toolchain/bin/rg 'spin_lock_irqsave|spin_unlock_irqrestore|mutex_lock_interruptible|rcu_read_lock|rcu_read_unlock|kfree_skb|consume_skb|alloc_skb|skb_put_data|netif_rx|netdev_err|netdev_info|dev_queue_xmit|sock_create_kern|inode_lock|dput_parent|filp_open|vfs_read|vfs_write|seq_printf|proc_create|sysfs_create_file|kobject_put|schedule_work|queue_work|cancel_work_sync|wait_event_interruptible|wake_up_interruptible|mod_timer|del_timer_sync|hrtimer_start|task_struct' '.'
+    fang: /tmp/fang-opt/fang 'spin_lock_irqsave|spin_unlock_irqrestore|mutex_lock_interruptible|rcu_read_lock|rcu_read_unlock|kfree_skb|consume_skb|alloc_skb|skb_put_data|netif_rx|netdev_err|netdev_info|dev_queue_xmit|sock_create_kern|inode_lock|dput_parent|filp_open|vfs_read|vfs_write|seq_printf|proc_create|sysfs_create_file|kobject_put|schedule_work|queue_work|cancel_work_sync|wait_event_interruptible|wake_up_interruptible|mod_timer|del_timer_sync|hrtimer_start|task_struct' '.'
+  rg: 7 runs, mean 220.3 ms +/- 5.1 ms, median 220.5 ms, min 214.4 ms, max 228.8 ms, exit codes [0], mean peak RSS 13.7 MiB
+  fang: 7 runs, mean 155.1 ms +/- 15.3 ms, median 146.4 ms, min 139.6 ms, max 174.5 ms, exit codes [0], mean peak RSS 7.3 MiB
 
-=== Output agreement check (exit code, line count, sorted lines after dropping leading './')
-16 32 32
-01 PM_RESUME rg (0, 38, 1897641980723040580, b'') fang (0, 38, 1897641980723040580, b'') SAME_SORTED
-02 -n PM_RESUME rg (0, 38, -9067014304215968453, b'') fang (0, 38, -9067014304215968453, b'') SAME_SORTED
-03 -n -i PM_RESUME rg (0, 723, -8405312763459620564, b'') fang (0, 723, -8405312763459620564, b'') SAME_SORTED
-04 --files rg (0, 97292, -5915563002980358117, b'') fang (0, 97292, -5915563002980358117, b'') SAME_SORTED
-05 PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE rg (0, 532, 602188441667549866, b'') fang (0, 532, 602188441667549866, b'') SAME_SORTED
-06 16 literals rg (0, 41447, -251553423358568602, b'') fang (0, 41447, -251553423358568602, b'') SAME_SORTED
-07 32 literals rg (0, 42180, 5426803201629832029, b'') fang (0, 42180, 5426803201629832029, b'') SAME_SORTED
-08 32 literals -i rg (0, 45092, -7901019927873240036, b'') fang (0, 45092, -7901019927873240036, b'') SAME_SORTED
-09 \b\w{10,}\b rg (0, 22037851, 5856716506647816500, b'') fang (0, 22037851, 5856716506647816500, b'') SAME_SORTED
-10 -P '(?<=EXPORT_SYMBOL\()\w+' rg (0, 16749, 7197921519646815859, b'') fang (0, 16749, 7197921519646815859, b'') SAME_SORTED
-11 -P '(?<=CONFIG_)[A-Z0-9_]+' rg (0, 224453, 2254251168407456059, b'') fang (0, 224453, 2254251168407456059, b'') SAME_SORTED
-12 -P '(\w+)\s*==\s*\1' rg (0, 11557, 3806815273382253020, b'') fang (0, 11557, 3806815273382253020, b'') SAME_SORTED
+=== [I2] \b\w{6,12}\b
+    rg:   /workspace/fang-toolchain/bin/rg '\b\w{6,12}\b' '.'
+    fang: /tmp/fang-opt/fang '\b\w{6,12}\b' '.'
+  rg: 7 runs, mean 1.017 s +/- 32.1 ms, median 1.007 s, min 995.0 ms, max 1.088 s, exit codes [0], mean peak RSS 256.9 MiB
+  fang: 7 runs, mean 525.0 ms +/- 41.3 ms, median 501.1 ms, min 488.1 ms, max 576.5 ms, exit codes [0], mean peak RSS 260.7 MiB
+
+=== [I3] \d{4,}
+    rg:   /workspace/fang-toolchain/bin/rg '\d{4,}' '.'
+    fang: /tmp/fang-opt/fang '\d{4,}' '.'
+  rg: 7 runs, mean 678.2 ms +/- 16.0 ms, median 678.9 ms, min 650.5 ms, max 703.0 ms, exit codes [0], mean peak RSS 143.6 MiB
+  fang: 7 runs, mean 373.1 ms +/- 27.6 ms, median 367.2 ms, min 349.0 ms, max 419.0 ms, exit codes [0], mean peak RSS 127.0 MiB
 
 === Summary: median wall-clock ms over 7 runs, speedup = rg median / fang median
 
-case                                              rg median   rg sd  fang median  fang sd  speedup
-[01] PM_RESUME                                       164.61    6.95       115.92    15.90    1.42x
-[02] -n PM_RESUME                                    161.06    4.53       111.79     2.12    1.44x
-[03] -n -i PM_RESUME                                 175.69    5.58       126.94    13.45    1.38x
-[04] --files                                          49.37    2.93        18.04     0.95    2.74x
-[05] PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE     188.04   11.75       141.75    10.84    1.33x
-[06] 16 literals                                     186.42    6.19       160.34    20.17    1.16x
-[07] 32 literals                                     179.55    9.25       183.72    14.85    0.98x
-[08] 32 literals -i                                  564.59    9.01       240.20    30.85    2.35x
-[09] \b\w{10,}\b                                    1139.38   62.06      1620.06    59.19    0.70x
-[10] -P '(?<=EXPORT_SYMBOL\()\w+'                   3172.86   51.62       155.21    20.97   20.44x
-[11] -P '(?<=CONFIG_)[A-Z0-9_]+'                    1564.66   63.02       154.77    23.25   10.11x
-[12] -P '(\w+)\s*==\s*\1'                            773.06   34.56       225.05    14.43    3.44x
+case                                               rg median   rg sd  fang median  fang sd  speedup
+[01] PM_RESUME                                        158.84    5.24       107.44     4.13    1.48x
+[02] -n PM_RESUME                                     153.10    2.10       102.63     8.20    1.49x
+[03] -n -i PM_RESUME                                  166.44    1.22       112.37     2.91    1.48x
+[04] --files                                           41.37    0.83        17.51     0.82    2.36x
+[05] PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE     177.01    4.47       110.48     2.36    1.60x
+[06] 16 literals                                      168.70    2.89       115.51     3.04    1.46x
+[07] 32 literals                                      175.16    3.12       139.27    12.69    1.26x
+[08] 32 literals -i                                   685.90   23.34       209.18    28.07    3.28x
+[09] \b\w{10,}\b                                     1048.66   24.77       605.17    46.55    1.73x
+[10] -P '(?<=EXPORT_SYMBOL\()\w+'                    3164.14   83.22       102.77     1.07   30.79x
+[11] -P '(?<=CONFIG_)[A-Z0-9_]+'                     1299.23   50.31       113.13     7.64   11.48x
+[12] -P '(\w+)\s*==\s*\1'                             679.86    8.72       224.91    17.67    3.02x
+[I1] Indep 32 literals                                220.47    5.10       146.42    15.31    1.51x
+[I2] \b\w{6,12}\b                                    1007.07   32.12       501.14    41.29    2.01x
+[I3] \d{4,}                                           678.93   16.02       367.20    27.61    1.85x
 
-=== Literal sets
-16 literals: GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA
-32 literals: GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty
+Independent generalization workloads (I1-I3) were not part of the 12-workload table.
+Indep 32 literals: spin_lock_irqsave|spin_unlock_irqrestore|mutex_lock_interruptible|rcu_read_lock|rcu_read_unlock|kfree_skb|consume_skb|alloc_skb|skb_put_data|netif_rx|netdev_err|netdev_info|dev_queue_xmit|sock_create_kern|inode_lock|dput_parent|filp_open|vfs_read|vfs_write|seq_printf|proc_create|sysfs_create_file|kobject_put|schedule_work|queue_work|cancel_work_sync|wait_event_interruptible|wake_up_interruptible|mod_timer|del_timer_sync|hrtimer_start|task_struct
 
-=== Repeat sweep (same commands, same settings, run immediately after; not used in the tables)
-
-case                                              rg median  fang median  speedup
-[01] PM_RESUME                                       155.90       114.10    1.37x
-[02] -n PM_RESUME                                    159.92       111.78    1.43x
-[03] -n -i PM_RESUME                                 178.66       123.40    1.45x
-[04] --files                                          43.27        18.11    2.39x
-[05] PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE     181.05       133.81    1.35x
-[06] 16 literals                                     175.95       173.30    1.02x
-[07] 32 literals                                     185.72       178.43    1.04x
-[08] 32 literals -i                                  558.40       256.45    2.18x
-[09] \b\w{10,}\b                                    1062.82      1628.05    0.65x
-[10] -P '(?<=EXPORT_SYMBOL\()\w+'                   3083.68       104.60   29.48x
-[11] -P '(?<=CONFIG_)[A-Z0-9_]+'                    1401.17       124.99   11.21x
-[12] -P '(\w+)\s*==\s*\1'                            693.45       192.89    3.60x
-
-=== Raw hyperfine output of the repeat sweep
-
-fang 0.2.0 vs ripgrep 16.0.0 on torvalds/linux - unified hyperfine sweep
-date: 2026-12-20T08:30:54.403268-06:00
-/workspace/fang/fang --version -> fang 0.2.0 (rattle)
-/workspace/fang-toolchain/bin/rg --version -> ripgrep 16.0.0 (rev 669cb4c755) |  | features:+pcre2 | simd(compile):+SSE2,-SSSE3,-AVX2 | simd(runtime):+SSE2,+SSSE3,+AVX2 |  | PCRE2 10.45 is available (JIT is available)
-/workspace/fang-toolchain/bin/rg --pcre2-version -> PCRE2 10.45 is available (JIT is available)
-/home/box/.local/bin/hyperfine --version -> hyperfine 2.0.0
-fang sha256: 3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d (matches v0.2.0 release fang-linux-x86_64)
-corpus: /workspace/fang-bench/linux, torvalds/linux a7074f67f842, 97,399 tracked files
-cpu: Model name:                              Intel(R) Xeon(R) Processor, 8 vCPUs
-settings: hyperfine --warmup 3 --runs 7, warm cache, run inside the checkout with path '.', stdout to /dev/null
-agreement: for every case, rg and fang exit codes match and sorted output lines match (after dropping rg/fang's leading './')
-
-=== [01] PM_RESUME
-    rg:   rg PM_RESUME .
-    fang: fang PM_RESUME .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    156.5 ms  ±     2.3 ms     153.5 ms  …   160.0 ms
-  Memory        13.1 MiB ±     0.2 MiB     12.8 MiB …    13.4 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    117.0 ms  ±     9.2 ms     106.7 ms  …   130.2 ms           -25.3%
-  Memory         4.8 MiB ±     0.1 MiB      4.6 MiB …     5.0 MiB          -63.1%  (2.7x less)
- 
-
-=== [02] -n PM_RESUME
-    rg:   rg -n PM_RESUME .
-    fang: fang -n PM_RESUME .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    160.8 ms  ±     2.6 ms     157.9 ms  …   164.3 ms
-  Memory        12.9 MiB ±     0.4 MiB     12.5 MiB …    13.4 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    114.4 ms  ±     8.4 ms     107.9 ms  …   132.8 ms           -28.8%
-  Memory         4.8 MiB ±     0.1 MiB      4.7 MiB …     4.8 MiB          -63.1%  (2.7x less)
- 
-
-=== [03] -n -i PM_RESUME
-    rg:   rg -n -i PM_RESUME .
-    fang: fang -n -i PM_RESUME .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    178.6 ms  ±     2.8 ms     174.8 ms  …   182.5 ms
-  Memory        13.5 MiB ±     0.3 MiB     12.9 MiB …    13.9 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    123.0 ms  ±     3.4 ms     118.5 ms  …   127.8 ms           -31.1%  (1.5x faster)
-  Memory         5.0 MiB ±     0.1 MiB      4.8 MiB …     5.2 MiB          -62.6%  (2.7x less)
- 
-
-=== [04] --files
-    rg:   rg --files .
-    fang: fang --files .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time     43.8 ms  ±     1.7 ms      42.0 ms  …    47.4 ms
-  Memory        12.8 MiB ±     0.3 MiB     12.4 MiB …    13.2 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time     18.1 ms  ±     0.5 ms      17.5 ms  …    18.7 ms           -58.8%  (2.4x faster)
-  Memory         5.1 MiB ±     0.1 MiB      5.1 MiB …     5.3 MiB          -59.8%  (2.5x less)
- 
-
-=== [05] PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE
-    rg:   rg 'PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE' .
-    fang: fang 'PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    182.8 ms  ±     5.4 ms     177.2 ms  …   190.8 ms
-  Memory        13.3 MiB ±     0.2 MiB     13.0 MiB …    13.5 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    137.6 ms  ±     9.1 ms     127.2 ms  …   155.0 ms           -24.7%
-  Memory         4.9 MiB ±     0.1 MiB      4.7 MiB …     5.0 MiB          -63.3%  (2.7x less)
- 
-
-=== [06] 16 literals
-    rg:   rg 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA' .
-    fang: fang 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    176.8 ms  ±     5.2 ms     169.3 ms  …   185.2 ms
-  Memory        13.5 MiB ±     0.2 MiB     13.2 MiB …    13.9 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    170.9 ms  ±    19.0 ms     148.5 ms  …   191.7 ms            -3.3%
-  Memory         6.8 MiB ±     0.2 MiB      6.6 MiB …     7.1 MiB          -49.1%  (2.0x less)
- 
-
-=== [07] 32 literals
-    rg:   rg 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-    fang: fang 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    184.7 ms  ±     5.9 ms     175.8 ms  …   192.2 ms
-  Memory        13.8 MiB ±     0.3 MiB     13.3 MiB …    14.2 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    183.2 ms  ±    15.0 ms     165.2 ms  …   205.1 ms            -0.8%
-  Memory         7.1 MiB ±     0.2 MiB      6.8 MiB …     7.2 MiB          -48.8%  (2.0x less)
- 
-
-=== [08] 32 literals -i
-    rg:   rg -i 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-    fang: fang -i 'GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    565.2 ms  ±    28.1 ms     541.4 ms  …   626.7 ms
-  Memory        14.0 MiB ±     0.4 MiB     13.5 MiB …    14.4 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    243.6 ms  ±    21.1 ms     211.6 ms  …   262.4 ms           -56.9%  (2.3x faster)
-  Memory         8.9 MiB ±     0.2 MiB      8.7 MiB …     9.2 MiB          -36.1%  (1.6x less)
- 
-
-=== [09] \b\w{10,}\b
-    rg:   rg '\b\w{10,}\b' .
-    fang: fang '\b\w{10,}\b' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    1.060 s   ±   0.019 s      1.034 s   …   1.086 s
-  Memory       269.7 MiB ±    17.3 MiB    233.8 MiB …   286.4 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    1.599 s   ±   0.064 s      1.489 s   …   1.663 s            +50.9%  (1.5x slower)
-  Memory       271.8 MiB ±    14.7 MiB    248.6 MiB …   297.6 MiB           +0.8%
- 
-
-=== [10] -P '(?<=EXPORT_SYMBOL\()\w+'
-    rg:   rg -P '(?<=EXPORT_SYMBOL\()\w+' .
-    fang: fang -P '(?<=EXPORT_SYMBOL\()\w+' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    3.117 s   ±   0.074 s      3.042 s   …   3.211 s
-  Memory        13.6 MiB ±     0.2 MiB     13.3 MiB …    13.9 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    0.108 s   ±   0.010 s      0.103 s   …   0.131 s            -96.5%  (28.7x faster)
-  Memory         5.8 MiB ±     0.1 MiB      5.7 MiB …     6.1 MiB          -57.1%  (2.3x less)
- 
-
-=== [11] -P '(?<=CONFIG_)[A-Z0-9_]+'
-    rg:   rg -P '(?<=CONFIG_)[A-Z0-9_]+' .
-    fang: fang -P '(?<=CONFIG_)[A-Z0-9_]+' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    1.461 s   ±   0.158 s      1.312 s   …   1.753 s
-  Memory        14.7 MiB ±     0.4 MiB     14.3 MiB …    15.4 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    0.135 s   ±   0.016 s      0.120 s   …   0.157 s            -90.8%  (10.8x faster)
-  Memory         7.3 MiB ±     0.2 MiB      7.0 MiB …     7.6 MiB          -50.4%  (2.0x less)
- 
-
-=== [12] -P '(\w+)\s*==\s*\1'
-    rg:   rg -P '(\w+)\s*==\s*\1' .
-    fang: fang -P '(\w+)\s*==\s*\1' .
-Benchmark 1: rg 16.0.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    694.6 ms  ±    12.2 ms     679.4 ms  …   717.8 ms
-  Memory        13.4 MiB ±     0.4 MiB     12.8 MiB …    13.9 MiB
- 
-Benchmark 2: fang 0.2.0 (7 runs)
-                mean     ±       σ          min     …     max
-  Wall Time    205.1 ms  ±    24.8 ms     178.9 ms  …   233.2 ms           -70.5%  (3.4x faster)
-  Memory         5.7 MiB ±     0.1 MiB      5.6 MiB …     6.0 MiB          -57.2%  (2.3x less)
- 
-
-DONE
+Previous v0.2.0 release-binary sweep (sha256 3e8a075c...) is kept in bench/results/hyperfine-json-v0.2.0/.

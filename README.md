@@ -8,24 +8,24 @@
 
 ## Benchmarks
 
-![fang 0.2.0 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang main vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-`hyperfine` warm-cache medians on `torvalds/linux` (97,399 files, 2.1 GB), 3 warmups and 7 runs, `fang 0.2.0` vs `ripgrep 16.0.0` (PCRE2 10.45 JIT). Speedup is `rg / fang`.
+`hyperfine` warm-cache medians on `torvalds/linux` (97,399 files, 2.1 GB), 3 warmups and 7 runs, `fang` `main` (after `v0.2.0`) vs `ripgrep 16.0.0` (PCRE2 10.45 JIT). Speedup is `rg / fang`. fang is faster on all 12 workloads.
 
-| Workload | rg 16.0.0 | fang 0.2.0 | vs rg |
+| Workload | rg 16.0.0 | fang main | vs rg |
 |---|---:|---:|---:|
-| `PM_RESUME` | 164.61 ms | 115.92 ms | **1.42x** |
-| `-n PM_RESUME` | 161.06 ms | 111.79 ms | **1.44x** |
-| `-n -i PM_RESUME` | 175.69 ms | 126.94 ms | **1.38x** |
-| `--files` | 49.37 ms | 18.04 ms | **2.74x** |
-| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 188.04 ms | 141.75 ms | **1.33x** |
-| 16 literals | 186.42 ms | 160.34 ms | **1.16x** |
-| 32 literals | 179.55 ms | 183.72 ms | 0.98x |
-| 32 literals `-i` | 564.59 ms | 240.20 ms | **2.35x** |
-| `\b\w{10,}\b` | 1,139.38 ms | 1,620.06 ms | 0.70x |
-| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,172.86 ms | 155.21 ms | **20.44x** |
-| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,564.66 ms | 154.77 ms | **10.11x** |
-| `-P '(\w+)\s*==\s*\1'` | 773.06 ms | 225.05 ms | **3.44x** |
+| `PM_RESUME` | 158.84 ms | 107.44 ms | **1.48x** |
+| `-n PM_RESUME` | 153.10 ms | 102.63 ms | **1.49x** |
+| `-n -i PM_RESUME` | 166.44 ms | 112.37 ms | **1.48x** |
+| `--files` | 41.37 ms | 17.51 ms | **2.36x** |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 177.01 ms | 110.48 ms | **1.60x** |
+| 16 literals | 168.70 ms | 115.51 ms | **1.46x** |
+| 32 literals | 175.16 ms | 139.27 ms | **1.26x** |
+| 32 literals `-i` | 685.90 ms | 209.18 ms | **3.28x** |
+| `\b\w{10,}\b` | 1,048.66 ms | 605.17 ms | **1.73x** |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,164.14 ms | 102.77 ms | **30.79x** |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,299.23 ms | 113.13 ms | **11.48x** |
+| `-P '(\w+)\s*==\s*\1'` | 679.86 ms | 224.91 ms | **3.02x** |
 
 On `-z/--search-zip` (pure Rattle, zero external CLI dependencies), fang beats `rg -z` on `.bz2` (**3.9x**), 100-file `.gz` directories (**2.0x**), mixed archive directories (**1.13x**), and 50 MB `.gz` (**1.1x**), while trailing single-file 50 MB `.zst`/`.xz`/`.br` where `rg` shells out to external C/asm decompressors.
 

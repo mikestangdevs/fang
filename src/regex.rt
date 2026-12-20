@@ -1530,7 +1530,7 @@ impl UniClassRun {
         if half && (lead || trail) {
             return None;
         }
-        let mut lut = [0u8; 256];
+        let mut lut = [2u8; 256];
         let mut b = 0usize;
         while b < 128 {
             let m = if kind == 0 {
@@ -1540,9 +1540,7 @@ impl UniClassRun {
             } else {
                 b == 0x20 || (b >= 0x09 && b <= 0x0D)
             };
-            if m {
-                lut[b] = 1;
-            }
+            lut[b] = if m { 1 } else { 0 };
             b += 1;
         }
         Some(UniClassRun { lut, kind, min_rep, max_rep, lead_wb: lead, trail_wb: trail, half })
@@ -1577,7 +1575,7 @@ impl UniClassRun {
         unicode_word_rev(line, p) != (p < line.len() && unicode_word_fwd(line, p))
     }
 
-    /// Leftmost-first (greedy) match starting exactly at `start`, as byte end.
+    /// Leftmost-first (greedy) match starting exactly at `start`, as byte end (zero-alloc).
     fn match_at(&self, line: &[u8], start: usize) -> Option<usize> {
         let len = line.len();
         if start >= len {
@@ -1589,46 +1587,75 @@ impl UniClassRun {
         if self.half && !crate::unicode::is_word_start_half_unicode(line, start) {
             return None;
         }
-        // Collect character ends of the run starting here, up to max_rep.
-        let mut ends: Vec<usize> = Vec::new();
         let mut j = start;
+        let mut chars = 0usize;
+        if !self.trail_wb && !self.half {
+            while j < len {
+                let (l, m) = self.step(line, j);
+                if l == 0 || !m {
+                    break;
+                }
+                j += l;
+                chars += 1;
+                if let Some(mx) = self.max_rep {
+                    if chars >= mx {
+                        break;
+                    }
+                }
+            }
+            return if chars >= self.min_rep { Some(j) } else { None };
+        }
+        if self.kind == 0 {
+            // Every matched char is a word char, so a trailing boundary can only
+            // occur at the very end of the maximal run.
+            while j < len {
+                let (l, m) = self.step(line, j);
+                if l == 0 || !m {
+                    break;
+                }
+                j += l;
+                chars += 1;
+                if let Some(mx) = self.max_rep {
+                    if chars >= mx {
+                        break;
+                    }
+                }
+            }
+            if chars < self.min_rep {
+                return None;
+            }
+            let ok = if self.half {
+                crate::unicode::is_word_end_half_unicode(line, j)
+            } else {
+                self.is_boundary_at(line, j)
+            };
+            return if ok { Some(j) } else { None };
+        }
+        let mut best_end = 0usize;
+        let mut has_best = false;
         while j < len {
             let (l, m) = self.step(line, j);
             if l == 0 || !m {
                 break;
             }
             j += l;
-            ends.push(j);
+            chars += 1;
+            if chars >= self.min_rep && self.is_boundary_at(line, j) {
+                best_end = j;
+                has_best = true;
+            }
             if let Some(mx) = self.max_rep {
-                if ends.len() >= mx {
+                if chars >= mx {
                     break;
                 }
             }
         }
-        if ends.len() < self.min_rep {
-            return None;
-        }
-        if self.trail_wb || self.half {
-            let mut k = ends.len();
-            while k >= self.min_rep {
-                let e = ends[k - 1];
-                let ok = if self.half {
-                    crate::unicode::is_word_end_half_unicode(line, e)
-                } else {
-                    self.is_boundary_at(line, e)
-                };
-                if ok {
-                    return Some(e);
-                }
-                k -= 1;
-            }
-            return None;
-        }
-        Some(ends[ends.len() - 1])
+        if has_best { Some(best_end) } else { None }
     }
 
     /// Start of the next character at or after `at` (skips continuation bytes and
     /// invalid sequences one byte at a time, like the regex engine).
+    #[inline(always)]
     fn next_pos(&self, line: &[u8], at: usize) -> usize {
         let mut p = at + 1;
         while p < line.len() && (line[p] & 0xC0) == 0x80 {
@@ -1639,7 +1666,13 @@ impl UniClassRun {
 
     pub fn find_from(&self, line: &[u8], from: usize) -> Option<(usize, usize)> {
         let mut i = from;
-        while i < line.len() {
+        let len = line.len();
+        while i < len {
+            let c = self.lut[line[i] as usize];
+            if c == 0 {
+                i += 1;
+                continue;
+            }
             if let Some(e) = self.match_at(line, i) {
                 return Some((i, e));
             }
@@ -1648,8 +1681,157 @@ impl UniClassRun {
         None
     }
 
+    #[inline(always)]
+    fn check_ascii_run(&self, line: &[u8], rs: usize, re: usize) -> bool {
+        let rlen = re - rs;
+        if rlen < self.min_rep {
+            return false;
+        }
+        if self.kind == 0 {
+            if (self.lead_wb || self.half) && (self.trail_wb || self.half) {
+                if let Some(mx) = self.max_rep {
+                    if rlen > mx {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if self.kind == 1 {
+            let l_ok = !self.lead_wb || rs == 0 || !is_word_byte(line[rs - 1]);
+            let r_ok = !self.trail_wb || re == line.len() || !is_word_byte(line[re]);
+            if !l_ok || !r_ok {
+                return false;
+            }
+            if self.lead_wb && self.trail_wb {
+                if let Some(mx) = self.max_rep {
+                    if rlen > mx {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        // kind == 2 (s): whitespace bytes are non-word bytes.
+        let l_ok = !self.lead_wb || (rs > 0 && is_word_byte(line[rs - 1]));
+        let r_ok = !self.trail_wb || (re < line.len() && is_word_byte(line[re]));
+        if !l_ok || !r_ok {
+            return false;
+        }
+        if self.lead_wb && self.trail_wb {
+            if let Some(mx) = self.max_rep {
+                if rlen > mx {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
     pub fn is_match_line(&self, line: &[u8]) -> bool {
-        self.find_from(line, 0).is_some()
+        let len = line.len();
+        let min_r = self.min_rep;
+        if len < min_r {
+            return false;
+        }
+        let lut = &self.lut;
+        let mut pos = 0usize;
+        while pos + min_r <= len {
+            let probe = pos + min_r - 1;
+            let c = lut[line[probe] as usize];
+            if c == 0 {
+                pos += min_r;
+                continue;
+            }
+            if c == 2 {
+                return self.find_from(line, pos).is_some();
+            }
+            let mut rs = probe;
+            while rs > pos && lut[line[rs - 1] as usize] == 1 {
+                rs -= 1;
+            }
+            if rs > 0 && lut[line[rs - 1] as usize] == 2 {
+                return self.find_from(line, pos).is_some();
+            }
+            let mut re = probe + 1;
+            while re < len && lut[line[re] as usize] == 1 {
+                re += 1;
+            }
+            if re < len && lut[line[re] as usize] == 2 {
+                return self.find_from(line, pos).is_some();
+            }
+            if self.check_ascii_run(line, rs, re) {
+                return true;
+            }
+            pos = re + 1;
+        }
+        false
+    }
+
+    #[inline(never)]
+    pub fn count_matching_lines(&self, chunk: &[u8]) -> usize {
+        let len = chunk.len();
+        let min_r = self.min_rep;
+        if len < min_r {
+            return 0;
+        }
+        let lut = &self.lut;
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        while pos + min_r <= len {
+            let probe = pos + min_r - 1;
+            let c = lut[chunk[probe] as usize];
+            if c == 0 {
+                pos += min_r;
+                continue;
+            }
+            if c == 2 {
+                let ls = crate::search::find_line_start(chunk, probe);
+                let le = find_line_end(chunk, probe);
+                if self.is_match_line(&chunk[ls..le]) {
+                    count += 1;
+                }
+                pos = if le < len { le + 1 } else { len };
+                continue;
+            }
+            let mut rs = probe;
+            while rs > pos && lut[chunk[rs - 1] as usize] == 1 {
+                rs -= 1;
+            }
+            if rs > 0 && lut[chunk[rs - 1] as usize] == 2 {
+                let ls = crate::search::find_line_start(chunk, probe);
+                let le = find_line_end(chunk, probe);
+                if self.is_match_line(&chunk[ls..le]) {
+                    count += 1;
+                }
+                pos = if le < len { le + 1 } else { len };
+                continue;
+            }
+            let mut re = probe + 1;
+            while re < len && lut[chunk[re] as usize] == 1 {
+                re += 1;
+            }
+            if re < len && lut[chunk[re] as usize] == 2 {
+                let ls = crate::search::find_line_start(chunk, probe);
+                let le = find_line_end(chunk, probe);
+                if self.is_match_line(&chunk[ls..le]) {
+                    count += 1;
+                }
+                pos = if le < len { le + 1 } else { len };
+                continue;
+            }
+            // Note: kind is 0 or 1, so newline has lut == 0 and is non-word;
+            // checking chunk[rs-1] and chunk[re] gives exact line-boundary semantics.
+            if self.check_ascii_run(chunk, rs, re) {
+                count += 1;
+                let le = find_line_end(chunk, re);
+                pos = if le < len { le + 1 } else { len };
+            } else {
+                pos = re + 1;
+            }
+        }
+        count
     }
 }
 
@@ -2217,11 +2399,17 @@ impl Matcher {
 
     #[inline]
     pub fn has_dfa(&self) -> bool {
-        self.class_run.is_some() || self.dfa.is_some()
+        self.uni_run.as_ref().map_or(false, |u| u.kind != 2) || self.class_run.is_some() || self.dfa.is_some()
     }
 
     #[inline]
     pub fn dfa_count_matching_lines(&self, chunk: &[u8], scratch: &mut NfaScratch) -> Option<usize> {
+        if let Some(ref ur) = self.uni_run {
+            if ur.kind != 2 {
+                return Some(ur.count_matching_lines(chunk));
+            }
+            return None;
+        }
         if let Some(ref cr) = self.class_run {
             return Some(cr.count_matching_lines(chunk));
         }
