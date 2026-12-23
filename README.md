@@ -23,7 +23,7 @@ Or with the install script:
 curl -fsSL https://raw.githubusercontent.com/mikestangdevs/fang/main/install.sh | sh
 ```
 
-Prebuilt binaries and checksums are on [GitHub Releases](https://github.com/mikestangdevs/fang/releases/tag/v0.2.2). To build from source with Rattle: `rattle-run -O3 --build-only -o fng .`
+Prebuilt binaries and checksums are on [GitHub Releases](https://github.com/mikestangdevs/fang/releases/tag/v0.2.3). To build from source with Rattle: `rattle-run -O3 --build-only -o fng .`
 
 ## Usage
 
