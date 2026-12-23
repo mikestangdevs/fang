@@ -1,0 +1,76 @@
+hyperfine 2.0.0: golang/go, fang 0.2.3 vs ripgrep 16.0.0 vs instantgrep v0.0.7
+date: 2026-12-23 15:06 CST
+fang binary: /tmp/fang-main023/fang  sha256 f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2  reports fang 0.2.3 (rattle)
+ripgrep: /workspace/fang-bench/bin/rg ripgrep 16.0.0 (rev 669cb4c755)
+instantgrep: /workspace/instantgrep-bench/instantgrep/instantgrep-daemon  repo commit b8cf3ff65b30fd43facb2307f74e850db8cbf01b (v0.0.7)
+corpus: golang/go 203c30e5a71d9c7be4c271af79364a1120c6c541, 16818 tracked files, commands run inside the checkout with path '.'
+index: .instantgrep 55M on disk, files dated 2026-12-20 15:03:34.320139472 -0600
+settings: hyperfine --warmup 3 --runs 7, warm cache, stdout discarded by hyperfine default
+tables use medians of the 7 per-run wall-clock times and median memory_peak_resident
+load before: 1.63 0.95 0.92 1/809 2916093
+
+===== go-rare =====
+Benchmark 1: '/workspace/fang-bench/bin/rg' -n -e gogo . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     32.9 ms  ±     3.0 ms      30.3 ms  …    39.2 ms
+  Memory        10.6 MiB ±     0.2 MiB     10.4 MiB …    10.9 MiB
+ 
+Benchmark 2: '/tmp/fang-main023/fang' -n -e gogo . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     21.6 ms  ±     2.4 ms      19.6 ms  …    26.6 ms           -34.2%  (1.5x faster)
+  Memory         8.0 MiB ±     0.1 MiB      7.8 MiB …     8.2 MiB          -24.4%
+ 
+Benchmark 3: '/workspace/instantgrep-bench/instantgrep/instantgrep-daemon' gogo . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time  13085.6 ms  ±  1556.5 ms   11404.6 ms  … 15697.0 ms        +39711.8%  (398.1x slower)
+  Memory      2379.8 MiB ±    25.2 MiB   2322.6 MiB …  2391.1 MiB       +22350.0%  (224.5x more)
+ 
+
+===== go-common =====
+Benchmark 1: '/workspace/fang-bench/bin/rg' -n -e runtime . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     30.9 ms  ±     1.0 ms      29.8 ms  …    32.7 ms
+  Memory        11.2 MiB ±     0.4 MiB     10.6 MiB …    11.7 MiB
+ 
+Benchmark 2: '/tmp/fang-main023/fang' -n -e runtime . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     27.3 ms  ±     1.8 ms      24.7 ms  …    29.8 ms           -11.5%
+  Memory        10.2 MiB ±     1.0 MiB      9.4 MiB …    12.4 MiB           -9.2%
+ 
+Benchmark 3: '/workspace/instantgrep-bench/instantgrep/instantgrep-daemon' runtime . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time  12191.7 ms  ±   740.3 ms   11641.2 ms  … 13755.3 ms        +39361.7%  (394.6x slower)
+  Memory      2389.7 MiB ±     2.7 MiB   2385.8 MiB …  2394.3 MiB       +21226.4%  (213.3x more)
+ 
+
+===== go-ci =====
+Benchmark 1: '/workspace/fang-bench/bin/rg' -n -i -e runtime . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     34.4 ms  ±     1.1 ms      32.9 ms  …    35.9 ms
+  Memory        11.4 MiB ±     0.2 MiB     11.0 MiB …    11.7 MiB
+ 
+Benchmark 2: '/tmp/fang-main023/fang' -n -i -e runtime . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     24.5 ms  ±     0.6 ms      23.9 ms  …    25.8 ms           -28.7%
+  Memory         9.7 MiB ±     0.6 MiB      9.1 MiB …    11.0 MiB          -15.1%
+ 
+Benchmark 3: '/workspace/instantgrep-bench/instantgrep/instantgrep-daemon' -i runtime . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time  12320.7 ms  ±  1075.3 ms   11659.9 ms  … 14691.3 ms        +35676.7%  (357.8x slower)
+  Memory      2389.1 MiB ±     2.0 MiB   2386.6 MiB …  2392.4 MiB       +20814.9%  (209.1x more)
+ 
+
+===== go-alt =====
+Benchmark 1: '/workspace/fang-bench/bin/rg' -n -e 'gogo|goready|gosched' . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     30.5 ms  ±     0.6 ms      29.4 ms  …    31.2 ms
+  Memory        10.8 MiB ±     0.3 MiB     10.4 MiB …    11.1 MiB
+ 
+Benchmark 2: '/tmp/fang-main023/fang' -n -e 'gogo|goready|gosched' . (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     23.9 ms  ±     1.6 ms      22.7 ms  …    27.5 ms           -21.6%
+  Memory         8.0 MiB ±     0.2 MiB      7.7 MiB …     8.3 MiB          -25.4%
+ 
+
+load after: 7.18 6.05 3.43 1/886 2923939
+finished: 2026-12-23 15:13 CST

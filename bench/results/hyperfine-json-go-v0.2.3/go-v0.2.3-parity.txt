@@ -1,0 +1,16 @@
+golang/go output agreement, fang v0.2.3 rerun, 2026-12-23 (CST)
+corpus: /workspace/instantgrep-bench/corpus/go, commit 203c30e5a71d9c7be4c271af79364a1120c6c541, 16,818 tracked files
+rg: /workspace/fang-bench/bin/rg, ripgrep 16.0.0 (rev 669cb4c755)
+fang: /tmp/fang-main023/fang, fang 0.2.3 (rattle), sha256 f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2
+instantgrep: /workspace/instantgrep-bench/instantgrep/instantgrep-daemon, v0.0.7, commit b8cf3ff65b30fd43facb2307f74e850db8cbf01b
+comparison: stdout lines sorted after stripping a leading './' or the absolute corpus prefix; raw stdout saved gzipped in out/
+
+workload                 exit rg/fang/ig   lines rg / fang / ig     files rg / fang / ig    fang == rg (sorted)   ig lines not in rg   rg lines missing from ig
+gogo                     0 / 0 / 0         108 / 108 / 93           33 / 33 / 29            yes                   0                    15
+runtime                  0 / 0 / 0         25471 / 25471 / 18052    2994 / 2994 / 2226      yes                   0                    7419
+-i runtime               0 / 0 / 0         26207 / 26207 / 18602    3014 / 3014 / 2226      yes                   0                    7605
+gogo|goready|gosched     0 / 0 / 0         163 / 163 / 147          49 / 49 / 44            yes                   0                    16
+
+instantgrep was not timed on gogo|goready|gosched (same as Dec 20); it was run once here only to check output.
+instantgrep output is a subset of rg output on every workload, the same line counts as the Dec 20 parity check (parity/go.json).
+hyperfine exit codes: every measured run of rg, fang and instantgrep exited 0 (see JSON).
