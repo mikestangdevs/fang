@@ -59,20 +59,30 @@ def mult(a, b):
     return f"{a / b:.2f}x"
 
 # torvalds/linux, fang v0.2.3, run 2026-12-23 (bench/results/hyperfine-json-v0.2.3)
-linux = [
-    ("PM_RESUME", "158.73 ms", "111.44 ms", "1.42x", "13.19 MiB", "5.04 MiB", "2.62x"),
-    ("-n PM_RESUME", "164.67 ms", "110.40 ms", "1.49x", "13.07 MiB", "5.04 MiB", "2.59x"),
-    ("-n -i PM_RESUME", "179.55 ms", "122.77 ms", "1.46x", "13.44 MiB", "5.16 MiB", "2.60x"),
-    ("--files", "44.49 ms", "17.62 ms", "2.52x", "12.57 MiB", "5.29 MiB", "2.38x"),
-    ("PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE", "183.59 ms", "122.54 ms", "1.50x", "13.07 MiB", "5.29 MiB", "2.47x"),
-    ("16 literals", "183.14 ms", "125.66 ms", "1.46x", "13.82 MiB", "7.41 MiB", "1.87x"),
-    ("32 literals", "180.62 ms", "141.24 ms", "1.28x", "13.82 MiB", "7.29 MiB", "1.90x"),
-    ("32 literals -i", "547.00 ms", "206.10 ms", "2.65x", "13.94 MiB", "9.29 MiB", "1.50x"),
-    (r"\b\w{10,}\b", "1,080.43 ms", "594.30 ms", "1.82x", "286.58 MiB", "275.34 MiB", "1.04x"),
-    (r"-P '(?<=EXPORT_SYMBOL\()\w+'", "3,463.37 ms", "110.84 ms", "31.25x", "13.44 MiB", "6.29 MiB", "2.14x"),
-    (r"-P '(?<=CONFIG_)[A-Z0-9_]+'", "1,294.17 ms", "120.70 ms", "10.72x", "14.87 MiB", "7.66 MiB", "1.94x"),
-    (r"-P '(\w+)\s*==\s*\1'", "698.77 ms", "204.50 ms", "3.42x", "13.69 MiB", "5.91 MiB", "2.32x"),
+# Times, peak ram, and multiples are computed from the raw hyperfine medians.
+LINUX_DIR = __import__("os").path.join(HERE, "results", "hyperfine-json-v0.2.3")
+if not __import__("os").path.isdir(LINUX_DIR):
+    LINUX_DIR = "/workspace/fang-023-chart/json"
+linux_labels = [
+    "PM_RESUME",
+    "-n PM_RESUME",
+    "-n -i PM_RESUME",
+    "--files",
+    "PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE",
+    "16 literals",
+    "32 literals",
+    "32 literals -i",
+    r"\b\w{10,}\b",
+    r"-P '(?<=EXPORT_SYMBOL\()\w+'",
+    r"-P '(?<=CONFIG_)[A-Z0-9_]+'",
+    r"-P '(\w+)\s*==\s*\1'",
 ]
+linux = []
+for i, lab in enumerate(linux_labels, 1):
+    pth = f"{LINUX_DIR}/{i:02d}.json"
+    rt, rr, _, _ = med(pth, 0)
+    ft, fr, _, _ = med(pth, 1)
+    linux.append((lab, ms(rt), ms(ft), mult(rt, ft), mib(rr), mib(fr), mult(rr, fr)))
 
 # golang/go, fang v0.2.3 rerun. instantgrep was not timed on the alternation on Dec 20; kept untimed.
 go = []
