@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential test suite: fang 0.2.2 vs ripgrep 16.0.0 (byte-for-byte stdout + exit code)."""
+"""Differential test suite: fang 0.2.3 vs ripgrep 16.0.0 (byte-for-byte stdout + exit code)."""
 import os, sys, tempfile, shutil, subprocess, json
 
 HERE = os.path.dirname(os.path.abspath(__file__))

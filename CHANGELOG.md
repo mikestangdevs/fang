@@ -4,7 +4,7 @@ All notable changes to fang are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.3] - 2026-12-23
 
 ### Added
 
@@ -121,6 +121,7 @@ Initial public release of fang, a ripgrep-style search tool written in Rattle.
 - Binary detection checks the first 8 KiB for NUL bytes; ripgrep checks every read buffer.
 - When the search path is `.`, ripgrep prints `./file` and fang prints `file`.
 
+[0.2.3]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.3
 [0.2.2]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.2
 [0.2.1]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.1
 [0.2.0]: https://github.com/mikestangdevs/fang/releases/tag/v0.2.0

@@ -1,5 +1,5 @@
-# bash completion for fang 0.2.2
-# Flags are taken from the fang 0.2.2 argument parser.
+# bash completion for fang 0.2.3
+# Flags are taken from the fang 0.2.3 argument parser.
 
 _fang() {
     local cur prev opts

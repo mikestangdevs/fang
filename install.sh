@@ -3,13 +3,13 @@
 # Usage: curl -fsSL https://raw.githubusercontent.com/mikestangdevs/fang/main/install.sh | sh
 #
 # Environment overrides:
-#   FANG_VERSION        release tag to install (default: v0.2.2)
+#   FANG_VERSION        release tag to install (default: v0.2.3)
 #   FANG_INSTALL_DIR    install directory (default: $HOME/.local/bin, or /usr/local/bin when run as root)
 #   FANG_DOWNLOAD_BASE  base URL holding fang-linux-x86_64 and SHA256SUMS.txt
 #                       (default: https://github.com/mikestangdevs/fang/releases/download/$FANG_VERSION)
 set -eu
 
-FANG_VERSION="${FANG_VERSION:-v0.2.2}"
+FANG_VERSION="${FANG_VERSION:-v0.2.3}"
 ASSET="fang-linux-x86_64"
 SUMS="SHA256SUMS.txt"
 
