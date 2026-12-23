@@ -1,38 +1,40 @@
 # Benchmarks
 
-fang 0.2.2 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
+fang 0.2.3 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
-![fang v0.2.2 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang v0.2.3 speed and peak ram vs ripgrep 16.0.0 on torvalds/linux, and vs ripgrep 16.0.0 and instantgrep v0.0.7 on golang/go](bench/results/fang-speed-ram-table-v0.2.3.png)
 
-## fang v0.2.2 on torvalds/linux (2026-12-20)
+Speed and peak ram table script: [`bench/table_v0.2.3.py`](bench/table_v0.2.3.py). The speed-only linux chart is kept at [`bench/results/fang-vs-rg-linux.png`](bench/results/fang-vs-rg-linux.png).
 
-- **fang binary:** the code released as `v0.2.1`, with the zero-alloc strided `UniClassRun` and `SlimTeddy4` cost-model changes. Built from source on `main` before the release with `rattle-run -O3 --build-only`; the measured build reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only for the release. The `src/` in `v0.2.1` differs from the measured source only in that version string. The `src/` in `v0.2.2` differs from the measured source only in the version string and the `fstat(0)` stdin-detection fix (`bb82694`), which only applies when no path is given; every workload here passes an explicit path. The tables are labeled `fang v0.2.2`. The `v0.2.0` release binary (sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`) predates these changes.
+## fang v0.2.3 on torvalds/linux (2026-12-23)
+
+- **fang binary:** sha256 `f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2`, built from main `43ea8a259dc6e4d42f2c92b5e429c2a030ae9fe0`. It reports `fang 0.2.3 (rattle)`.
 - **ripgrep 16.0.0 binary:** `5,220,648 bytes` (5.22 MB), static-pie Linux x86-64.
 - **Corpus:** shallow clone of torvalds/linux at `a7074f67f842`, 97,399 tracked files, 2.1 GB on disk. Each command runs inside the checkout with path `.`.
 - **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.
 - **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median.
-- **Raw output:** [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-main-perf/`](bench/results/hyperfine-json-main-perf/). The earlier `v0.2.0` release-binary sweep is kept in [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/) and [`bench/results/2026-12-20-v0.2.0-release-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-release-hyperfine.txt). Chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
+- **Raw output:** [`bench/results/2026-12-23-v0.2.3-hyperfine.txt`](bench/results/2026-12-23-v0.2.3-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-v0.2.3/`](bench/results/hyperfine-json-v0.2.3/). Chart script: [`bench/chart_v0.2.3.py`](bench/chart_v0.2.3.py). The previous sweep is kept in [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt) and [`bench/results/hyperfine-json-main-perf/`](bench/results/hyperfine-json-main-perf/). The earlier `v0.2.0` release-binary sweep is kept in [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/) and [`bench/results/2026-12-20-v0.2.0-release-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-release-hyperfine.txt). Previous chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
 
-| Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
+| Workload | rg 16.0.0 | fang v0.2.3 | vs rg |
 |---|---:|---:|---:|
-| `PM_RESUME` | 158.84 ms | 107.44 ms | **1.48x** |
-| `-n PM_RESUME` | 153.10 ms | 102.63 ms | **1.49x** |
-| `-n -i PM_RESUME` | 166.44 ms | 112.37 ms | **1.48x** |
-| `--files` | 41.37 ms | 17.51 ms | **2.36x** |
-| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 177.01 ms | 110.48 ms | **1.60x** |
-| 16 literals | 168.70 ms | 115.51 ms | **1.46x** |
-| 32 literals | 175.16 ms | 139.27 ms | **1.26x** |
-| 32 literals `-i` | 685.90 ms | 209.18 ms | **3.28x** |
-| `\b\w{10,}\b` | 1,048.66 ms | 605.17 ms | **1.73x** |
-| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,164.14 ms | 102.77 ms | **30.79x** |
-| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,299.23 ms | 113.13 ms | **11.48x** |
-| `-P '(\w+)\s*==\s*\1'` | 679.86 ms | 224.91 ms | **3.02x** |
+| `PM_RESUME` | 158.73 ms | 111.44 ms | **1.42x** |
+| `-n PM_RESUME` | 164.67 ms | 110.40 ms | **1.49x** |
+| `-n -i PM_RESUME` | 179.55 ms | 122.77 ms | **1.46x** |
+| `--files` | 44.49 ms | 17.62 ms | **2.52x** |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 183.59 ms | 122.54 ms | **1.50x** |
+| 16 literals | 183.14 ms | 125.66 ms | **1.46x** |
+| 32 literals | 180.62 ms | 141.24 ms | **1.28x** |
+| 32 literals `-i` | 547.00 ms | 206.10 ms | **2.65x** |
+| `\b\w{10,}\b` | 1,080.43 ms | 594.30 ms | **1.82x** |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,463.37 ms | 110.84 ms | **31.25x** |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,294.17 ms | 120.70 ms | **10.72x** |
+| `-P '(\w+)\s*==\s*\1'` | 698.77 ms | 204.50 ms | **3.42x** |
 
 fang is faster on 12 of the 12 workloads. In the `v0.2.0` release sweep, 32 literals was 0.98x and `\b\w{10,}\b` was 0.70x.
 
 ### Independent generalization workloads
 
-Three workloads that were not in the 12-row table, same corpus, machine, and settings (`hyperfine --warmup 3 --runs 7`, warm-cache medians):
+Three workloads that were not in the 12-row table, same corpus, machine, and settings (`hyperfine --warmup 3 --runs 7`, warm-cache medians). These were not rerun for v0.2.3; the table remains labeled `fang v0.2.2`:
 
 | Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
 |---|---:|---:|---:|
@@ -48,6 +50,29 @@ Literal sets:
 - 32 literals: `GFP_KERNEL|GFP_ATOMIC|GFP_NOWAIT|GFP_DMA|GFP_HIGHUSER|KMALLOC_NORMAL|SLAB_PANIC|SLAB_RECLAIM_ACCOUNT|PAGE_SHIFT|PAGE_MASK|VM_READ|VM_WRITE|VM_EXEC|VM_SHARED|ZONE_NORMAL|ZONE_DMA|NR_FREE_PAGES|PG_locked|PG_dirty|PG_uptodate|PG_writeback|PG_referenced|PG_active|PG_slab|PageLocked|PageDirty|PageUptodate|PageWriteback|PageAnon|folio_test_locked|folio_test_dirty|folio_mark_dirty`
 
 On every workload, rg and fang returned the same exit code and the same matching lines.
+
+## fang v0.2.3 on golang/go, with instantgrep v0.0.7 (2026-12-23)
+
+Same golang/go comparison as 2026-12-20, rerun on fang v0.2.3. The 2026-12-20 run used fang v0.2.2.
+
+- **fang binary:** sha256 `f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2`, built from main `43ea8a259dc6e4d42f2c92b5e429c2a030ae9fe0`. It reports `fang 0.2.3 (rattle)`.
+- **ripgrep:** `/workspace/fang-bench/bin/rg`, ripgrep 16.0.0 (rev `669cb4c755`).
+- **instantgrep:** GrowlyX/instantgrep v0.0.7, commit `b8cf3ff6`, shipped daemon binary `instantgrep-daemon`, which reloads its index on each query. Its index on this corpus was built 2026-12-20 (build 5:24.49, 55 MB on disk, peak resident 2,407,484 KB) and was not rebuilt.
+- **Corpus:** golang/go at `203c30e5a71d`, 16,818 tracked files, 207 MB. Each command runs inside the checkout with path `.`.
+- **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13.
+- **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout discarded by hyperfine default. Medians of the 7 per-run wall-clock times and of `memory_peak_resident` (MiB = bytes / 1,048,576). Multiples are rg median / fang median.
+- **Raw output:** [`bench/results/hyperfine-json-go-v0.2.3/`](bench/results/hyperfine-json-go-v0.2.3/): hyperfine JSON, text log, run script, output-agreement record, and gzipped stdout of each tool.
+
+| Workload | rg 16.0.0 | fang v0.2.3 | instantgrep v0.0.7 | faster vs rg | rg peak ram | fang peak ram | instantgrep peak ram | less ram vs rg |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `-n -e gogo` | 31.79 ms | 20.73 ms | 12,652.07 ms | **1.53x** | 10.56 MiB | 8.04 MiB | 2,388.96 MiB | **1.31x** |
+| `-n -e runtime` | 30.89 ms | 26.75 ms | 12,029.30 ms | **1.15x** | 11.31 MiB | 9.84 MiB | 2,389.66 MiB | **1.15x** |
+| `-n -i -e runtime` | 34.78 ms | 24.28 ms | 11,930.56 ms | **1.43x** | 11.35 MiB | 9.66 MiB | 2,389.50 MiB | **1.18x** |
+| `-n -e 'gogo\|goready\|gosched'` | 30.79 ms | 23.52 ms | — | **1.31x** | 10.85 MiB | 8.01 MiB | — | **1.35x** |
+
+The dash means instantgrep was not timed on that alternation, same as on 2026-12-20.
+
+Every measured run exited 0. fang and rg printed the same matching lines on all 4 workloads (108, 25,471, 26,207 and 163 lines). instantgrep printed fewer: 93, 18,052, 18,602 and 147 lines, all of them present in rg's output. Those are the same counts as the 2026-12-20 check.
 
 ## fang v0.2.2 on a 700 MB single file and microsoft/vscode (2026-12-20)
 
