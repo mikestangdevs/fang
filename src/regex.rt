@@ -483,6 +483,8 @@ impl<'a> Parser<'a> {
                 let _ = byte_form;
                 Ok(ClassUItem::Single(val))
             }
+            b'p' => Ok(ClassUItem::Set(self.parse_unicode_property(false)?)),
+            b'P' => Ok(ClassUItem::Set(self.parse_unicode_property(true)?)),
             other => {
                 if other >= 0x80 {
                     let (cp, len) = self.pattern_cp_at(self.pos - 1);
@@ -774,6 +776,14 @@ impl<'a> Parser<'a> {
                 let (val, byte_form) = self.parse_hex_escape(c)?;
                 self.escape_value_ast(val, byte_form)
             }
+            b'p' => {
+                let ranges = self.parse_unicode_property(false)?;
+                Ok(utf8_ranges_ast(&ranges))
+            }
+            b'P' => {
+                let ranges = self.parse_unicode_property(true)?;
+                Ok(utf8_ranges_ast(&ranges))
+            }
             other => {
                 if other < 0x80 {
                     Ok(self.literal_cp_ast(other as u32))
@@ -788,6 +798,42 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// Parse \p{...} / \P{...} / \pL / \PL. `negated` is true for \P.
+    fn parse_unicode_property(&mut self, negated: bool) -> Result<Vec<(u32, u32)>, String> {
+        if !self.unicode {
+            return Err("Unicode not allowed here".to_string());
+        }
+        let mut name: Vec<u8> = Vec::new();
+        if self.peek() == Some(b'{') {
+            self.bump();
+            if self.peek() == Some(b'^') {
+                // Default regex engine does not accept \p{^L}; treat as unknown property.
+                return Err("Unicode property not found".to_string());
+            }
+            loop {
+                match self.bump() {
+                    Some(b'}') => break,
+                    Some(c) => name.push(c),
+                    None => return Err("Unicode property not found".to_string()),
+                }
+            }
+            if name.is_empty() {
+                return Err("Unicode property not found".to_string());
+            }
+        } else {
+            match self.bump() {
+                Some(c) if (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') => name.push(c),
+                _ => return Err("Unicode property not found".to_string()),
+            }
+        }
+        let mut ranges = crate::uniprops::lookup_regex_property(&name, negated)
+            .ok_or_else(|| "Unicode property not found".to_string())?;
+        if self.ignore_case {
+            ranges = case_fold_closure(&ranges);
+        }
+        Ok(ranges)
     }
 
     /// \\b{start}, \\b{end}, \\b{start-half}, \\b{end-half}
@@ -911,6 +957,7 @@ impl<'a> Parser<'a> {
                         + hex_val(h2).ok_or_else(|| "bad hex".to_string())?;
                     Ok(ClassItem::Single(v))
                 }
+                b'p' | b'P' => Err("Unicode not allowed here".to_string()),
                 other => Ok(ClassItem::Single(other)),
             }
         } else {

@@ -105,12 +105,15 @@ Enable or disable Unicode mode for
 .BR \ew ,
 .BR \eb ,
 .BR \ed ,
-.B \es
+.B \es ,
+.BR \ep{...} ,
+.B \eP{...}
 and case folding (enabled by default).
 .TP
 .BR \-P ", " \-\-pcre2
 Enable the pure\-Rattle PCRE2 engine (lookahead, lookbehind, numbered and named backreferences, atomic groups, possessive quantifiers,
-.BR \eK ).
+.BR \eK ,
+recursive subpatterns, conditional groups, and backtracking verbs).
 .TP
 .B \-\-no\-pcre2
 Disable PCRE2 matching and use the default regex engine.
@@ -476,21 +479,6 @@ no file was listed.
 .B 2
 An error occurred, such as an unknown option, an invalid option value or a file that could not be read. An error takes precedence over a match.
 .SH DIFFERENCES FROM RIPGREP
-.IP \(bu 3
-Unicode property escapes
-.RB ( \ep{...} )
-are not yet implemented (full Unicode
-.BR \ew ,
-.BR \eb ,
-.BR \ed ,
-.B \es
-and
-.B \-i
-are supported).
-.IP \(bu 3
-PCRE2 recursive subpatterns
-.RB ( (?R) ),
-conditional groups, and backtracking verbs are not yet implemented.
 .IP \(bu 3
 .B fang
 reads its own

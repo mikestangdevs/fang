@@ -1799,6 +1799,125 @@ def main():
             sd_added += 1
         print(f"stdin heuristic parity cases: {sd_added} ({sd_failed} failed)")
 
+        # =====================================================================
+        # Unicode property escapes and remaining PCRE2 constructs
+        # =====================================================================
+        prop_dir = tempfile.mkdtemp(prefix="fang_prop_")
+        extra_tmp.append(prop_dir)
+        prop_corpus = (
+            "Hello 世界 café 123 ٤٥٦\n"
+            "Ωμέγα ΣΟΦΌΣ Latin\n"
+            "🙂 emoji 🚀 ǅ ß ﬁ\n"
+            "a_b\t  \n"
+            "日本語 한국어 Α α ά\n"
+            "(a(b)c) (a(b(c)d)e) unbalanced (\n"
+            "aabb ab aaabbb abab xaay\n"
+            "aabc ababc ac axb\n"
+            "foo=foo foo=bar\n"
+        ).encode("utf-8")
+        with open(os.path.join(prop_dir, "p.txt"), "wb") as _fh:
+            _fh.write(prop_corpus)
+        prop_added = 0
+        prop_failed = 0
+        def prop_case(args):
+            nonlocal prop_added, prop_failed, passed, failed
+            ok, rc1, rc2, o1, o2 = run_both(args, cwd=prop_dir)
+            prop_added += 1
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                prop_failed += 1
+                print(f"FAIL [prop {' '.join(args)}]: rg_rc={rc1} fang_rc={rc2}")
+                print(f"  RG  : {o1!r}"[:500])
+                print(f"  FANG: {o2!r}"[:500])
+
+        _prop_tests = [
+            ["-o", r"\p{L}+", "p.txt"],
+            ["-o", r"\pL+", "p.txt"],
+            ["-o", r"\P{L}+", "p.txt"],
+            ["-o", r"\PL+", "p.txt"],
+            ["-o", r"\p{Letter}+", "p.txt"],
+            ["-o", r"\p{Lu}+", "p.txt"],
+            ["-i", "-o", r"\p{Lu}+", "p.txt"],
+            ["-o", r"\p{Ll}+", "p.txt"],
+            ["-o", r"\p{Nd}+", "p.txt"],
+            ["-o", r"\p{Greek}+", "p.txt"],
+            ["-o", r"\p{sc=Greek}+", "p.txt"],
+            ["-o", r"\p{scx=Greek}+", "p.txt"],
+            ["-o", r"\p{Han}+", "p.txt"],
+            ["-o", r"\p{Latin}+", "p.txt"],
+            ["-o", r"\p{Alphabetic}+", "p.txt"],
+            ["-o", r"\p{White_Space}+", "p.txt"],
+            ["-o", r"\p{Emoji}+", "p.txt"],
+            ["-o", r"[\p{L}0-9]+", "p.txt"],
+            ["-o", r"[^\p{L}]+", "p.txt"],
+            ["-o", r"\p{Any}", "p.txt"],
+            ["-o", r"\p{ASCII}+", "p.txt"],
+            ["-o", r"\p{Age=1.1}", "p.txt"],
+            ["-o", r"\p{gc=L}+", "p.txt"],
+            ["-o", r"\p{General_Category=Letter}+", "p.txt"],
+            ["-o", r"\p{IsLetter}+", "p.txt"],
+            ["-o", r"\p{GCB=CN}", "p.txt"],
+            ["-o", r"\p{Bidi_Mirrored}", "p.txt"],
+            ["-c", r"\p{L}+", "p.txt"],
+            ["-n", "-o", r"\p{L}+", "p.txt"],
+            ["--engine=auto", "-o", r"\p{L}+", "p.txt"],
+            [r"\p{Nope}", "p.txt"],
+            [r"\p{^L}", "p.txt"],
+            ["--no-unicode", r"\p{L}+", "p.txt"],
+            ["(?-u)\\p{L}+", "p.txt"],
+            ["-P", "-o", r"\p{L}+", "p.txt"],
+            ["-P", "-o", r"\P{L}+", "p.txt"],
+            ["-P", "-o", r"\p{^L}+", "p.txt"],
+            ["-P", "-o", r"\p{L&}+", "p.txt"],
+            ["-P", "-i", "-o", r"\p{Lu}+", "p.txt"],
+            ["-P", "-o", r"\p{Greek}+", "p.txt"],
+            ["-P", "-o", r"\p{sc=Greek}+", "p.txt"],
+            ["-P", "-o", r"\p{Han}+", "p.txt"],
+            ["-P", "-o", r"\p{Xan}+", "p.txt"],
+            ["-P", "-o", r"\p{Xwd}+", "p.txt"],
+            ["-P", "-o", r"\p{bc=R}+", "p.txt"],
+            ["-P", "-o", r"\p{Cs}", "p.txt"],
+            ["-P", "-o", r"\p{Bidi_Mirrored}", "p.txt"],
+            ["-P", "--no-pcre2-unicode", "-o", r"\p{L}+", "p.txt"],
+            ["-P", r"\p{Letter}", "p.txt"],
+            ["-P", r"\p{Nope}", "p.txt"],
+            ["-P", "-o", r"\((?:[^()]|(?R))*\)", "p.txt"],
+            ["-P", "-o", r"(a(?1)?b)", "p.txt"],
+            ["-P", "-o", r"^(a(?1)?b)$", "p.txt"],
+            ["-P", "-o", r"(?<rec>a(?&rec)?b)", "p.txt"],
+            ["-P", "-o", r"(a|ab)(?1)c", "p.txt"],
+            ["-P", "-o", r"(a)(?-1)", "p.txt"],
+            ["-P", "-o", r"(a)(?+1)(b)", "p.txt"],
+            ["-P", "-o", r"(?P>n)(?<n>a)", "p.txt"],
+            ["-P", "-o", r"(?(DEFINE)(?<n>\d+))(?&n)", "p.txt"],
+            ["-P", "-o", r"(a)?(?(1)b|c)", "p.txt"],
+            ["-P", "-o", r"(?(?=a)a|b)", "p.txt"],
+            ["-P", "-o", r"(a(?(R)b|c))", "p.txt"],
+            ["-P", "-o", r"a(*ACCEPT)b", "p.txt"],
+            ["-P", "-o", r"(*ACCEPT)a", "p.txt"],
+            ["-P", "-o", r"a(*FAIL)b", "p.txt"],
+            ["-P", "-o", r"a(*COMMIT)b|c", "p.txt"],
+            ["-P", "-o", r"(*COMMIT)a|b", "p.txt"],
+            ["-P", "-o", r"a(*COMMIT:foo)b|c", "p.txt"],
+            ["-P", "-o", r"a(*PRUNE)b|a", "p.txt"],
+            ["-P", "-o", r"a(*THEN)b|ac", "p.txt"],
+            ["-P", "-o", r"\b\w+(*THEN)\w+", "p.txt"],
+            ["-P", "-o", r"a(*SKIP)b|c", "p.txt"],
+            ["-P", "-o", r"a(*SKIP)b|ad", "p.txt"],
+            ["-P", "-o", r"\b\w+(*SKIP)\w+", "p.txt"],
+            ["-P", "-o", r"a(*MARK:x)b", "p.txt"],
+            ["-P", "-o", r"(*MARK:foo)(*SKIP:foo)a|b", "p.txt"],
+            ["-P", "-o", r"(*MARK:foo)(*SKIP:bar)a|b", "p.txt"],
+            ["-P", r"(*MARK)", "p.txt"],
+            ["-P", r"(?0)", "p.txt"],
+            ["-P", r"(?(1)a|b)", "p.txt"],
+            ["-P", r"(?(R1)a|b)", "p.txt"],
+        ]
+        for _args in _prop_tests:
+            prop_case(_args)
+        print(f"property/pcre2-advanced parity cases: {prop_added} ({prop_failed} failed)")
 
         print(f"\nSUMMARY: {passed}/{passed + failed} differential tests PASSED ({failed} failed)")
         sys.exit(0 if failed == 0 else 1)

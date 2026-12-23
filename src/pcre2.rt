@@ -4,6 +4,9 @@
 use crate::regex::{ByteClass, Prefilter, RegexOptions};
 use crate::search::{LiteralSearcher, MultiLiteralSearcher, ascii_lower, is_word_byte};
 use crate::unicode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub static MATCH_ERROR: AtomicBool = AtomicBool::new(false);
 
 // ============================================================================
 // Feature detector: decides whether a pattern requires the PCRE2 engine
@@ -29,7 +32,7 @@ fn pattern_needs_pcre2(bytes: &[u8]) -> bool {
             if b == b'\\' && i + 1 < n {
                 let nx = bytes[i + 1];
                 if nx == b'Q' || nx == b'h' || nx == b'H' || nx == b'v' || nx == b'V'
-                    || nx == b'o' || nx == b'c' || nx == b'p' || nx == b'P'
+                    || nx == b'o' || nx == b'c'
                 {
                     return true;
                 }
@@ -54,7 +57,7 @@ fn pattern_needs_pcre2(bytes: &[u8]) -> bool {
             let nx = bytes[i + 1];
             match nx {
                 b'1'..=b'9' | b'g' | b'k' | b'K' | b'R' | b'h' | b'H' | b'v' | b'V'
-                | b'o' | b'c' | b'Z' | b'Q' | b'G' | b'C' | b'X' | b'p' | b'P' => return true,
+                | b'o' | b'c' | b'Z' | b'Q' | b'G' | b'C' | b'X' => return true,
                 _ => { i += 2; continue; }
             }
         }
@@ -67,20 +70,24 @@ fn pattern_needs_pcre2(bytes: &[u8]) -> bool {
             }
             continue;
         }
+        if b == b'(' && i + 1 < n && bytes[i + 1] == b'*' {
+            return true;
+        }
         if b == b'(' && i + 1 < n && bytes[i + 1] == b'?' {
             if i + 2 >= n {
                 return true;
             }
             let c2 = bytes[i + 2];
             match c2 {
-                b'=' | b'!' | b'>' | b'|' | b'#' | b'\'' => return true,
+                b'=' | b'!' | b'>' | b'|' | b'#' | b'\'' | b'R' | b'&' | b'(' | b'+' | b'-' => return true,
+                b'0'..=b'9' => return true,
                 b'<' => {
                     if i + 3 < n && (bytes[i + 3] == b'=' || bytes[i + 3] == b'!') {
                         return true;
                     }
                 }
                 b'P' => {
-                    if i + 3 < n && bytes[i + 3] == b'=' {
+                    if i + 3 < n && (bytes[i + 3] == b'=' || bytes[i + 3] == b'>') {
                         return true;
                     }
                 }
@@ -370,6 +377,32 @@ enum PcreAst {
     Repeat { expr: Box<PcreAst>, min: usize, max: Option<usize>, greedy: bool, possessive: bool },
     Concat(Vec<PcreAst>),
     Alt(Vec<PcreAst>),
+    Recurse { group: usize },
+    RecurseName(String),
+    Define(Box<PcreAst>),
+    Cond { test: CondTest, yes: Box<PcreAst>, no: Box<PcreAst> },
+    Verb { kind: VerbKind, name: Vec<u8> },
+}
+
+#[derive(Clone)]
+enum CondTest {
+    Group(usize),
+    GroupName(String),
+    Recursing,
+    RecursingGroup(usize),
+    RecursingName(String),
+    Assert { positive: bool, ahead: bool, expr: Box<PcreAst> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerbKind {
+    Fail,
+    Accept,
+    Commit,
+    Prune,
+    Skip,
+    Then,
+    Mark,
 }
 
 // ============================================================================
@@ -554,7 +587,13 @@ impl<'a> PcreParser<'a> {
             b'.' => { self.pos += 1; Ok(PcreAst::AnyChar { dotall: flags.dotall, unicode: flags.unicode }) }
             b'*' | b'+' | b'?' => Err(format!("quantifier does not follow a repeatable item at offset {}", self.pos)),
             b'[' => self.parse_class(flags),
-            b'(' => self.parse_group(flags),
+            b'(' => {
+                if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'*' {
+                    self.parse_verb()
+                } else {
+                    self.parse_group(flags)
+                }
+            }
             b'\\' => self.parse_escape(flags),
             _ => {
                 if b < 0x80 {
@@ -577,6 +616,30 @@ impl<'a> PcreParser<'a> {
             self.pos += 1;
             let next = match self.peek() { Some(c) => c, None => return Err("unclosed group at end of pattern".to_string()) };
             match next {
+                b'R' | b'0' => { self.pos += 1; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Recurse { group: 0 }) }
+                b'1'..=b'9' => {
+                    self.pos += 1;
+                    let mut n = (next - b'0') as usize;
+                    while let Some(d) = self.peek() {
+                        if d >= b'0' && d <= b'9' { n = n * 10 + (d - b'0') as usize; self.pos += 1; } else { break; }
+                    }
+                    self.expect_byte(b')', "missing closing parenthesis")?;
+                    Ok(PcreAst::Recurse { group: n })
+                }
+                b'&' => {
+                    self.pos += 1;
+                    let name = self.parse_group_name(b')')?;
+                    Ok(PcreAst::RecurseName(name))
+                }
+                b'+' | b'-' => {
+                    let sign = next;
+                    self.pos += 1;
+                    let n = self.parse_uint()?;
+                    self.expect_byte(b')', "missing closing parenthesis")?;
+                    let group = if sign == b'+' { self.next_cap + n - 1 } else { self.next_cap.saturating_sub(n) };
+                    Ok(PcreAst::Recurse { group })
+                }
+                b'(' => { self.pos += 1; self.parse_conditional(flags) }
                 b':' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(inner) }
                 b'>' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Atomic(Box::new(inner))) }
                 b'=' => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; Ok(PcreAst::Lookaround { positive: true, ahead: true, expr: Box::new(inner), min_bytes: 0, max_bytes: 0 }) }
@@ -622,6 +685,11 @@ impl<'a> PcreParser<'a> {
                             let name = self.parse_group_name(b')')?;
                             Ok(PcreAst::Backref { target: BackrefTarget::Name(name), resolved: 0, icase: flags.icase, unicode: flags.unicode })
                         }
+                        Some(b'>') => {
+                            self.pos += 1;
+                            let name = self.parse_group_name(b')')?;
+                            Ok(PcreAst::RecurseName(name))
+                        }
                         _ => Err(format!("invalid (?P...) construct at offset {}", self.pos)),
                     }
                 }
@@ -655,6 +723,111 @@ impl<'a> PcreParser<'a> {
             self.expect_byte(b')', "missing closing parenthesis")?;
             Ok(PcreAst::Capture { index: idx, expr: Box::new(inner) })
         }
+    }
+
+    fn parse_verb(&mut self) -> Result<PcreAst, String> {
+        self.pos += 2; // (*
+        let start = self.pos;
+        while self.pos < self.src.len() && self.src[self.pos] != b')' && self.src[self.pos] != b':' {
+            self.pos += 1;
+        }
+        let verb = self.src[start..self.pos].to_vec();
+        let mut mark: Vec<u8> = Vec::new();
+        let mut has_colon = false;
+        if self.peek() == Some(b':') {
+            has_colon = true;
+            self.pos += 1;
+            let ns = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos] != b')' { self.pos += 1; }
+            mark = self.src[ns..self.pos].to_vec();
+        }
+        self.expect_byte(b')', "missing closing parenthesis")?;
+        let kind = match verb.as_slice() {
+            b"FAIL" | b"F" => VerbKind::Fail,
+            b"ACCEPT" => VerbKind::Accept,
+            b"COMMIT" => VerbKind::Commit,
+            b"PRUNE" => VerbKind::Prune,
+            b"SKIP" => VerbKind::Skip,
+            b"THEN" => VerbKind::Then,
+            b"MARK" => VerbKind::Mark,
+            b"" => VerbKind::Mark,
+            _ => return Err("unrecognized backtracking verb".to_string()),
+        };
+        // (*MARK) and (*MARK:) are rejected; (*:name) and (*MARK:name) set a mark.
+        if kind == VerbKind::Mark && mark.is_empty() {
+            return Err("(*MARK) must have an argument".to_string());
+        }
+        let _ = has_colon;
+        Ok(PcreAst::Verb { kind, name: mark })
+    }
+
+    fn parse_conditional(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        let test = if self.peek() == Some(b'D') {
+            // DEFINE
+            let start = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos] != b')' { self.pos += 1; }
+            let word = &self.src[start..self.pos];
+            self.expect_byte(b')', "missing closing parenthesis")?;
+            if word != b"DEFINE" {
+                return Err("invalid condition in conditional group".to_string());
+            }
+            let inner = self.parse_alt(flags, true)?;
+            self.expect_byte(b')', "missing closing parenthesis")?;
+            return Ok(PcreAst::Define(Box::new(inner)));
+        } else if self.peek() == Some(b'R') {
+            self.pos += 1;
+            if self.peek() == Some(b'&') {
+                self.pos += 1;
+                let name = self.parse_group_name(b')')?;
+                CondTest::RecursingName(name)
+            } else if self.peek() == Some(b')') {
+                self.pos += 1;
+                CondTest::Recursing
+            } else {
+                let n = self.parse_uint()?;
+                self.expect_byte(b')', "missing closing parenthesis")?;
+                CondTest::RecursingGroup(n)
+            }
+        } else if self.peek() == Some(b'<') || self.peek() == Some(b'\'') {
+            let delim = if self.peek() == Some(b'<') { b'>' } else { b'\'' };
+            self.pos += 1;
+            let name = self.parse_group_name(delim)?;
+            self.expect_byte(b')', "missing closing parenthesis")?;
+            CondTest::GroupName(name)
+        } else if self.peek() == Some(b'?') {
+            self.pos += 1;
+            match self.peek() {
+                Some(b'=') => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; CondTest::Assert { positive: true, ahead: true, expr: Box::new(inner) } }
+                Some(b'!') => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; CondTest::Assert { positive: false, ahead: true, expr: Box::new(inner) } }
+                Some(b'<') => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(b'=') => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; CondTest::Assert { positive: true, ahead: false, expr: Box::new(inner) } }
+                        Some(b'!') => { self.pos += 1; let inner = self.parse_alt(flags, true)?; self.expect_byte(b')', "missing closing parenthesis")?; CondTest::Assert { positive: false, ahead: false, expr: Box::new(inner) } }
+                        _ => return Err("invalid condition in conditional group".to_string()),
+                    }
+                }
+                _ => return Err("invalid condition in conditional group".to_string()),
+            }
+        } else {
+            let n = self.parse_uint()?;
+            self.expect_byte(b')', "missing closing parenthesis")?;
+            CondTest::Group(n)
+        };
+        let yes = self.parse_concat_until_alt_or_end(flags)?;
+        let no = if self.peek() == Some(b'|') {
+            self.pos += 1;
+            self.parse_alt(flags, true)?
+        } else {
+            PcreAst::Empty
+        };
+        self.expect_byte(b')', "missing closing parenthesis")?;
+        Ok(PcreAst::Cond { test, yes: Box::new(yes), no: Box::new(no) })
+    }
+
+    fn parse_concat_until_alt_or_end(&mut self, flags: PcreFlags) -> Result<PcreAst, String> {
+        let mut f = flags;
+        self.parse_concat(&mut f, true)
     }
 
     fn parse_group_name(&mut self, delim: u8) -> Result<String, String> {
@@ -741,6 +914,8 @@ impl<'a> PcreParser<'a> {
             }
             b'g' => self.parse_g_backref(flags),
             b'k' => self.parse_k_backref(flags),
+            b'p' => self.parse_unicode_property(flags, false),
+            b'P' => self.parse_unicode_property(flags, true),
             other => if other < 0x80 { Ok(make_ascii_atom(other, flags)) } else { Ok(PcreAst::Byte(other)) },
         }
     }
@@ -784,6 +959,103 @@ impl<'a> PcreParser<'a> {
         };
         let name = self.parse_group_name(delim)?;
         Ok(PcreAst::Backref { target: BackrefTarget::Name(name), resolved: 0, icase: flags.icase, unicode: flags.unicode })
+    }
+
+    fn parse_property_name(&mut self) -> Result<(Vec<u8>, bool), String> {
+        let mut caret = false;
+        let mut name: Vec<u8> = Vec::new();
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            if self.peek() == Some(b'^') {
+                caret = true;
+                self.pos += 1;
+            }
+            while self.pos < self.src.len() && self.src[self.pos] != b'}' {
+                name.push(self.src[self.pos]);
+                self.pos += 1;
+            }
+            if self.peek() != Some(b'}') || name.is_empty() {
+                return Err("unknown property after \\P or \\p".to_string());
+            }
+            self.pos += 1;
+        } else {
+            match self.peek() {
+                Some(c) if (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') => {
+                    name.push(c);
+                    self.pos += 1;
+                }
+                _ => return Err("unknown property after \\P or \\p".to_string()),
+            }
+        }
+        Ok((name, caret))
+    }
+
+    fn lookup_property_ranges(&mut self, negated: bool) -> Result<Vec<(u32, u32)>, String> {
+        let (name, caret) = self.parse_property_name()?;
+        let neg = negated ^ caret;
+        crate::uniprops::lookup_pcre_property(&name, neg)
+            .ok_or_else(|| "unknown property after \\P or \\p".to_string())
+    }
+
+    fn caseless_property_ranges(&self, flags: PcreFlags, ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+        if !flags.icase || !flags.unicode {
+            return ranges;
+        }
+        // PCRE2 caseless matching maps \p{Lu}/\p{Ll}/\p{Lt} to cased letters (\p{LC}).
+        // Other properties are not case-folded.
+        let lu = crate::uniprops::lookup_pcre_property(b"Lu", false);
+        let ll = crate::uniprops::lookup_pcre_property(b"Ll", false);
+        let lt = crate::uniprops::lookup_pcre_property(b"Lt", false);
+        let lc = crate::uniprops::lookup_pcre_property(b"LC", false);
+        if let (Some(lu), Some(ll), Some(lt), Some(lc)) = (lu, ll, lt, lc) {
+            if ranges == lu || ranges == ll || ranges == lt {
+                return lc;
+            }
+        }
+        ranges
+    }
+
+    fn parse_unicode_property(&mut self, flags: PcreFlags, negated: bool) -> Result<PcreAst, String> {
+        let ranges = self.lookup_property_ranges(negated)?;
+        let ranges = self.caseless_property_ranges(flags, ranges);
+        let mut cls = CharClass::new(false, flags.unicode, false);
+        let mut i = 0usize;
+        while i < ranges.len() {
+            let (lo, hi) = ranges[i];
+            if !flags.unicode {
+                let b_lo = if lo > 255 { 256 } else { lo };
+                let b_hi = if hi > 255 { 255 } else { hi };
+                if b_lo <= 255 && b_lo <= b_hi {
+                    cls.add_range(b_lo, b_hi);
+                }
+            } else {
+                cls.add_range(lo, hi);
+            }
+            i += 1;
+        }
+        Ok(PcreAst::Class(cls))
+    }
+
+    fn add_class_property(&mut self, cls: &mut CharClass, negated: bool) -> Result<(), String> {
+        let ranges = self.lookup_property_ranges(negated)?;
+        // Property items inside a class follow the same caseless rule as standalone \p.
+        let flags = PcreFlags { icase: cls.icase, multiline: false, dotall: false, extended: false, ungreedy: false, unicode: cls.unicode };
+        let ranges = self.caseless_property_ranges(flags, ranges);
+        let mut i = 0usize;
+        while i < ranges.len() {
+            let (lo, hi) = ranges[i];
+            if !cls.unicode {
+                let b_lo = if lo > 255 { 256 } else { lo };
+                let b_hi = if hi > 255 { 255 } else { hi };
+                if b_lo <= 255 && b_lo <= b_hi {
+                    cls.add_range(b_lo, b_hi);
+                }
+            } else {
+                cls.add_range(lo, hi);
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     fn parse_uint(&mut self) -> Result<usize, String> {
@@ -870,6 +1142,8 @@ impl<'a> PcreParser<'a> {
                         prev_cp = None;
                     }
                     b'E' => { prev_cp = None; }
+                    b'p' => { self.add_class_property(&mut cls, false)?; prev_cp = None; }
+                    b'P' => { self.add_class_property(&mut cls, true)?; prev_cp = None; }
                     _ => { let cp = self.decode_class_escape(nx)?; cls.add_cp(cp); prev_cp = Some(cp); }
                 }
                 continue;
@@ -883,6 +1157,9 @@ impl<'a> PcreParser<'a> {
         if self.peek() == Some(b'\\') {
             self.pos += 1;
             let nx = match self.peek() { Some(c) => { self.pos += 1; c } None => return Err("unterminated character class".to_string()) };
+            if nx == b'p' || nx == b'P' {
+                return Err("unknown property after \\P or \\p".to_string());
+            }
             self.decode_class_escape(nx)
         } else { Ok(self.read_raw_cp()) }
     }
@@ -991,6 +1268,48 @@ fn resolve_and_validate(
                 }
             }
         },
+        PcreAst::Recurse { group } => {
+            if *group >= num_caps { return Err("reference to non-existent subpattern".to_string()); }
+        }
+        PcreAst::RecurseName(name) => {
+            let mut found = None;
+            for (cn, idx) in cap_names { if cn == name { found = Some(*idx); break; } }
+            match found {
+                Some(idx) => { *ast = PcreAst::Recurse { group: idx }; }
+                None => return Err(format!("reference to non-existent named subpattern '{}'", name)),
+            }
+        }
+        PcreAst::Define(expr) => { resolve_and_validate(expr, num_caps, cap_names)?; }
+        PcreAst::Cond { test, yes, no } => {
+            match test {
+                CondTest::Group(n) => {
+                    if *n == 0 || *n >= num_caps { return Err("reference to non-existent subpattern".to_string()); }
+                }
+                CondTest::GroupName(name) => {
+                    let mut found = None;
+                    for (cn, idx) in cap_names { if cn == name { found = Some(*idx); break; } }
+                    match found {
+                        Some(idx) => { *test = CondTest::Group(idx); }
+                        None => return Err(format!("reference to non-existent named subpattern '{}'", name)),
+                    }
+                }
+                CondTest::RecursingName(name) => {
+                    let mut found = None;
+                    for (cn, idx) in cap_names { if cn == name { found = Some(*idx); break; } }
+                    match found {
+                        Some(idx) => { *test = CondTest::RecursingGroup(idx); }
+                        None => return Err(format!("reference to non-existent named subpattern '{}'", name)),
+                    }
+                }
+                CondTest::RecursingGroup(n) => {
+                    if *n >= num_caps { return Err("reference to non-existent subpattern".to_string()); }
+                }
+                CondTest::Assert { expr, .. } => { resolve_and_validate(expr, num_caps, cap_names)?; }
+                CondTest::Recursing => {}
+            }
+            resolve_and_validate(yes, num_caps, cap_names)?;
+            resolve_and_validate(no, num_caps, cap_names)?;
+        }
         PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) | PcreAst::Repeat { expr, .. } => {
             resolve_and_validate(expr, num_caps, cap_names)?;
         }
@@ -1035,7 +1354,13 @@ fn compute_byte_len_bounds(ast: &PcreAst) -> Option<(usize, usize)> {
             PerlKind::LineBreak => Some((1, if *unicode { 3 } else { 2 })),
             _ => Some((1, if *unicode { 4 } else { 1 })),
         },
-        PcreAst::Backref { .. } => None,
+        PcreAst::Backref { .. } | PcreAst::Recurse { .. } | PcreAst::RecurseName(_) => None,
+        PcreAst::Define(_) | PcreAst::Verb { .. } => Some((0, 0)),
+        PcreAst::Cond { yes, no, .. } => {
+            let (a, b) = compute_byte_len_bounds(yes)?;
+            let (c, d) = compute_byte_len_bounds(no)?;
+            Some((if a < c { a } else { c }, if b > d { b } else { d }))
+        }
         PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) => compute_byte_len_bounds(expr),
         PcreAst::Repeat { expr, min, max, .. } => {
             let max_rep = (*max)?;
@@ -1056,6 +1381,26 @@ fn compute_byte_len_bounds(ast: &PcreAst) -> Option<(usize, usize)> {
     }
 }
 
+fn collect_groups(ast: &PcreAst, out: &mut Vec<(usize, PcreAst)>) {
+    match ast {
+        PcreAst::Capture { index, expr } => {
+            out.push((*index, (**expr).clone()));
+            collect_groups(expr, out);
+        }
+        PcreAst::Atomic(expr) | PcreAst::Repeat { expr, .. } | PcreAst::Define(expr) => collect_groups(expr, out),
+        PcreAst::Lookaround { expr, .. } => collect_groups(expr, out),
+        PcreAst::Cond { test, yes, no } => {
+            if let CondTest::Assert { expr, .. } = test { collect_groups(expr, out); }
+            collect_groups(yes, out);
+            collect_groups(no, out);
+        }
+        PcreAst::Concat(items) | PcreAst::Alt(items) => {
+            for item in items { collect_groups(item, out); }
+        }
+        _ => {}
+    }
+}
+
 #[inline]
 fn utf8_len_cp(cp: u32) -> usize {
     if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
@@ -1065,7 +1410,21 @@ fn utf8_len_cp(cp: u32) -> usize {
 // Prefilter Extraction (Required Literal & Multi-Literal Teddy)
 // ============================================================================
 
+fn ast_has_control(ast: &PcreAst) -> bool {
+    match ast {
+        PcreAst::Verb { .. } | PcreAst::Recurse { .. } | PcreAst::RecurseName(_) | PcreAst::Cond { .. } | PcreAst::Define(_) => true,
+        PcreAst::Capture { expr, .. } | PcreAst::Atomic(expr) | PcreAst::Repeat { expr, .. } | PcreAst::Lookaround { expr, .. } => ast_has_control(expr),
+        PcreAst::Concat(items) | PcreAst::Alt(items) => {
+            let mut i = 0usize;
+            while i < items.len() { if ast_has_control(&items[i]) { return true; } i += 1; }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn extract_prefilter(ast: &PcreAst, unicode: bool) -> Prefilter {
+    if ast_has_control(ast) { return Prefilter::None; }
     if let Some((bytes, icase)) = extract_best_literal(ast, unicode) {
         if !bytes.is_empty() {
             return Prefilter::InnerLiteral(LiteralSearcher::new(&bytes, icase));
@@ -1276,6 +1635,7 @@ enum StartFilter {
 }
 
 fn extract_start_filter(ast: &PcreAst, multiline: bool) -> StartFilter {
+    if ast_has_control(ast) { return StartFilter::None; }
     if !multiline && ast_is_start_anchored(ast) { return StartFilter::AnchoredStart; }
     if let Some(uni) = ast_starts_with_word_begin(ast) { return StartFilter::WordBegin { unicode: uni }; }
     if let Some(bc) = ast_first_ascii_class(ast) {
@@ -1384,6 +1744,11 @@ enum PcreInst {
     LookbehindLit { off: usize, len: usize, icase: bool, positive: bool },
     Lookahead { sub_pc: usize, positive: bool },
     Lookbehind { sub_pc: usize, positive: bool, min_bytes: usize, max_bytes: usize },
+    Call { group: usize },
+    CondGroup { group: usize, no_pc: usize },
+    CondRecurse { group: Option<usize>, no_pc: usize },
+    CondAssert { positive: bool, ahead: bool, sub_pc: usize, no_pc: usize, min_bytes: usize, max_bytes: usize },
+    Verb { kind: VerbKind, off: usize, len: usize },
 }
 
 struct Compiler {
@@ -1502,6 +1867,40 @@ impl Compiler {
                     i += 1;
                 }
             }
+            PcreAst::Recurse { group } => { self.emit(PcreInst::Call { group: *group }); }
+            PcreAst::RecurseName(_) => {}
+            PcreAst::Define(_) => {}
+            PcreAst::Verb { kind, name } => {
+                let (off, len) = if name.is_empty() { (0usize, 0usize) } else { self.add_lit(name) };
+                self.emit(PcreInst::Verb { kind: *kind, off, len });
+            }
+            PcreAst::Cond { test, yes, no } => {
+                let patch = match test {
+                    CondTest::Group(n) => self.emit(PcreInst::CondGroup { group: *n, no_pc: 0 }),
+                    CondTest::Recursing => self.emit(PcreInst::CondRecurse { group: None, no_pc: 0 }),
+                    CondTest::RecursingGroup(n) => self.emit(PcreInst::CondRecurse { group: Some(*n), no_pc: 0 }),
+                    CondTest::Assert { positive, ahead, expr } => {
+                        let pc = self.emit(PcreInst::CondAssert { positive: *positive, ahead: *ahead, sub_pc: 0, no_pc: 0, min_bytes: 0, max_bytes: 65535 });
+                        self.sub_progs.push((pc, (**expr).clone()));
+                        pc
+                    }
+                    _ => self.emit(PcreInst::CondGroup { group: 0, no_pc: 0 }),
+                };
+                self.compile_ast(yes);
+                let jmp = self.emit(PcreInst::Jump(0));
+                let no_pc = self.insts.len();
+                match self.insts[patch] {
+                    PcreInst::CondGroup { group, .. } => { self.insts[patch] = PcreInst::CondGroup { group, no_pc }; }
+                    PcreInst::CondRecurse { group, .. } => { self.insts[patch] = PcreInst::CondRecurse { group, no_pc }; }
+                    PcreInst::CondAssert { positive, ahead, min_bytes, max_bytes, .. } => {
+                        self.insts[patch] = PcreInst::CondAssert { positive, ahead, sub_pc: 0, no_pc, min_bytes, max_bytes };
+                    }
+                    _ => {}
+                }
+                self.compile_ast(no);
+                let end_pc = self.insts.len();
+                self.insts[jmp] = PcreInst::Jump(end_pc);
+            }
             PcreAst::Alt(branches) => {
                 if branches.is_empty() { return; }
                 if branches.len() == 1 { self.compile_ast(&branches[0]); return; }
@@ -1615,7 +2014,7 @@ impl Compiler {
         if possessive { self.emit(PcreInst::CommitAtomic); }
     }
 
-    fn finish(mut self, root: &PcreAst) -> (Vec<PcreInst>, Vec<u8>, Vec<ByteClass>, Vec<CharClass>, usize) {
+    fn finish(mut self, root: &PcreAst, num_caps: usize) -> (Vec<PcreInst>, Vec<u8>, Vec<ByteClass>, Vec<CharClass>, usize, Vec<usize>) {
         self.compile_ast(root);
         self.emit(PcreInst::Match);
         let mut idx = 0usize;
@@ -1629,12 +2028,36 @@ impl Compiler {
                 PcreInst::Lookbehind { positive, min_bytes, max_bytes, .. } => {
                     self.insts[patch_pc] = PcreInst::Lookbehind { sub_pc: sub_start, positive, min_bytes, max_bytes };
                 }
+                PcreInst::CondAssert { positive, ahead, no_pc, min_bytes, max_bytes, .. } => {
+                    self.insts[patch_pc] = PcreInst::CondAssert { positive, ahead, sub_pc: sub_start, no_pc, min_bytes, max_bytes };
+                }
                 _ => {}
             }
             idx += 1;
         }
+        let mut group_pc = vec![0usize; num_caps];
+        // Group 0 is the whole pattern.
+        let g0 = self.insts.len();
+        self.compile_ast(root);
+        self.emit(PcreInst::SubEnd);
+        group_pc[0] = g0;
+        let mut groups: Vec<(usize, PcreAst)> = Vec::new();
+        collect_groups(root, &mut groups);
+        let mut gi = 0usize;
+        while gi < groups.len() {
+            let (g, ast) = groups[gi].clone();
+            if g < group_pc.len() {
+                let start = self.insts.len();
+                self.emit(PcreInst::SaveCap { slot: g * 2 });
+                self.compile_ast(&ast);
+                self.emit(PcreInst::SaveCap { slot: g * 2 + 1 });
+                self.emit(PcreInst::SubEnd);
+                group_pc[g] = start;
+            }
+            gi += 1;
+        }
         self.auto_possessify();
-        (self.insts, self.lit_pool, self.ascii_classes, self.full_classes, self.num_guards)
+        (self.insts, self.lit_pool, self.ascii_classes, self.full_classes, self.num_guards, group_pc)
     }
 
     /// Standard textbook auto-possessification pass (same principle as PCRE2):
@@ -1793,9 +2216,14 @@ fn try_extract_exact_lit(ast: &PcreAst) -> Option<(Vec<u8>, bool)> {
 // Backtracking VM & Scratch State (Zero-Allocation Per Line)
 // ============================================================================
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum BtFrame {
     Branch { pc: usize, pos: usize, undo_len: usize },
+    SubBack { ret_pc: usize, call: CallFrame, sub_bt: Vec<BtFrame>, sub_alts: Vec<usize>, pos: usize, undo_len: usize },
+    PruneCut,
+    SkipCut { pos: usize },
+    ThenCut,
+    CommitCut,
     StepBack { pc: usize, cur_pos: usize, min_pos: usize, unicode: bool, undo_len: usize },
     StepFwdAscii { pc: usize, class_idx: usize, cur_pos: usize, rem: usize, undo_len: usize },
     StepFwdUniWord { pc: usize, cur_pos: usize, rem: usize, undo_len: usize },
@@ -1804,11 +2232,22 @@ enum BtFrame {
     StepFwdAny { pc: usize, dotall: bool, unicode: bool, cur_pos: usize, rem: usize, undo_len: usize },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum UndoEntry {
     Cap { slot: usize, prev: isize },
     MatchStart { prev: usize },
     Guard { slot: usize, prev: isize },
+    Mark { prev: Vec<u8> },
+}
+
+#[derive(Clone)]
+struct CallFrame {
+    ret_pc: usize,
+    undo_len: usize,
+    bt_len: usize,
+    group: usize,
+    call_pos: usize,
+    alt_len: usize,
 }
 
 pub struct Pcre2Scratch {
@@ -1817,11 +2256,23 @@ pub struct Pcre2Scratch {
     bt: Vec<BtFrame>,
     undo: Vec<UndoEntry>,
     atomic_marks: Vec<usize>,
+    calls: Vec<CallFrame>,
+    committed: bool,
+    skip_to: Option<usize>,
+    prune: bool,
+    prune_bt: usize,
+    alt_floors: Vec<usize>,
+    mark: Vec<u8>,
+    pub match_error: bool,
 }
 
 impl Pcre2Scratch {
     pub fn new() -> Self {
-        Pcre2Scratch { caps: Vec::new(), guards: Vec::new(), bt: Vec::new(), undo: Vec::new(), atomic_marks: Vec::new() }
+        Pcre2Scratch {
+            caps: Vec::new(), guards: Vec::new(), bt: Vec::new(), undo: Vec::new(), atomic_marks: Vec::new(),
+            calls: Vec::new(), committed: false, skip_to: None, prune: false, prune_bt: 0,
+            alt_floors: Vec::new(), mark: Vec::new(), match_error: false,
+        }
     }
 
     fn prepare(&mut self, num_caps: usize, num_guards: usize) {
@@ -1833,6 +2284,13 @@ impl Pcre2Scratch {
         self.bt.clear();
         self.undo.clear();
         self.atomic_marks.clear();
+        self.calls.clear();
+        self.committed = false;
+        self.skip_to = None;
+        self.prune = false;
+        self.prune_bt = 0;
+        self.alt_floors.clear();
+        self.mark.clear();
     }
 
     #[inline]
@@ -1842,6 +2300,7 @@ impl Pcre2Scratch {
                 UndoEntry::Cap { slot, prev } => self.caps[slot] = prev,
                 UndoEntry::MatchStart { prev } => *match_start = prev,
                 UndoEntry::Guard { slot, prev } => self.guards[slot] = prev,
+                UndoEntry::Mark { prev } => self.mark = prev,
             }
         }
     }
@@ -1853,6 +2312,7 @@ pub struct Pcre2Program {
     lit_pool: Vec<u8>,
     ascii_classes: Vec<ByteClass>,
     full_classes: Vec<CharClass>,
+    group_pc: Vec<usize>,
     pub num_caps: usize,
     pub cap_names: Vec<(String, usize)>,
     num_guards: usize,
@@ -1900,9 +2360,9 @@ impl Pcre2Program {
         let prefilter = extract_prefilter(&root, opts.unicode);
         let start_filter = extract_start_filter(&root, opts.multiline);
         let compiler = Compiler::new();
-        let (insts, lit_pool, ascii_classes, full_classes, num_guards) = compiler.finish(&root);
+        let (insts, lit_pool, ascii_classes, full_classes, num_guards, group_pc) = compiler.finish(&root, next_cap);
         Ok(Pcre2Program {
-            insts, lit_pool, ascii_classes, full_classes,
+            insts, lit_pool, ascii_classes, full_classes, group_pc,
             num_caps: next_cap, cap_names: all_cap_names, num_guards,
             unicode: opts.unicode, start_filter, prefilter,
         })
@@ -1927,7 +2387,8 @@ impl Pcre2Program {
                 None => break,
                 Some((ms, me)) => {
                     out.push((ms, me));
-                    pos = if me > ms { me } else { next_char_pos(line, me, self.unicode) };
+                    // ripgrep/PCRE2 advances one byte after an empty match, even in Unicode mode.
+                    pos = if me > ms { me } else { me + 1 };
                 }
             }
         }
@@ -1963,6 +2424,7 @@ impl Pcre2Program {
                         if is_word_byte(text[pos]) {
                             if pos == 0 || !is_word_byte(text[pos - 1]) {
                                 if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                                if sc.match_error || sc.committed { return None; }
                             }
                             pos += 1;
                             while pos < len && is_word_byte(text[pos]) { pos += 1; }
@@ -1973,6 +2435,7 @@ impl Pcre2Program {
                     while pos < len {
                         if unicode::is_word_start_half_unicode(text, pos) {
                             if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                            if sc.match_error || sc.committed { return None; }
                         }
                         pos = next_char_pos(text, pos, true);
                     }
@@ -1984,6 +2447,7 @@ impl Pcre2Program {
                 while pos < len {
                     if bc.contains(text[pos]) {
                         if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
+                        if sc.match_error || sc.committed { return None; }
                     }
                     pos += 1;
                 }
@@ -1993,8 +2457,10 @@ impl Pcre2Program {
                 let mut pos = start_at;
                 while pos <= len {
                     if let Some(m) = self.exec_at(text, 0, pos, None, sc) { return Some(m); }
-                    if pos == len { break; }
-                    pos = next_char_pos(text, pos, self.unicode);
+                    match Self::after_fail(sc, pos, self.unicode, text) {
+                        Some(np) => pos = np,
+                        None => break,
+                    }
                 }
                 None
             }
@@ -2003,7 +2469,18 @@ impl Pcre2Program {
 
     fn exec_at(&self, text: &[u8], start_pc: usize, start_pos: usize, exact_end: Option<usize>, sc: &mut Pcre2Scratch) -> Option<(usize, usize)> {
         sc.prepare(self.num_caps, self.num_guards);
-        self.exec_vm(text, start_pc, start_pos, exact_end, sc)
+        let r = self.exec_vm(text, start_pc, start_pos, exact_end, sc);
+        if sc.match_error { MATCH_ERROR.store(true, Ordering::Relaxed); }
+        r
+    }
+
+    fn after_fail(sc: &Pcre2Scratch, pos: usize, unicode: bool, text: &[u8]) -> Option<usize> {
+        if sc.match_error || sc.committed { return None; }
+        if let Some(s) = sc.skip_to {
+            if s > pos { return Some(s); }
+        }
+        if pos >= text.len() { return None; }
+        Some(next_char_pos(text, pos, unicode))
     }
 
     fn exec_sub(&self, text: &[u8], sub_pc: usize, start_pos: usize, exact_end: Option<usize>, outer_caps: &[isize]) -> Option<Vec<isize>> {
@@ -2024,14 +2501,100 @@ impl Pcre2Program {
         const MAX_STEPS: usize = 4_000_000;
         loop {
             steps += 1;
-            if steps > MAX_STEPS { return None; }
+            if steps > MAX_STEPS { sc.match_error = true; return None; }
             let failed = match self.insts[pc] {
                 PcreInst::Match => return Some((match_start, pos)),
                 PcreInst::SubEnd => {
-                    if let Some(target) = exact_end {
+                    if let Some(frame) = sc.calls.pop() {
+                        let mut sub_bt = Vec::new();
+                        while sc.bt.len() > frame.bt_len {
+                            sub_bt.push(sc.bt.pop().unwrap());
+                        }
+                        sub_bt.reverse();
+                        let sub_alts = sc.alt_floors.clone();
+                        sc.alt_floors.truncate(frame.alt_len);
+                        let ret_pc = frame.ret_pc;
+                        sc.bt.push(BtFrame::SubBack { ret_pc, call: frame, sub_bt, sub_alts, pos, undo_len: sc.undo.len() });
+                        pc = ret_pc;
+                        false
+                    } else if let Some(target) = exact_end {
                         if pos == target { return Some((match_start, pos)); }
                         true
                     } else { return Some((match_start, pos)); }
+                }
+                PcreInst::Call { group } => {
+                    if group >= self.group_pc.len() || (group != 0 && self.group_pc[group] == 0) { true }
+                    else if sc.calls.len() >= 4000 { sc.match_error = true; return None; }
+                    else {
+                        sc.calls.push(CallFrame { ret_pc: pc + 1, undo_len: sc.undo.len(), bt_len: sc.bt.len(), group, call_pos: pos, alt_len: sc.alt_floors.len() });
+                        pc = self.group_pc[group];
+                        false
+                    }
+                }
+                PcreInst::CondGroup { group, no_pc } => {
+                    let set = group * 2 + 1 < sc.caps.len() && sc.caps[group * 2] >= 0 && sc.caps[group * 2 + 1] >= 0;
+                    if set { pc += 1; } else { pc = no_pc; }
+                    false
+                }
+                PcreInst::CondRecurse { group, no_pc } => {
+                    let mut hit = false;
+                    let mut ci = 0usize;
+                    while ci < sc.calls.len() {
+                        if group.is_none() || sc.calls[ci].group == group.unwrap() { hit = true; break; }
+                        ci += 1;
+                    }
+                    if hit { pc += 1; } else { pc = no_pc; }
+                    false
+                }
+                PcreInst::CondAssert { positive, ahead, sub_pc, no_pc, min_bytes, max_bytes } => {
+                    let mut ok = false;
+                    if ahead {
+                        if self.exec_sub(text, sub_pc, pos, None, &sc.caps).is_some() { ok = true; }
+                    } else if pos >= min_bytes {
+                        let lo_start = pos.saturating_sub(max_bytes);
+                        let hi_start = pos - min_bytes;
+                        let mut cand = hi_start;
+                        loop {
+                            if self.exec_sub(text, sub_pc, cand, Some(pos), &sc.caps).is_some() { ok = true; break; }
+                            if cand == lo_start { break; }
+                            cand -= 1;
+                        }
+                    }
+                    if ok == positive { pc += 1; } else { pc = no_pc; }
+                    false
+                }
+                PcreInst::Verb { kind, off, len: nlen } => {
+                    let named = nlen > 0;
+                    let name_ok = if !named { true } else { &self.lit_pool[off..off + nlen] == sc.mark.as_slice() };
+                    if named && matches!(kind, VerbKind::Mark | VerbKind::Commit | VerbKind::Accept | VerbKind::Fail) {
+                        sc.undo.push(UndoEntry::Mark { prev: sc.mark.clone() });
+                        sc.mark = self.lit_pool[off..off + nlen].to_vec();
+                    } else if kind == VerbKind::Mark {
+                        sc.undo.push(UndoEntry::Mark { prev: sc.mark.clone() });
+                        sc.mark = self.lit_pool[off..off + nlen].to_vec();
+                    }
+                    match kind {
+                        VerbKind::Fail => true,
+                        VerbKind::Accept => return Some((match_start, pos)),
+                        VerbKind::Commit => {
+                            // Named COMMIT still commits; the name only sets the mark.
+                            sc.bt.push(BtFrame::CommitCut);
+                            pc += 1; false
+                        }
+                        VerbKind::Prune => {
+                            if name_ok { sc.bt.push(BtFrame::PruneCut); }
+                            pc += 1; false
+                        }
+                        VerbKind::Skip => {
+                            if name_ok { sc.bt.push(BtFrame::SkipCut { pos }); }
+                            pc += 1; false
+                        }
+                        VerbKind::Then => {
+                            if name_ok { sc.bt.push(BtFrame::ThenCut); }
+                            pc += 1; false
+                        }
+                        VerbKind::Mark => { pc += 1; false }
+                    }
                 }
                 PcreInst::Lit { off, len: llen, icase } => {
                     if pos + llen <= len {
@@ -2101,7 +2664,11 @@ impl Pcre2Program {
                     }
                 }
                 PcreInst::Jump(target) => { pc = target; false }
-                PcreInst::Split { first, second } => { sc.bt.push(BtFrame::Branch { pc: second, pos, undo_len: sc.undo.len() }); pc = first; false }
+                PcreInst::Split { first, second } => {
+                    sc.bt.push(BtFrame::Branch { pc: second, pos, undo_len: sc.undo.len() });
+                    sc.alt_floors.push(sc.bt.len());
+                    pc = first; false
+                }
                 PcreInst::MarkAtomic => { sc.atomic_marks.push(sc.bt.len()); pc += 1; false }
                 PcreInst::CommitAtomic => { if let Some(mark) = sc.atomic_marks.pop() { sc.bt.truncate(mark); } pc += 1; false }
                 PcreInst::GuardEnter { slot } => { sc.undo.push(UndoEntry::Guard { slot, prev: sc.guards[slot] }); sc.guards[slot] = pos as isize; pc += 1; false }
@@ -2294,12 +2861,68 @@ impl Pcre2Program {
                     }
                 }
             };
-            if failed {
+            let mut failed_now = failed;
+            while failed_now {
                 let mut resumed = false;
-                while let Some(frame) = sc.bt.pop() {
+                let bt_floor = if let Some(fr) = sc.calls.last() { fr.bt_len } else { 0 };
+                while sc.bt.len() > bt_floor {
+                    let frame = sc.bt.pop().unwrap();
                     match frame {
+                        BtFrame::SubBack { ret_pc: _, call, sub_bt, sub_alts, pos: spos, undo_len } => {
+                            sc.rollback(undo_len, &mut match_start);
+                            let floor = call.bt_len;
+                            let caller_alt = call.alt_len;
+                            sc.calls.push(call);
+                            let mut i = 0usize;
+                            while i < sub_bt.len() { sc.bt.push(sub_bt[i].clone()); i += 1; }
+                            sc.alt_floors = sub_alts;
+                            pos = spos;
+                            // Backtrack inside the subroutine rather than resuming the caller.
+                            if sc.bt.len() > floor {
+                                continue;
+                            }
+                            // No subroutine alternatives left: fail the call itself.
+                            if let Some(fr) = sc.calls.pop() {
+                                sc.rollback(fr.undo_len, &mut match_start);
+                                sc.bt.truncate(fr.bt_len);
+                                sc.alt_floors.truncate(fr.alt_len);
+                                pos = fr.call_pos;
+                            } else {
+                                sc.alt_floors.truncate(caller_alt);
+                            }
+                            resumed = false;
+                            break;
+                        }
+                        BtFrame::PruneCut => {
+                            sc.bt.truncate(bt_floor);
+                            resumed = false;
+                            break;
+                        }
+                        BtFrame::SkipCut { pos: spos } => {
+                            sc.skip_to = Some(spos);
+                            sc.bt.truncate(bt_floor);
+                            resumed = false;
+                            break;
+                        }
+                        BtFrame::CommitCut => {
+                            sc.committed = true;
+                            sc.bt.truncate(bt_floor);
+                            resumed = false;
+                            break;
+                        }
+                        BtFrame::ThenCut => {
+                            let mut floor = bt_floor;
+                            if let Some(f) = sc.alt_floors.last() {
+                                if *f > floor { floor = *f; }
+                            }
+                            if sc.bt.len() > floor { sc.bt.truncate(floor); }
+                            continue;
+                        }
                         BtFrame::Branch { pc: bpc, pos: bpos, undo_len } => {
-                            sc.rollback(undo_len, &mut match_start); pc = bpc; pos = bpos; resumed = true; break;
+                            sc.rollback(undo_len, &mut match_start);
+                            if !sc.alt_floors.is_empty() { sc.alt_floors.pop(); }
+                            sc.alt_floors.push(sc.bt.len());
+                            pc = bpc; pos = bpos; resumed = true; break;
                         }
                         BtFrame::StepBack { pc: bpc, cur_pos, min_pos, unicode, undo_len } => {
                             sc.rollback(undo_len, &mut match_start);
@@ -2351,7 +2974,16 @@ impl Pcre2Program {
                         }
                     }
                 }
-                if !resumed { return None; }
+                if resumed {
+                    failed_now = false;
+                } else if let Some(frame) = sc.calls.pop() {
+                    sc.rollback(frame.undo_len, &mut match_start);
+                    sc.bt.truncate(frame.bt_len);
+                    pos = frame.call_pos;
+                    failed_now = true;
+                } else {
+                    return None;
+                }
             }
         }
     }

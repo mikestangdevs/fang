@@ -4,6 +4,23 @@ All notable changes to fang are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Unicode property escapes (`\p{...}`, `\P{...}`, `\pL`, `\PL`):** Default regex engine and PCRE2 engine now accept the property names and match sets of `ripgrep 16.0.0`, including general categories, scripts, script extensions, binary properties, and `Age`. `--no-unicode` still rejects `\p{...}` the way rg does.
+- **PCRE2 recursive subpatterns, conditional groups, and backtracking verbs:** `(?R)`, `(?0)`, `(?1)`, `(?&name)`, `(?P>name)`, relative `(?+1)`/`(?-1)`, `(?(DEFINE)...)`, `(?(condition)yes|no)`, and `(*ACCEPT)`, `(*FAIL)`, `(*COMMIT)`, `(*PRUNE)`, `(*SKIP)`, `(*THEN)`, `(*MARK:...)`.
+- Differential cases covering these features against `ripgrep 16.0.0`.
+
+### Fixed
+
+- **xz streams that omit Compressed Size:** `xz` can write block headers without a compressed size. fang now finds the LZMA2 end marker and searches those files. A truncated stream still prints matches from the bytes that decode cleanly, then exits 2, matching `rg -z`.
+
+### Verification
+
+- **8,766/8,766** differential tests passing against `ripgrep 16.0.0` (8,685 existing cases plus 81 property and PCRE2 cases).
+- **19/19** `#![total]` kernel proofs in `kernel/` (`rattle-run --proved -O3 ./kernel` exits 0).
+
 ## [0.2.2] - 2026-12-20
 
 Stdin-detection fix and benchmark release.
@@ -74,8 +91,6 @@ Major ripgrep parity and performance release. Closes all 7 user-facing parity ga
 ### Known limitations
 
 - Linux x86-64 with AVX2 only. No macOS, ARM or other builds yet.
-- Unicode property escapes (`\p{...}`) are not yet implemented.
-- PCRE2 recursive subpatterns (`(?R)`), conditional groups, and backtracking verbs are not yet implemented.
 - Single-file 50 MB `.zst`, `.xz`, and `.br` decompression in pure Rattle trails `rg -z` where `rg` shells out to external C/asm tools (while fang wins `.bz2`, multi-file `.gz` directories, mixed archive directories, and 50 MB `.gz`).
 
 ## [0.1.0] - 2026-12-19

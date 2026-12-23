@@ -11,6 +11,7 @@ mod binary;
 mod encoding;
 mod zip;
 mod unicode;
+mod uniprops;
 mod pcre2;
 
 use std::env;
@@ -1041,6 +1042,9 @@ fn main() -> ExitCode {
         };
         let compiled = if fixed_strings || regex_engine == 0 {
             Matcher::compile(&patterns, &opts)
+        } else if regex_engine == 1 {
+            // -P / --engine=pcre2 uses the PCRE2 engine for every pattern, matching rg -P.
+            Matcher::compile_pcre2(&patterns, &opts)
         } else {
             if !pcre2::needs_pcre2_engine(&patterns) {
                 match Matcher::compile(&patterns, &opts) {
@@ -1142,7 +1146,9 @@ fn main() -> ExitCode {
         types,
     };
 
+    crate::pcre2::MATCH_ERROR.store(false, std::sync::atomic::Ordering::Relaxed);
     let (found, had_err) = run_search(&paths, &cfg, implicit_cwd);
+    let had_err = had_err || crate::pcre2::MATCH_ERROR.load(std::sync::atomic::Ordering::Relaxed);
     if had_err {
         ExitCode::from(2)
     } else if found {
