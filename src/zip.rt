@@ -2781,13 +2781,21 @@ fn lzma_len(rc: &mut RangeDec, choice: &mut [u16; 2], low: &mut [u16], mid: &mut
 /// `dict_start` is the start of the dictionary window for distance checks.
 /// Returns Ok(true) if end marker seen, Ok(false) if limit reached, Err on corruption.
 fn lzma_decode_loop(st: &mut LzmaState, rc: &mut RangeDec, out: &mut Vec<u8>, limit: usize, dict_start: usize, allow_end_marker: bool) -> Result<bool, ()> {
+    lzma_decode_loop_ex(st, rc, out, limit, dict_start, allow_end_marker, false)
+}
+
+fn lzma_decode_loop_ex(st: &mut LzmaState, rc: &mut RangeDec, out: &mut Vec<u8>, limit: usize, dict_start: usize, allow_end_marker: bool, stop_on_bad: bool) -> Result<bool, ()> {
     if limit != usize::MAX && out.capacity() < limit && limit >= out.len() {
         out.reserve(limit - out.len());
     }
     loop {
+        if stop_on_bad && rc.bad {
+            return Ok(false);
+        }
         if out.len() >= limit {
             return Ok(false);
         }
+        let before = out.len();
         let pos = out.len();
         let pos_state = pos & ((1 << st.pb) - 1);
         if rc.bit(&mut st.is_match, (st.state << st.pb) + pos_state) == 0 {
@@ -2823,6 +2831,10 @@ fn lzma_decode_loop(st: &mut LzmaState, rc: &mut RangeDec, out: &mut Vec<u8>, li
                 out.push((sym - 0x100) as u8);
             }
             st.state = if st.state < 4 { 0 } else if st.state < 10 { st.state - 3 } else { st.state - 6 };
+            if stop_on_bad && rc.bad {
+                out.truncate(before);
+                return Ok(false);
+            }
             continue;
         }
         let mut len;
@@ -2863,6 +2875,10 @@ fn lzma_decode_loop(st: &mut LzmaState, rc: &mut RangeDec, out: &mut Vec<u8>, li
                     }
                     let b = out[pos - st.rep[0] - 1];
                     out.push(b);
+                    if stop_on_bad && rc.bad {
+                        out.truncate(before);
+                        return Ok(false);
+                    }
                     continue;
                 }
             } else {
@@ -2892,6 +2908,10 @@ fn lzma_decode_loop(st: &mut LzmaState, rc: &mut RangeDec, out: &mut Vec<u8>, li
         }
         let d = st.rep[0] + 1;
         lz_copy_match(out, d, len);
+        if stop_on_bad && rc.bad {
+            out.truncate(before);
+            return Ok(false);
+        }
         if rc.bad && out.len() > limit {
             return Err(());
         }
@@ -3074,6 +3094,73 @@ fn lzma2_decode(src: &[u8], out: &mut Vec<u8>) -> bool {
     false
 }
 
+/// Like lzma2_decode, but also returns the number of compressed bytes consumed,
+/// including the LZMA2 end marker. Used when an xz block omits Compressed Size.
+fn lzma2_decode_consumed(src: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let mut p = 0usize;
+    let block_start = out.len();
+    let mut st: Option<LzmaState> = None;
+    let mut need_props = true;
+    while p < src.len() {
+        let ctrl = src[p];
+        p += 1;
+        if ctrl == 0 {
+            return Some(p);
+        }
+        if ctrl < 0x80 {
+            if ctrl > 2 || p + 2 > src.len() {
+                return None;
+            }
+            let size = (((src[p] as usize) << 8) | src[p + 1] as usize) + 1;
+            p += 2;
+            if p + size > src.len() {
+                return None;
+            }
+            out.extend_from_slice(&src[p..p + size]);
+            p += size;
+            need_props = true;
+            continue;
+        }
+        if p + 4 > src.len() {
+            return None;
+        }
+        let unpack = ((((ctrl & 0x1F) as usize) << 16) | ((src[p] as usize) << 8) | src[p + 1] as usize) + 1;
+        let pack = (((src[p + 2] as usize) << 8) | src[p + 3] as usize) + 1;
+        p += 4;
+        let reset = (ctrl >> 5) & 3;
+        if reset >= 2 {
+            if p >= src.len() {
+                return None;
+            }
+            let Some(s) = LzmaState::new(src[p]) else { return None; };
+            st = Some(s);
+            p += 1;
+            need_props = false;
+        } else if reset == 1 {
+            let Some(s) = st.as_mut() else { return None; };
+            s.reset();
+        } else if need_props {
+            return None;
+        }
+        if p + pack > src.len() {
+            return None;
+        }
+        let Some(s) = st.as_mut() else { return None; };
+        let mut rc = RangeDec::new(&src[p..p + pack], 0);
+        let target = out.len() + unpack;
+        match lzma_decode_loop(s, &mut rc, out, target, block_start, false) {
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        if out.len() != target {
+            return None;
+        }
+        p += pack;
+        need_props = false;
+    }
+    None
+}
+
 fn lzma2_decode_partial(src: &[u8], out: &mut Vec<u8>) {
     let mut p = 0usize;
     let block_start = out.len();
@@ -3122,11 +3209,9 @@ fn lzma2_decode_partial(src: &[u8], out: &mut Vec<u8>) {
         let before = out.len();
         let mut rc = RangeDec::new(&src[p..pend], 0);
         let target = out.len() + unpack;
-        let _ = lzma_decode_loop(s, &mut rc, out, target, block_start, false);
+        let _ = lzma_decode_loop_ex(s, &mut rc, out, target, block_start, false, chunk_trunc);
         if chunk_trunc {
-            // Range decoder reads past the end as zeros; drop the tail that
-            // depended on missing input. Conservative: keep produced bytes only
-            // if they match? Keep them; caller compares.
+            // Keep only symbols decoded entirely from the available bytes.
             let _ = before;
             return;
         }
@@ -3248,23 +3333,39 @@ fn xz_block(src: &[u8], p: &mut usize, check_type: u8, out: &mut Vec<u8>, unpadd
         i += 1;
     }
     let data_start = start + hsize;
-    let Some(csz) = comp_size else { return false; };
-    let cs = csz as usize;
     if filters.is_empty() {
         return false;
     }
-    let truncated_block = data_start + cs > src.len();
-    let cs_avail = if truncated_block { src.len() - data_start } else { cs };
     if filters[filters.len() - 1].0 != 0x21 {
         return false;
     }
     let out_start = out.len();
-    if truncated_block {
-        lzma2_decode_partial(&src[data_start..data_start + cs_avail], out);
-        return false;
-    }
-    if !lzma2_decode(&src[data_start..data_start + cs], out) {
-        return false;
+    let cs: usize;
+    if let Some(csz) = comp_size {
+        cs = csz as usize;
+        let truncated_block = data_start + cs > src.len();
+        let cs_avail = if truncated_block { src.len() - data_start } else { cs };
+        if truncated_block {
+            lzma2_decode_partial(&src[data_start..data_start + cs_avail], out);
+            return false;
+        }
+        if !lzma2_decode(&src[data_start..data_start + cs], out) {
+            return false;
+        }
+    } else {
+        // xz may omit Compressed Size; LZMA2 end marker then defines the block length.
+        if data_start >= src.len() {
+            return false;
+        }
+        match lzma2_decode_consumed(&src[data_start..], out) {
+            Some(consumed) => { cs = consumed; }
+            None => {
+                // Truncated or corrupt LZMA2: keep a searchable prefix, matching rg -z.
+                out.truncate(out_start);
+                lzma2_decode_partial(&src[data_start..], out);
+                return false;
+            }
+        }
     }
     let mut fi = filters.len() - 1;
     while fi > 0 {

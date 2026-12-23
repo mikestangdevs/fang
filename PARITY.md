@@ -1,6 +1,6 @@
 # Feature Parity Matrix: `fang 0.2.2` vs `ripgrep 16.0.0`
 
-Capability comparison between `fang 0.2.2` (written in Rattle) and `ripgrep 16.0.0`. "1:1 verified" means covered by `tests/diff_test.py`, which passes **8,685/8,685** against `rg 16.0.0`.
+Capability comparison between `fang 0.2.2` (written in Rattle) and `ripgrep 16.0.0`. "1:1 verified" means covered by `tests/diff_test.py`, which passes **8,766/8,766** against `rg 16.0.0`.
 
 | Category | Feature / Flag | `rg 16.0.0` | `fang 0.2.2` | Notes |
 |---|---|---:|---:|---|
@@ -11,8 +11,8 @@ Capability comparison between `fang 0.2.2` (written in Rattle) and `ripgrep 16.0
 | | Unicode `\w`, `\b`, `\d`, `\s`, `-w`, `-x` | Yes | **Yes** | 100% parity across all 1,112,064 Unicode scalar values (`--unicode` / `--no-unicode`); 1,255 Unicode diff tests passing |
 | | Multiline (`-U/--multiline`, `--multiline-dotall`) | Yes | **Yes** | Whole-file multiline matching |
 | | Replacements (`-r/--replace`) | Yes | **Yes** | `$0`, `$1..$9`, `$name`, `${name}`, `$$` |
-| | PCRE2 engine (`-P/--pcre2`, `--engine=pcre2\|auto`, `--auto-hybrid-regex`, `--pcre2-unicode`, `--pcre2-version`) | Yes | **Yes** | Pure-Rattle PCRE2 bytecode VM with lookahead, lookbehind, numbered/named backreferences, atomic groups, possessive quantifiers, `\K`, and SIMD prefilter acceleration. Recursive subpatterns (`(?R)`), conditional groups, and backtracking verbs are not yet implemented. |
-| | Unicode property classes (`\p{...}`) | Yes | Partial | Full Unicode `\w/\b/\d/\s` and `-i/-S` are implemented; `\p{...}` property escapes are not yet implemented |
+| | PCRE2 engine (`-P/--pcre2`, `--engine=pcre2\|auto`, `--auto-hybrid-regex`, `--pcre2-unicode`, `--pcre2-version`) | Yes | **Yes** | Pure-Rattle PCRE2 bytecode VM with lookahead, lookbehind, numbered/named backreferences, atomic groups, possessive quantifiers, `\K`, recursive subpatterns (`(?R)`, `(?1)`, `(?&name)`), conditional groups, backtracking verbs, and SIMD prefilter acceleration |
+| | Unicode property classes (`\p{...}`, `\P{...}`) | Yes | **Yes** | Default-engine and PCRE2 property escapes, including `\p{L}`, scripts, `\p{scx=...}`, and negated `\P{...}` forms, verified against `rg 16.0.0` |
 | **Directory & Ignore** | `.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude`, global git ignore | Yes | **Yes** | Negations (`!`), anchored (`/`), dir-only (`foo/`), `**`, nested repos |
 | | `.fgignore` | No | **Yes** | fang's own ignore file (highest precedence over `.rgignore`, `.ignore`, `.gitignore`) |
 | | Hidden files (`-.`/`--hidden`) & unrestricted (`-u`, `-uu`, `-uuu`) | Yes | **Yes** | 1:1 verified |
