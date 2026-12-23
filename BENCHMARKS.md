@@ -1,38 +1,38 @@
 # Benchmarks
 
-fang 0.2.2 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
+fang 0.2.3 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
-![fang v0.2.2 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
+![fang v0.2.3 vs ripgrep 16.0.0 on torvalds/linux](bench/results/fang-vs-rg-linux.png)
 
-## fang v0.2.2 on torvalds/linux (2026-12-20)
+## fang v0.2.3 on torvalds/linux (2026-12-23)
 
-- **fang binary:** the code released as `v0.2.1`, with the zero-alloc strided `UniClassRun` and `SlimTeddy4` cost-model changes. Built from source on `main` before the release with `rattle-run -O3 --build-only`; the measured build reports `fang 0.2.0 (rattle)` because the version string was bumped to `0.2.1` only for the release. The `src/` in `v0.2.1` differs from the measured source only in that version string. The `src/` in `v0.2.2` differs from the measured source only in the version string and the `fstat(0)` stdin-detection fix (`bb82694`), which only applies when no path is given; every workload here passes an explicit path. The tables are labeled `fang v0.2.2`. The `v0.2.0` release binary (sha256 `3e8a075ce5d22a3ead1a50cc468c81e940e688385394da84c130e98122bf3c6d`) predates these changes.
+- **fang binary:** sha256 `f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2`, built from main `43ea8a259dc6e4d42f2c92b5e429c2a030ae9fe0`. It reports `fang 0.2.3 (rattle)`.
 - **ripgrep 16.0.0 binary:** `5,220,648 bytes` (5.22 MB), static-pie Linux x86-64.
 - **Corpus:** shallow clone of torvalds/linux at `a7074f67f842`, 97,399 tracked files, 2.1 GB on disk. Each command runs inside the checkout with path `.`.
 - **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13, kernel 6.12.
 - **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache, stdout to `/dev/null`. Median wall-clock ms over the 7 runs; speedup is rg median / fang median.
-- **Raw output:** [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-main-perf/`](bench/results/hyperfine-json-main-perf/). The earlier `v0.2.0` release-binary sweep is kept in [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/) and [`bench/results/2026-12-20-v0.2.0-release-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-release-hyperfine.txt). Chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
+- **Raw output:** [`bench/results/2026-12-23-v0.2.3-hyperfine.txt`](bench/results/2026-12-23-v0.2.3-hyperfine.txt). Per-run exports: [`bench/results/hyperfine-json-v0.2.3/`](bench/results/hyperfine-json-v0.2.3/). Chart script: [`bench/chart_v0.2.3.py`](bench/chart_v0.2.3.py). The previous sweep is kept in [`bench/results/2026-12-20-v0.2.0-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-hyperfine.txt) and [`bench/results/hyperfine-json-main-perf/`](bench/results/hyperfine-json-main-perf/). The earlier `v0.2.0` release-binary sweep is kept in [`bench/results/hyperfine-json-v0.2.0/`](bench/results/hyperfine-json-v0.2.0/) and [`bench/results/2026-12-20-v0.2.0-release-hyperfine.txt`](bench/results/2026-12-20-v0.2.0-release-hyperfine.txt). Previous chart script: [`bench/chart_v0.2.0.py`](bench/chart_v0.2.0.py).
 
-| Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
+| Workload | rg 16.0.0 | fang v0.2.3 | vs rg |
 |---|---:|---:|---:|
-| `PM_RESUME` | 158.84 ms | 107.44 ms | **1.48x** |
-| `-n PM_RESUME` | 153.10 ms | 102.63 ms | **1.49x** |
-| `-n -i PM_RESUME` | 166.44 ms | 112.37 ms | **1.48x** |
-| `--files` | 41.37 ms | 17.51 ms | **2.36x** |
-| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 177.01 ms | 110.48 ms | **1.60x** |
-| 16 literals | 168.70 ms | 115.51 ms | **1.46x** |
-| 32 literals | 175.16 ms | 139.27 ms | **1.26x** |
-| 32 literals `-i` | 685.90 ms | 209.18 ms | **3.28x** |
-| `\b\w{10,}\b` | 1,048.66 ms | 605.17 ms | **1.73x** |
-| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,164.14 ms | 102.77 ms | **30.79x** |
-| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,299.23 ms | 113.13 ms | **11.48x** |
-| `-P '(\w+)\s*==\s*\1'` | 679.86 ms | 224.91 ms | **3.02x** |
+| `PM_RESUME` | 158.73 ms | 111.44 ms | **1.42x** |
+| `-n PM_RESUME` | 164.67 ms | 110.40 ms | **1.49x** |
+| `-n -i PM_RESUME` | 179.55 ms | 122.77 ms | **1.46x** |
+| `--files` | 44.49 ms | 17.62 ms | **2.52x** |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 183.59 ms | 122.54 ms | **1.50x** |
+| 16 literals | 183.14 ms | 125.66 ms | **1.46x** |
+| 32 literals | 180.62 ms | 141.24 ms | **1.28x** |
+| 32 literals `-i` | 547.00 ms | 206.10 ms | **2.65x** |
+| `\b\w{10,}\b` | 1,080.43 ms | 594.30 ms | **1.82x** |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 3,463.37 ms | 110.84 ms | **31.25x** |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 1,294.17 ms | 120.70 ms | **10.72x** |
+| `-P '(\w+)\s*==\s*\1'` | 698.77 ms | 204.50 ms | **3.42x** |
 
 fang is faster on 12 of the 12 workloads. In the `v0.2.0` release sweep, 32 literals was 0.98x and `\b\w{10,}\b` was 0.70x.
 
 ### Independent generalization workloads
 
-Three workloads that were not in the 12-row table, same corpus, machine, and settings (`hyperfine --warmup 3 --runs 7`, warm-cache medians):
+Three workloads that were not in the 12-row table, same corpus, machine, and settings (`hyperfine --warmup 3 --runs 7`, warm-cache medians). These were not rerun for v0.2.3; the table remains labeled `fang v0.2.2`:
 
 | Workload | rg 16.0.0 | fang v0.2.2 | vs rg |
 |---|---:|---:|---:|
