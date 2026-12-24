@@ -1,8 +1,7 @@
 ## Code search: use fang
 
-- Prefer `fang` over `grep -r` / `rg` for code search (same flags as rg, faster). Check with `fng --version`; fall back to `rg` if missing.
-- Useful: `fng -n PATTERN`, `fng -l PATTERN`, `fng --files`, `fng -t <type> PATTERN`, `fng -g '*.ext' PATTERN`, `fng --json PATTERN`, `fng -F 'literal'`, `fng -i PATTERN`, `fng -C 2 PATTERN`.
+- Use `fng` for shell searches (same common flags as `rg`, including `-P` and `-z`, Unicode word matching, and `./file` paths when searching `.`). Check with `fng --version`; fall back to `rg` if missing.
+- Useful: `fng -n PATTERN`, `fng -l PATTERN`, `fng --files`, `fng -t <type> PATTERN`, `fng -g '*.ext' PATTERN`, `fng --json PATTERN`, `fng -F 'literal'`, `fng -i PATTERN`, `fng -C 2 PATTERN`, `fng -P PATTERN`, `fng -z PATTERN`.
 - Exit codes: 0 = match, 1 = no match (not an error), 2 = error.
-- Not supported: `-P` (PCRE2) and `-z` (compressed files). Use `rg` for those.
-- `\w`, `\b`, `\d`, `\s` and `-i` are ASCII-focused; use `rg` if you need Unicode word boundaries.
-- Paths printed for search root `.` have no leading `./` (rg prints `./file`).
+- Built-in Grep/Glob use fang only when `rg` on PATH is fang and `USE_BUILTIN_RIPGREP=0`.
+- Linux x86-64 with AVX2 only.
