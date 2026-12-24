@@ -40,7 +40,34 @@ fng --json "needle"                       # JSON output for tools & agents
 
 ## AI coding agents
 
-Works anywhere an agent calls `rg`. Includes a Claude Code skill (`integrations/claude-code/SKILL.md`) and a zero-dependency MCP server ([full setup](integrations/README.md)):
+Claude Code uses its bundled ripgrep for built-in search. To make fang that search:
+
+```bash
+mkdir -p ~/.claude/fang-bin
+ln -sf "$(command -v fng)" ~/.claude/fang-bin/rg
+```
+
+Then start Claude with fang's `rg` first on PATH and the bundled ripgrep turned off:
+
+```bash
+export USE_BUILTIN_RIPGREP=0
+PATH="$HOME/.claude/fang-bin:$PATH" claude
+```
+
+For every session, put the same two settings in `~/.claude/settings.json`. PATH in that file is a literal string, so write the full PATH with `~/.claude/fang-bin` first, and expand the home directory yourself. Example shape:
+
+```json
+{
+  "env": {
+    "USE_BUILTIN_RIPGREP": "0",
+    "PATH": "/home/USER/.claude/fang-bin:/usr/local/bin:/usr/bin:/bin"
+  }
+}
+```
+
+This puts fang in front of `rg` only for Claude Code, so a normal shell `rg` stays ripgrep. `claude doctor` shows the `rg` path Claude resolved. Linux x86-64 with AVX2 only.
+
+Includes a Claude Code skill (`integrations/claude-code/SKILL.md`) and a zero-dependency MCP server ([full setup](integrations/README.md)):
 
 ```bash
 claude mcp add fang -- python3 /path/to/fang/integrations/mcp/fang_mcp.py

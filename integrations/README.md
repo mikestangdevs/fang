@@ -1,15 +1,46 @@
 # fang integrations for AI coding agents
 
-fang works anywhere an agent would call `rg`: same flags, same exit codes, and `rg`-compatible `--json` output. This folder adds three ways to point coding agents at it.
+fang works anywhere an agent would call `rg`: same flags, same exit codes, and `rg`-compatible `--json` output. This folder adds ways to point coding agents at it.
 
 | Path | What it is |
 |---|---|
-| [`claude-code/SKILL.md`](claude-code/SKILL.md) | Claude Code skill: when to use fang, best flags, differences from rg |
+| [`claude-code/SKILL.md`](claude-code/SKILL.md) | Claude Code skill: when to use fang and which flags to pass |
 | [`claude-code/CLAUDE.md.snippet`](claude-code/CLAUDE.md.snippet) | Short snippet to paste into a project's `CLAUDE.md` |
 | [`mcp/fang_mcp.py`](mcp/fang_mcp.py) | Zero-dependency Python 3 MCP server (stdio, JSON-RPC 2.0) |
 | [`mcp/test_mcp.py`](mcp/test_mcp.py) | End-to-end smoke test for the MCP server |
 
 All of these need fang installed as the `fng` command (see the main [README](../README.md#install)). fang is Linux x86-64 with AVX2 only.
+
+## Claude Code native search
+
+Claude Code bundles ripgrep and uses it for built-in Grep and Glob. Official env var [`USE_BUILTIN_RIPGREP`](https://code.claude.com/docs/en/env-vars): set to `0` to use the `rg` on PATH instead of the copy included with Claude Code. Claude looks for `rg`, not `fng`, so fang has to be available under the name `rg`.
+
+Install fang as `rg` in a directory only Claude Code will see:
+
+```bash
+mkdir -p ~/.claude/fang-bin
+ln -sf "$(command -v fng)" ~/.claude/fang-bin/rg
+```
+
+Start Claude with that directory first on PATH and the bundled ripgrep turned off:
+
+```bash
+export USE_BUILTIN_RIPGREP=0
+PATH="$HOME/.claude/fang-bin:$PATH" claude
+```
+
+For every session, put the same two settings in `~/.claude/settings.json`. PATH in that file is a literal string, so write the full PATH with `~/.claude/fang-bin` first, and expand the home directory yourself:
+
+```json
+{
+  "env": {
+    "USE_BUILTIN_RIPGREP": "0",
+    "PATH": "/home/USER/.claude/fang-bin:/usr/local/bin:/usr/bin:/bin"
+  }
+}
+```
+
+This puts fang in front of `rg` only for Claude Code, so a normal shell `rg` stays ripgrep. Run `claude doctor` and check that the Search line shows `~/.claude/fang-bin/rg`. The skill and MCP server below are optional extras; they do not replace this PATH setup for built-in search.
 
 ## Claude Code skill
 
