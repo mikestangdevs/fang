@@ -9,11 +9,15 @@ fang works anywhere an agent would call `rg`: same flags, same exit codes, and `
 | [`mcp/fang_mcp.py`](mcp/fang_mcp.py) | Zero-dependency Python 3 MCP server (stdio, JSON-RPC 2.0) |
 | [`mcp/test_mcp.py`](mcp/test_mcp.py) | End-to-end smoke test for the MCP server |
 
-All of these need fang installed as the `fng` command (see the main [README](../README.md#install)). fang is Linux x86-64 with AVX2 only.
+All of these need fang installed as the `fng` command (see the main [README](../README.md#install)). fang is Linux x86-64 with AVX2 only. The checks below used fang 0.2.3.
 
-## Claude Code native search
+## Native search
 
-Claude Code bundles ripgrep and uses it for built-in Grep and Glob. Official env var [`USE_BUILTIN_RIPGREP`](https://code.claude.com/docs/en/env-vars): set to `0` to use the `rg` on PATH instead of the copy included with Claude Code. Claude looks for `rg`, not `fng`, so fang has to be available under the name `rg`.
+Built-in search in these tools runs a program named `rg`. Install fang as `fng`, then expose that binary under the name `rg` in the place each tool reads. File order can differ from ripgrep, including when `--sort=modified` ties. JSON output is usable by these tools; stats such as `bytes_printed` can differ. The [README](../README.md#ai-coding-agents) has the short copy-paste setup.
+
+### Claude Code 2.1.357
+
+Claude Code bundles ripgrep and uses it for built-in Grep and Glob. Official env var [`USE_BUILTIN_RIPGREP`](https://code.claude.com/docs/en/env-vars): set to `0` to use the `rg` on PATH instead of the copy included with Claude Code. Claude looks for `rg`, so fang has to be available under that name.
 
 Install fang as `rg` in a directory only Claude Code will see:
 
@@ -40,7 +44,72 @@ For every session, put the same two settings in `~/.claude/settings.json`. PATH 
 }
 ```
 
-This puts fang in front of `rg` only for Claude Code, so a normal shell `rg` stays ripgrep. Run `claude doctor` and check that the Search line shows `~/.claude/fang-bin/rg`. The skill and MCP server below are optional extras; they do not replace this PATH setup for built-in search.
+This puts fang in front of `rg` only for Claude Code, so a normal shell `rg` stays ripgrep. Run `claude doctor` and check that the Search line shows `~/.claude/fang-bin/rg`.
+
+A signed-in session used that `rg` for both Grep and Glob. Grep found the same files as ripgrep. Glob listed the same files; with every sample file sharing one modified time, fang and ripgrep 16.0.0 printed those names in opposite order. The skill and MCP server below are optional extras for Claude Code; they do not replace this PATH setup for built-in search.
+
+### OpenCode 1.19.6
+
+OpenCode resolves `rg` from PATH first when that name is a file, then a cached binary, and otherwise downloads ripgrep. `OPENCODE_RIPGREP_PATH` was not present in this build.
+
+```bash
+mkdir -p ~/.local/fang-rg
+ln -sf "$(command -v fng)" ~/.local/fang-rg/rg
+PATH="$HOME/.local/fang-rg:$PATH" opencode
+```
+
+Checked with `opencode debug rg search` and `opencode debug rg files`. That is not a model login. Search returned the same two matches as the default run, in the opposite order. File listing with the PATH `rg` printed `.hidden.txt` and `a.txt`.
+
+### pi 1.11.0
+
+pi (`@earendil-works/pi-coding-agent`) looks for `rg` at `<agent dir>/bin/rg` first. The default agent directory is `~/.pi/agent`. `--agent-dir` and `PI_CODING_AGENT_DIR` can move it. If that file is missing, pi runs `rg --version` on PATH and uses the command name `rg`. If `rg` is missing entirely, pi downloads ripgrep into the agent bin directory.
+
+```bash
+mkdir -p ~/.pi/agent/bin
+ln -sf "$(command -v fng)" ~/.pi/agent/bin/rg
+```
+
+A PATH directory that contains `rg` also worked when the agent bin file was absent. `pi -p` ran grep and bash against a local mock OpenAI-compatible server. No real model or login was used. Grep is off unless it is enabled, for example `--tools read,bash,edit,write,grep`. With fang in the agent bin directory, and with the PATH `rg` plus an empty agent directory, grep and `rg --version` ran fang 0.2.3. Match order flipped between runs for both fang and ripgrep 16.0.0 because the sample files shared a modified time.
+
+### Codex 0.180.0
+
+Codex ships ripgrep next to the install and puts that directory on PATH ahead of system dirs inside `codex sandbox`. A PATH prepend outside that directory does not change search. `codex doctor` still reported bundled search after a PATH prepend.
+
+Replace the bundled `rg` file. Find it with `codex doctor` (the Search command path). On the linux x64 npm install that was checked, the file was:
+
+`@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg`
+
+```bash
+codex doctor
+BUNDLED_RG=/path/printed/by/codex/doctor
+cp -a "$BUNDLED_RG" "$BUNDLED_RG.ripgrep-backup"
+cp "$(command -v fng)" "$BUNDLED_RG"
+chmod +x "$BUNDLED_RG"
+```
+
+Inside `codex sandbox`, `command -v rg` then returned that bundled path, and `rg --version` printed `fang 0.2.3 (rattle)`. Search found the same two matching lines as the original bundled ripgrep 16.0.0, in the opposite order. `rg --files --hidden` listed the same four files, in a different order.
+
+Codex was not logged in. This was `codex sandbox`, not a signed-in model session. After the swap, `codex doctor` still says bundled search, because it only checks that the file exists. An npm update of Codex replaces the bundled file and undoes the swap. Restore the backup if you want the original ripgrep back.
+
+### Gemini CLI 0.74.1
+
+Gemini CLI resolves ripgrep from bundled candidates first, named `rg-<platform>-<arch>` next to the module or under `vendor/ripgrep`. A bundled file skips the trusted-system-path check. PATH is used only when the real path sits under a trusted prefix such as `/usr/bin`, `/bin`, or `/usr/local/bin`. A home-directory `rg` first on PATH resolved to nothing, and Gemini printed `Ripgrep is not available. Falling back to GrepTool.`
+
+The npm install that was checked had no bundled `rg`. Placing fang in the Linux x64 slot made `grep_search` run it:
+
+```bash
+ln -sf "$(command -v fng)" /path/to/@google/gemini-cli/bundle/rg-linux-x64
+```
+
+The tested path was `@google/gemini-cli/bundle/rg-linux-x64` inside that package. Headless `gemini -p --skip-trust -y` ran against a local mock Gemini API with a dummy key. No real model was used. Search returned `src/a.txt` line 1. A package update would remove a file placed in the install folder. Writing `/usr/local/bin` was permission denied on the check machine. The system `rg` on that machine was ripgrep 14.1.1.
+
+### Grok CLI 1.0.116
+
+Grok CLI on the checked aarch64 machine runs `vendor/rg-15.0.0-override`, which was ripgrep 15.0.0 for aarch64. A live `grok -p` session called grep and ran that vendor file.
+
+Replacing the vendor file does not stick. After a replacement, Grok opened `vendor/rg-15.0.0-override`, wrote a temp file, renamed that temp file over the vendor path, and then executed the restored ripgrep. The replacement never ran. There is no documented setup that makes this swap work.
+
+fang's release binary is Linux x86-64. The Grok build that was checked was aarch64, and fang did not run on that machine.
 
 ## Claude Code skill
 
