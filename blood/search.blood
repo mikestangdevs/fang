@@ -10,7 +10,8 @@ pub struct Hit {
     pub line_no: u64,
     pub col: u64,
     pub offset: u64,
-    pub line: Vec<u8>,
+    pub start: u64,
+    pub end: u64,
     pub spans: Vec<(u64, u64)>,
 }
 
@@ -60,10 +61,43 @@ pub fn compile_engine(o: Opts) -> Engine fails { regex.Refused } {
 }
 
 priv fn line_has_nul(data: [u8]) -> Option<u64> {
-    for i in 0..data.len() {
-        if data[i] == 0u8 { return .Some(i) }
-    }
+    if data.len() == 0 { return .None }
+    let nul: Vec<u8> = [0u8]
+    let hit: u64 = std.bytes.find(data, 0, data.len(), nul.view_of())
+    if hit < data.len() { return .Some(hit) }
     .None
+}
+
+priv fn is_regex_meta(c: u8) -> bool {
+    c == '\\' || c == '.' || c == '+' || c == '*' || c == '?' || c == '(' || c == ')' || c == '|' || c == '[' || c == ']' || c == '{' || c == '}' || c == '^' || c == '$'
+}
+
+/// True when the query is a single byte-literal: `-F`, or a pattern with no regex metacharacters.
+pub fn plain_literal_query(o: Opts) -> bool {
+    if o.patterns.len() != 1 { return false }
+    if o.patterns[0].len() == 0 { return false }
+    if o.fixed { return true }
+    for i in 0..o.patterns[0].len() {
+        if is_regex_meta(o.patterns[0].byte(i)) { return false }
+    }
+    true
+}
+
+priv fn span_has_nl(data: [u8], lo: u64, hi: u64) -> bool {
+    let i: u64 = lo
+    while i < hi && i < data.len() {
+        if data[i] == '\n' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn keep_hit_bodies(o: Opts) -> bool {
+    !(o.quiet || o.count || o.count_matches || o.files_with || o.files_without)
+}
+
+priv fn need_spans(o: Opts) -> bool {
+    o.only_matching || o.vimgrep || o.json || o.column || o.replace is .Some(_)
 }
 
 priv fn spans_from_buf(all: buf<regex.Span>) -> Vec<(u64, u64)> {
@@ -148,31 +182,25 @@ priv fn split_lines(data: [u8]) -> Vec<(u64, u64, u64)> {
     // (start, content_end, next)
     let lines: Vec<(u64, u64, u64)> = []
     let start: u64 = 0
-    let i: u64 = 0
-    while i < data.len() {
-        if data[i] == '\n' {
-            lines.push((start, i, i + 1))
-            start = i + 1
+    let nl: Vec<u8> = ['\n']
+    while start < data.len() {
+        let hit: u64 = std.bytes.find(data, start, data.len(), nl.view_of())
+        if hit >= data.len() {
+            lines.push((start, data.len(), data.len()))
+            break
         }
-        i += 1
+        lines.push((start, hit, hit + 1))
+        start = hit + 1
     }
-    if start < data.len() { lines.push((start, data.len(), data.len())) }
-    else if data.len() == 0 { }
-    else if start == data.len() && data.len() > 0 && data[data.len() - 1] == '\n' { }
     lines
 }
 
 pub fn search_bytes(e: Engine, data: Vec<u8>, o: Opts) -> FileSearch {
     let view: [u8] = data.view_of()
-    if !o.text {
-        if line_has_nul(view) is .Some(off) {
-            // search only complete lines before the NUL for walked files; caller decides
-            let _ = off
-        }
-    }
     let hits: Vec<Hit> = []
     let match_count: u64 = 0
     let matched_lines: u64 = 0
+    let keep: bool = keep_hit_bodies(o)
     if o.multiline {
         let spans: Vec<(u64, u64)> = find_spans(e, view)
         match_count = spans.len()
@@ -194,7 +222,9 @@ pub fn search_bytes(e: Engine, data: Vec<u8>, o: Opts) -> FileSearch {
             if o.max_count is .Some(0) { hit_here = false }
             if hit_here {
                 matched_lines += 1
-                hits.push(Hit { line_no, col, offset: start, line: data.slice(start, end), spans: [] })
+                if keep {
+                    hits.push(Hit { line_no, col, offset: start, start, end, spans: [] })
+                }
                 if o.max_count is .Some(mc) && matched_lines >= mc { break }
             }
             line_no += 1
@@ -204,37 +234,62 @@ pub fn search_bytes(e: Engine, data: Vec<u8>, o: Opts) -> FileSearch {
     let lines: Vec<(u64, u64, u64)> = split_lines(view)
     let pike: bool = o.replace is .Some(_)
     let fold: bool = o.ignore_case || (o.smart_case && !o.case_sensitive && smart_case_on(o.patterns, o.fixed))
-    let lit_fast: bool = o.fixed && o.patterns.len() == 1 && !fold && !o.word && !o.line_regexp && o.engine == 0
-    let all_spans: Vec<(u64, u64)> = if lit_fast { literal_spans(view, std.bytes.of_str(o.patterns[0]).view_of()) } else { [] }
-    let line_spans: Vec<Vec<(u64, u64)>> = []
-    for _i in 0..lines.len() { line_spans.push([]) }
-    if lit_fast {
-        for sp in all_spans {
-            if lines.len() == 0 { break }
-            let li: u64 = line_index_at(lines, sp.0)
-            if li < lines.len() {
-                let rec: (u64, u64, u64) = lines[li]
-                if sp.0 >= rec.0 && sp.1 <= rec.1 {
-                    line_spans[li].push((sp.0 - rec.0, sp.1 - rec.0))
+    let lit_fast: bool = plain_literal_query(o) && !fold && !o.word && !o.line_regexp && o.engine == 0
+    let whole: bool = lit_fast || (!o.line_regexp && o.engine == 0 && o.replace is .None)
+    let all_spans: Vec<(u64, u64)> = if lit_fast {
+        literal_spans(view, std.bytes.of_str(o.patterns[0]).view_of())
+    } else if whole {
+        let raw: Vec<(u64, u64)> = find_spans_mode(e, view, pike)
+        let kept: Vec<(u64, u64)> = []
+        for sp in raw {
+            if !span_has_nl(view, sp.0, sp.1) { kept.push(sp) }
+        }
+        kept
+    } else { [] }
+    if whole && !o.invert {
+        let si: u64 = 0
+        for li in 0..lines.len() {
+            let rec: (u64, u64, u64) = lines[li]
+            let start: u64 = rec.0
+            let end: u64 = rec.1
+            let spans: Vec<(u64, u64)> = []
+            while si < all_spans.len() && all_spans[si].0 < start { si += 1 }
+            while si < all_spans.len() && all_spans[si].0 < rec.2 {
+                let sp: (u64, u64) = all_spans[si]
+                if sp.0 >= start && sp.1 <= end { spans.push((sp.0 - start, sp.1 - start)) }
+                si += 1
+            }
+            if o.max_count is .Some(0) { break }
+            if spans.len() > 0 {
+                matched_lines += 1
+                match_count += spans.len()
+                if keep {
+                    let col: u64 = spans[0].0 + 1
+                    let stored_spans: Vec<(u64, u64)> = if need_spans(o) { spans } else { [] }
+                    hits.push(Hit { line_no: li + 1, col, offset: start, start, end, spans: stored_spans })
                 }
+                if o.max_count is .Some(mc) && matched_lines >= mc { break }
             }
         }
-    }
-    for li in 0..lines.len() {
-        let rec: (u64, u64, u64) = lines[li]
-        let start: u64 = rec.0
-        let end: u64 = rec.1
-        let spans: Vec<(u64, u64)> = if lit_fast { line_spans[li].clone() } else { find_spans_mode(e, view[start..end], pike) }
-        let matched: bool = spans.len() > 0
-        if o.invert { matched = !matched }
-        if o.max_count is .Some(0) { matched = false }
-        if matched {
-            matched_lines += 1
-            if o.invert { match_count += 1 } else { match_count += spans.len() }
-            let col: u64 = if spans.len() > 0 { spans[0].0 + 1 } else { 1 }
-            let off: u64 = start
-            hits.push(Hit { line_no: li + 1, col, offset: off, line: data.slice(start, end), spans })
-            if o.max_count is .Some(mc) && matched_lines >= mc { break }
+    } else {
+        for li in 0..lines.len() {
+            let rec: (u64, u64, u64) = lines[li]
+            let start: u64 = rec.0
+            let end: u64 = rec.1
+            let spans: Vec<(u64, u64)> = find_spans_mode(e, view[start..end], pike)
+            let matched: bool = spans.len() > 0
+            if o.invert { matched = !matched }
+            if o.max_count is .Some(0) { matched = false }
+            if matched {
+                matched_lines += 1
+                if o.invert { match_count += 1 } else { match_count += spans.len() }
+                let col: u64 = if spans.len() > 0 { spans[0].0 + 1 } else { 1 }
+                if keep {
+                    let stored_spans: Vec<(u64, u64)> = if need_spans(o) { spans } else { [] }
+                    hits.push(Hit { line_no: li + 1, col, offset: start, start, end, spans: stored_spans })
+                }
+                if o.max_count is .Some(mc) && matched_lines >= mc { break }
+            }
         }
     }
     FileSearch { hits, match_count, matched_lines, binary_offset: .None, searched: true }

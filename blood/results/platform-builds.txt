@@ -1,6 +1,19 @@
-linux-x64: built and executed on this VM
-linux-arm64: built; executed under qemu-aarch64-static -L /usr/aarch64-linux-gnu
-macos-arm64: blood build --target macos-arm64 failed at link (host ld cannot emit Mach-O)
-macos-x64: blood build --target macos-x64 failed (unsupported relocation)
-windows-x64: blood build failed: fstat is not available on x86_64-pc-windows-msvc
-windows-arm64: blood build failed: fstat is not available on aarch64-pc-windows-msvc
+linux-x64:
+/agent/repos/fang/blood/fng: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, stripped
+	linux-vdso.so.1 (0x00007f4470278000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f446fc00000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007f447027a000)
+
+linux-arm64:
+/tmp/fng-linux-arm64: ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 3.7.0, stripped
+      [Requesting program interpreter: /lib/ld-linux-aarch64.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+
+macos-arm64:
+/tmp/fng-macos-arm64: Mach-O 64-bit arm64 executable, flags:<NOUNDEFS|DYLDLINK|TWOLEVEL|PIE|HAS_TLV_DESCRIPTORS>
+macos-x64: compile failed with unsupported relocation
+
+windows-x64:
+/tmp/fng-windows-x64.exe: PE32+ executable (console) x86-64, for MS Windows, 7 sections
+windows-arm64:
+/tmp/fng-windows-arm64.exe: PE32+ executable (console) Aarch64, for MS Windows, 7 sections

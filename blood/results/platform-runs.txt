@@ -1,0 +1,11 @@
+linux-x64:
+fang 0.2.3 (blood)
+needle here
+
+linux-arm64 qemu:
+fang 0.2.3 (blood)
+needle here
+
+windows-x64 wine:
+fang 0.2.3 (blood)
+needle here

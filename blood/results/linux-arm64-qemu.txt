@@ -1,5 +1,2 @@
-qemu-aarch64-static -L /usr/aarch64-linux-gnu /agent/repos/fang/blood/fng-linux-arm64 --version
 fang 0.2.3 (blood)
-rc:0
-315:pub fn main() -> u8 {
-rc:0
+needle here

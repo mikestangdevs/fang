@@ -1,7 +1,13 @@
 command: PM_RESUME .
 cwd: /tmp/corpus/linux
 timer: /usr/bin/time -f rss_kb=%M elapsed=%e
-rg rss_kb=10352 elapsed=0.30
-fang-0.2.3 rss_kb=4132 elapsed=0.21
-fang-blood rss_kb=202064 elapsed=1.33
-bgrep rss_kb=42472 elapsed=0.22
+rg rss_kb=9800 elapsed=0.30
+fang-0.2.3 rss_kb=4260 elapsed=0.21
+fang-blood rss_kb=109080 elapsed=1.35
+bgrep rss_kb=46412 elapsed=0.22
+
+command: \b\w{10,}\b .
+rg rss_kb=163996 elapsed=2.07
+fang-0.2.3 rss_kb=244424 elapsed=1.00
+fang-blood rss_kb=678316 elapsed=4.31
+bgrep rss_kb=255400 elapsed=1.37

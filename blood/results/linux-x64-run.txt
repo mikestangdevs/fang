@@ -1,2 +1,3 @@
+linux-x64 executed on this VM
 fang 0.2.3 (blood)
-315:pub fn main() -> u8 {
+needle here

@@ -22,13 +22,54 @@ priv fn u64_str(n: u64) -> str {
     s
 }
 
-priv fn stdin_readable() -> bool needs { std.sys.Stdio, std.os.Libc } {
+priv fn push_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 { std.bytes.Bytes.push_byte(mut out, '0'); return }
+    let tmp: Vec<u8> = []
+    let x: u64 = n
+    while x > 0 {
+        tmp.push(('0' + (x % 10).to_u8()))
+        x = x / 10
+    }
+    let i: u64 = tmp.len()
+    while i > 0 {
+        i -= 1
+        std.bytes.Bytes.push_byte(mut out, tmp[i])
+    }
+}
+
+priv fn push_prefix(mut out: std.bytes.Bytes, path: str, show_name: bool, o: Opts, line_no: u64, col: u64, offset: u64, is_ctx: bool) {
+    let sep: u8 = if is_ctx { '-' } else { ':' }
+    if show_name {
+        std.bytes.Bytes.push_str(mut out, path)
+        std.bytes.Bytes.push_byte(mut out, sep)
+    }
+    let show_n: bool = o.line_number ?? false
+    if show_n || o.vimgrep || o.column {
+        push_u64(mut out, line_no)
+        std.bytes.Bytes.push_byte(mut out, sep)
+    }
+    if o.column || o.vimgrep {
+        push_u64(mut out, col)
+        std.bytes.Bytes.push_byte(mut out, sep)
+    }
+    if o.byte_offset {
+        push_u64(mut out, offset)
+        std.bytes.Bytes.push_byte(mut out, sep)
+    }
+}
+
+priv fn stdin_readable() -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Stdio.is_tty(0) { return false }
-    let st: std.sys.CStat = std.sys.zero_stat()
-    let ok: bool = try { std.os.Libc.fstat(0, mut st)? == 0 } catch { std.os.Errno { .. } => false }
-    if !ok { return false }
-    let kind: u16 = std.sys.stat_mode(st) & 0xF000u16
-    kind == 0x1000u16 || kind == 0x8000u16 || kind == 0xC000u16
+    if std.sys.stdin_stat() is .Some(st) {
+        if st.mode != 0u16 {
+            let kind: u16 = st.mode & 0xF000u16
+            return kind == 0x1000u16 || kind == 0x8000u16 || kind == 0xC000u16
+        }
+        // Windows and virtual layers may leave POSIX mode at 0. A non-tty file or
+        // pipe/socket still counts as implicit stdin; directories do not.
+        return st.kind is .File || st.kind is .Other
+    }
+    false
 }
 
 priv fn strip_dot_slash(path: str) -> str {
@@ -175,24 +216,29 @@ priv fn prefix(path: str, show_name: bool, o: Opts, line_no: u64, col: u64, offs
     s
 }
 
-priv fn emit_hit_line(path: str, show_name: bool, o: Opts, hit: Hit, engine: Engine) needs { std.sys.Stdio } {
+priv fn hit_line(data: [u8], hit: Hit) -> [u8] {
+    data[hit.start..hit.end]
+}
+
+priv fn emit_hit_line(path: str, show_name: bool, o: Opts, hit: Hit, engine: Engine, prep: Prepared, data: [u8]) needs { std.sys.Stdio } {
+    let line: [u8] = hit_line(data, hit)
     if o.only_matching && !o.invert {
         for sp in hit.spans {
-            let pfx: str = prefix(path, show_name, o, hit.line_no, sp.0 + 1, hit.offset + sp.0, false)
+            let pfx: str = prefix(path, show_name, o, hit.line_no, sp.0 + 1, map_off(prep, hit.offset + sp.0), false)
             let _ = write_str(pfx)
-            let piece: [u8] = hit.line.view_of()[sp.0..sp.1]
+            let piece: [u8] = line[sp.0..sp.1]
             let _ = write_bytes(piece)
             let _ = write_str("\n")
         }
         return
     }
-    let pfx: str = prefix(path, show_name, o, hit.line_no, hit.col, hit.offset, false)
+    let pfx: str = prefix(path, show_name, o, hit.line_no, hit.col, map_off(prep, hit.offset), false)
     let _ = write_str(pfx)
     if o.replace is .Some(tpl) && !o.invert {
-        let replaced: Vec<u8> = replace_line(engine, hit.line.view_of(), tpl)
+        let replaced: Vec<u8> = replace_line(engine, line, tpl)
         let _ = write_bytes(replaced.view_of())
     } else {
-        let _ = write_bytes(hit.line.view_of())
+        let _ = write_bytes(line)
     }
     let _ = write_str("\n")
 }
@@ -214,7 +260,7 @@ priv fn emit_json_file(path: str, data: Vec<u8>, fs: FileSearch, o: Opts, engine
         let rec: str = "{\"type\":\"match\",\"data\":{\"path\":"
         rec.push(json_text_field(std.bytes.of_str(path).view_of()))
         rec.push(",\"lines\":")
-        let line_nl: Vec<u8> = hit.line.clone()
+        let line_nl: Vec<u8> = data.slice(hit.start, hit.end)
         line_nl.push('\n')
         rec.push(json_text_field(line_nl.view_of()))
         rec.push(",\"line_number\":")
@@ -226,7 +272,7 @@ priv fn emit_json_file(path: str, data: Vec<u8>, fs: FileSearch, o: Opts, engine
             if i > 0 { rec.push(",") }
             let sp: (u64, u64) = hit.spans[i]
             rec.push("{\"match\":")
-            rec.push(json_text_field(hit.line.view_of()[sp.0..sp.1]))
+            rec.push(json_text_field(data.view_of()[hit.start + sp.0..hit.start + sp.1]))
             rec.push(",\"start\":")
             rec.push(u64_str(sp.0))
             rec.push(",\"end\":")
@@ -258,53 +304,93 @@ pub struct Prepared {
     pub decoded: Vec<u8>,
     pub fs: FileSearch,
     pub binary_nul: Option<u64>,
+    pub zip_error: bool,
+    pub bom_shift: u64,
+    pub utf16: bool,
+    pub utf16_be: bool,
+    pub raw: Vec<u8>,
+}
+
+priv fn empty_search() -> FileSearch {
+    FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .None, searched: false }
+}
+
+priv fn map_off(prep: Prepared, off: u64) -> u64 {
+    // ripgrep reports -b offsets in the decoded text. A stripped UTF-8 BOM still
+    // counts toward the original file offset; UTF-16 offsets stay in decoded bytes.
+    off + prep.bom_shift
 }
 
 priv fn prepare_file(f: str, o: Opts, engine: Engine, named: bool) -> Prepared needs { std.sys.Fs, std.sys.Stdio } {
     let raw_opt: Option<Vec<u8>> = read_input(f)
     if raw_opt is .None {
-        return Prepared { path: f.clone(), ok: false, decoded: [], fs: FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .None, searched: false }, binary_nul: .None }
+        return Prepared { path: f.clone(), ok: false, decoded: [], fs: empty_search(), binary_nul: .None, zip_error: false, bom_shift: 0, utf16: false, utf16_be: false, raw: [] }
     }
-    let raw: Vec<u8> = raw_opt.unwrap_or([])
-    let (unzipped, zip_ok) = maybe_decompress(f, raw, o.search_zip)
+    let raw_in: Vec<u8> = raw_opt.unwrap_or([])
+    let (unzipped, zip_ok) = maybe_decompress(f, raw_in, o.search_zip)
     if !zip_ok {
-        return Prepared { path: f.clone(), ok: false, decoded: [], fs: FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .None, searched: false }, binary_nul: .None }
+        return Prepared { path: f.clone(), ok: false, decoded: [], fs: empty_search(), binary_nul: .None, zip_error: true, bom_shift: 0, utf16: false, utf16_be: false, raw: [] }
     }
     let decoded_rec: Decoded = decode_bytes(unzipped, o.no_encoding)
     let decoded: Vec<u8> = decoded_rec.data
+    let bom_shift: u64 = decoded_rec.bom_shift
+    let utf16: bool = decoded_rec.utf16
     if !o.text {
         if looks_binary(decoded.view_of()) is .Some(nul_at) {
-            if !named && f != "-" {
-                return Prepared { path: f.clone(), ok: true, decoded: [], fs: FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .Some(nul_at), searched: false }, binary_nul: .None }
+            let explicit: bool = named || f == "-" || o.binary
+            if !explicit {
+                return Prepared { path: f.clone(), ok: true, decoded: [], fs: empty_search(), binary_nul: .None, zip_error: false, bom_shift, utf16, utf16_be: false, raw: [] }
             }
-            let fs0: FileSearch = search_bytes(engine, decoded.clone(), o)
-            return Prepared { path: f.clone(), ok: true, decoded, fs: fs0, binary_nul: .Some(nul_at) }
+            let fs_all: FileSearch = search_bytes(engine, decoded, o)
+            // UTF-16 is transcoded first, so a late NUL unit still prints matches
+            // from the decoded prefix. --json and context also need the matching lines.
+            let want_hits: bool = utf16 || o.json || o.before > 0 || o.after > 0
+            let hits: Vec<Hit> = if want_hits {
+                if o.json { fs_all.hits.clone() } else {
+                    let prefix: Vec<u8> = decoded.slice(0, nul_at)
+                    search_bytes(engine, prefix, o).hits
+                }
+            } else { [] }
+            let fs0: FileSearch = FileSearch {
+                hits,
+                match_count: fs_all.match_count,
+                matched_lines: fs_all.matched_lines,
+                binary_offset: .Some(nul_at),
+                searched: true,
+            }
+            let keep_dec: Vec<u8> = if want_hits { decoded } else { [] }
+            return Prepared { path: f.clone(), ok: true, decoded: keep_dec, fs: fs0, binary_nul: .Some(nul_at), zip_error: false, bom_shift, utf16, utf16_be: false, raw: [] }
         }
     }
-    let keep: bool = o.json || o.before > 0 || o.after > 0 || o.multiline
-    let fs: FileSearch = search_bytes(engine, decoded.clone(), o)
+    let fs: FileSearch = search_bytes(engine, decoded, o)
+    let keep: bool = fs.hits.len() > 0 || o.json || o.before > 0 || o.after > 0 || o.multiline
     let stored: Vec<u8> = if keep { decoded } else { [] }
-    Prepared { path: f.clone(), ok: true, decoded: stored, fs, binary_nul: .None }
+    Prepared { path: f.clone(), ok: true, decoded: stored, fs, binary_nul: .None, zip_error: false, bom_shift, utf16, utf16_be: false, raw: [] }
 }
 
-priv fn prepare_all(files: Vec<str>, o: Opts, engine: Engine, named: bool, workers: u64) -> Vec<Prepared> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if workers <= 1 || files.len() <= 1 {
+priv fn prepare_batch(files: Vec<str>, start: u64, end: u64, o: Opts, engine: Engine, named: bool, workers: u64) -> Vec<Prepared> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let nfiles: u64 = end - start
+    if workers <= 1 || nfiles <= 1 {
         let out: Vec<Prepared> = []
-        for f in files { out.push(prepare_file(f, o, engine, named)) }
+        let i: u64 = start
+        while i < end {
+            out.push(prepare_file(files[i], o, engine, named))
+            i += 1
+        }
         return out
     }
     let n: u64 = workers
     let chunks: Vec<Vec<Prepared>> = std.tasks.run_workers<Vec<Prepared>>(n, |wi: u64| -> Vec<Prepared> {
         let part: Vec<Prepared> = []
-        let i: u64 = wi
-        while i < files.len() {
+        let i: u64 = start + wi
+        while i < end {
             part.push(prepare_file(files[i], o, engine, named))
             i += n
         }
         part
     })
     let out: Vec<Prepared> = []
-    for i in 0..files.len() {
+    for i in 0..nfiles {
         let wi: u64 = i % n
         let slot: u64 = i / n
         out.push(chunks[wi][slot].clone())
@@ -373,37 +459,65 @@ pub fn main() -> u8 {
                 stn is .Some(sn) && sn.kind is .File
             }
             let workers: u64 = if o.threads == 0 { std.os.cpu_count() } else { o.threads }
-            let prepared: Vec<Prepared> = prepare_all(files, o, engine, named, workers)
+            let batch: u64 = if workers <= 1 { 16 } else { 48 }
+            let cursor: u64 = 0
+            while cursor < files.len() {
+            let end: u64 = if cursor + batch < files.len() { cursor + batch } else { files.len() }
+            let prepared: Vec<Prepared> = prepare_batch(files, cursor, end, o, engine, named, workers)
+            cursor = end
             for prep in prepared {
                 let f: str = prep.path.clone()
                 if !prep.ok { had_error = true; continue }
                 if !prep.fs.searched && prep.binary_nul is .None { continue }
-                let decoded: Vec<u8> = prep.decoded.clone()
+                let decoded: Vec<u8> = prep.decoded
                 files_searched += 1
+                let fs: FileSearch = prep.fs.clone()
+                let disp: str = if f == "-" { "<stdin>" } else { let d: str = display_path(r, f); if implicit_cwd { strip_dot_slash(d) } else { d } }
                 if prep.binary_nul is .Some(nul_at) {
-                    let fs0: FileSearch = prep.fs.clone()
-                    if fs0.matched_lines > 0 {
+                    let ctx: bool = o.before > 0 || o.after > 0
+                    let prefix_match: bool = fs.hits.len() > 0
+                    let matched: bool = if ctx && !prep.utf16 { prefix_match } else { fs.matched_lines > 0 }
+                    if matched {
+                        if o.quiet { return 0 }
+                        if o.files_with { print_path_only(disp, o); any_match = true; continue }
+                        if o.files_without { continue }
                         any_match = true
-                        if !o.quiet && !o.count && !o.count_matches && !o.files_with && !o.json {
+                        if o.count || o.count_matches {
+                            if show_name { let _ = write_str(disp); let _ = write_str(":") }
+                            let n0: u64 = if o.count_matches { fs.match_count } else { fs.matched_lines }
+                            let _ = write_str(u64_str(n0))
+                            let _ = write_str("\n")
+                            continue
+                        }
+                        if o.json {
+                            emit_json_file(disp, decoded, fs, o, engine)
+                            continue
+                        }
+                        if (prep.utf16 || ctx) && o.before == 0 && o.after == 0 {
+                            for hit in fs.hits {
+                                emit_hit_line(disp, show_name, o, hit, engine, prep, decoded.view_of())
+                            }
+                        }
+                        if ctx {
+                            emit_with_context(disp, show_name, o, decoded, engine, prep)
+                            continue
+                        }
+                        if !o.quiet && !o.count && !o.count_matches && !o.files_with {
+                            if show_name {
+                                let _ = write_str(disp)
+                                let _ = write_str(": ")
+                            }
                             let msg: str = "binary file matches (found \"\\0\" byte around offset "
                             msg.push(u64_str(nul_at))
                             msg.push(")\n")
                             let _ = write_str(msg)
-                        } else if o.count || o.count_matches || o.files_with {
-                            let disp0: str = if f == "-" { "<stdin>" } else { let d: str = display_path(r, f); if implicit_cwd { strip_dot_slash(d) } else { d } }
-                            if o.files_with { print_path_only(disp0, o) }
-                            else {
-                                if show_name { let _ = write_str(disp0); let _ = write_str(":") }
-                                let n0: u64 = if o.count_matches { fs0.match_count } else { fs0.matched_lines }
-                                let _ = write_str(u64_str(n0))
-                                let _ = write_str("\n")
-                            }
                         }
+                    } else if o.files_without {
+                        print_path_only(disp, o)
+                        any_match = true
                     }
                     continue
                 }
-                let fs: FileSearch = prep.fs.clone()
-                let disp: str = if f == "-" { "<stdin>" } else { let d: str = display_path(r, f); if implicit_cwd { strip_dot_slash(d) } else { d } }
                 if o.quiet {
                     if fs.matched_lines > 0 { return 0 }
                     continue
@@ -443,22 +557,42 @@ pub fn main() -> u8 {
                             write_str(":")
                             write_str(u64_str(sp.0 + 1))
                             write_str(":")
-                            write_bytes(hit.line.view_of())
+                            write_bytes(decoded.view_of()[hit.start..hit.end])
                             write_str("\n")
                         }
                     }
                     continue
                 }
-                // context: simple implementation without overlap merge of before/after across hits
                 if o.before > 0 || o.after > 0 {
-                    // fall back to printing matching lines only if context reconstruction is heavy;
-                    // reconstruct from decoded lines
-                    emit_with_context(disp, show_name, o, decoded, engine)
+                    emit_with_context(disp, show_name, o, decoded, engine, prep)
                     continue
                 }
+                let outb: std.bytes.Bytes = std.bytes.Bytes.new()
                 for hit in fs.hits {
-                    emit_hit_line(disp, show_name, o, hit, engine)
+                    if o.only_matching && !o.invert {
+                        for sp in hit.spans {
+                            push_prefix(mut outb, disp, show_name, o, hit.line_no, sp.0 + 1, map_off(prep, hit.offset + sp.0), false)
+                            std.bytes.Bytes.push_bytes(mut outb, decoded.view_of()[hit.start + sp.0..hit.start + sp.1])
+                            std.bytes.Bytes.push_byte(mut outb, '\n')
+                        }
+                    } else {
+                        push_prefix(mut outb, disp, show_name, o, hit.line_no, hit.col, map_off(prep, hit.offset), false)
+                        if o.replace is .Some(tpl) && !o.invert {
+                            let replaced: Vec<u8> = replace_line(engine, decoded.view_of()[hit.start..hit.end], tpl)
+                            std.bytes.Bytes.push_bytes(mut outb, replaced.view_of())
+                        } else {
+                            std.bytes.Bytes.push_bytes(mut outb, decoded.view_of()[hit.start..hit.end])
+                        }
+                        std.bytes.Bytes.push_byte(mut outb, '\n')
+                    }
+                    if outb.len() > 65536 {
+                        let _ = write_bytes(outb.view_of())
+                        outb.clear()
+                    }
                 }
+                if outb.len() > 0 { let _ = write_bytes(outb.view_of()) }
+            }
+            if o.quiet && any_match { return 0 }
             }
         }
 
@@ -471,7 +605,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn emit_with_context(path: str, show_name: bool, o: Opts, data: Vec<u8>, engine: Engine) needs { std.sys.Stdio } {
+priv fn emit_with_context(path: str, show_name: bool, o: Opts, data: Vec<u8>, engine: Engine, prep: Prepared) needs { std.sys.Stdio } {
     let view: [u8] = data.view_of()
     let lines: Vec<(u64, u64)> = []
     let start: u64 = 0
@@ -508,15 +642,16 @@ priv fn emit_with_context(path: str, show_name: bool, o: Opts, data: Vec<u8>, en
             line_no: li + 1,
             col: 1,
             offset: rec.0,
-            line: data.slice(rec.0, rec.1),
+            start: rec.0,
+            end: rec.1,
             spans: find_spans(engine, view[rec.0..rec.1]),
         }
         if is_match[li] {
-            emit_hit_line(path, show_name, o, hit, engine)
+            emit_hit_line(path, show_name, o, hit, engine, prep, data.view_of())
         } else {
-            let pfx: str = prefix(path, show_name, o, hit.line_no, 1, hit.offset, true)
+            let pfx: str = prefix(path, show_name, o, hit.line_no, 1, map_off(prep, hit.offset), true)
             let _ = write_str(pfx)
-            let _ = write_bytes(hit.line.view_of())
+            let _ = write_bytes(view[rec.0..rec.1])
             let _ = write_str("\n")
         }
     }

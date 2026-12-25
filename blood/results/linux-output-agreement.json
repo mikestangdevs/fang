@@ -76,7 +76,7 @@
     "blood_eq_fang": true
   },
   {
-    "workload": "PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE",
+    "workload": "alt",
     "rg_rc": 0,
     "rg_n": 537,
     "rg_sha": "68509877cbf6b93166f0a9f6d7e900a9985d08352bfab8f77d55c54a9f5936d2",
@@ -95,7 +95,7 @@
     "blood_eq_fang": true
   },
   {
-    "workload": "\\b\\w{10,}\\b",
+    "workload": "unicode",
     "rg_rc": 0,
     "rg_n": 22345489,
     "rg_sha": "a01c834f5e5fea3d292aad056c0d214582ec3e86db027efdd7ca5935318d0b1b",
@@ -114,7 +114,7 @@
     "blood_eq_fang": true
   },
   {
-    "workload": "-P (?<=EXPORT_SYMBOL\\()\\w+",
+    "workload": "pcre",
     "rg_rc": 0,
     "rg_n": 16709,
     "rg_sha": "1079e8786fafa62fa07917f4c4c098b4c0a4f09d0e7593cf32b0bbb2865788bd",
