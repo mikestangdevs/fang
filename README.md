@@ -4,7 +4,7 @@ Recursively search directories for regex patterns at SIMD speed. Written in [Rat
 
 A 2.4 MiB static binary with zero index required — faster than `ripgrep 16.0.0` on all **12/12** `torvalds/linux` workloads (up to **31.25x** on PCRE2), **7x–33x** faster on a 700 MB single file (~6 MB peak RAM vs ~707 MB), and **1.5x–16.4x** faster on `microsoft/vscode`.
 
-![fang v0.2.3 speed and peak ram vs ripgrep 16.0.0 on torvalds/linux, and vs ripgrep 16.0.0 and instantgrep v0.0.7 on golang/go](bench/results/fang-speed-ram-table-v0.2.3.png)
+![fang v0.2.3 speed and peak ram side by side vs ripgrep 16.0.0 and bgrep 0.1.9 on torvalds/linux, and vs ripgrep 16.0.0 and instantgrep v0.0.7 on golang/go](bench/results/fang-speed-ram-table-v0.2.3.png)
 
 Full tables, raw `hyperfine` logs, and single-file / `vscode` / `-z` results in [BENCHMARKS.md](BENCHMARKS.md).
 

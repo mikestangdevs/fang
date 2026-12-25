@@ -2,7 +2,7 @@
 
 fang 0.2.3 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https://github.com/sharkdp/hyperfine) 2.0.0.
 
-![fang v0.2.3 speed and peak ram vs ripgrep 16.0.0 on torvalds/linux, and vs ripgrep 16.0.0 and instantgrep v0.0.7 on golang/go](bench/results/fang-speed-ram-table-v0.2.3.png)
+![fang v0.2.3 speed and peak ram side by side vs ripgrep 16.0.0 and bgrep 0.1.9 on torvalds/linux, and vs ripgrep 16.0.0 and instantgrep v0.0.7 on golang/go](bench/results/fang-speed-ram-table-v0.2.3.png)
 
 Speed and peak ram table script: [`bench/table_v0.2.3.py`](bench/table_v0.2.3.py). The speed-only linux chart is kept at [`bench/results/fang-vs-rg-linux.png`](bench/results/fang-vs-rg-linux.png).
 
