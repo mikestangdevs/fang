@@ -31,8 +31,17 @@ priv fn stdin_readable() -> bool needs { std.sys.Stdio, std.os.Libc } {
     kind == 0x1000u16 || kind == 0x8000u16 || kind == 0xC000u16
 }
 
+priv fn strip_dot_slash(path: str) -> str {
+    if path.starts_with("./") { return path[2..path.len()].clone() }
+    path.clone()
+}
+
 priv fn display_path(root: str, path: str) -> str {
     if root == "." || root == "./" || root == ".//" {
+        // Implicit cwd searches print paths without a leading ./
+        if root == "." && !path.starts_with("./") && !path.starts_with("/") {
+            return path.clone()
+        }
         if path.starts_with("./") { return path.clone() }
         let s: str = "./"
         if path.starts_with(".") && path.len() > 1 && path.byte(1) == '/' {
@@ -64,12 +73,14 @@ priv fn walk_rec(o: Opts, root: str, dir: str, depth: u64, mut ig: walk.Ignore, 
         if name == "." || name == ".." { continue }
         if name == ".git" && !o.hidden { continue }
         let hidden: bool = is_hidden_name(name)
-        if hidden && !o.hidden && o.types.include.len() == 0 && o.globs.len() == 0 { continue }
         let path: str = if dir.ends_with("/") { let s: str = dir.clone(); s.push(name); s } else { std.path.join(dir, name) }
-        let st: std.sys.Stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { continue } }
-        let is_dir: bool = st.kind is .Dir
-        let is_file: bool = st.kind is .File
-        if st.kind is .Symlink {
+        let kind: std.sys.FileKind = .Other
+        for e in ents {
+            if e.name == name { kind = e.kind; break }
+        }
+        let is_dir: bool = kind is .Dir
+        let is_file: bool = kind is .File
+        if kind is .Symlink {
             if o.follow {
                 let st2: Option<std.sys.Stat> = (try std.sys.Fs.stat(path)).ok()
                 if st2 is .Some(s2) {
@@ -80,10 +91,20 @@ priv fn walk_rec(o: Opts, root: str, dir: str, depth: u64, mut ig: walk.Ignore, 
                 continue
             }
         }
-        if !o.no_ignore && path_ignored(ig, path, is_dir) { continue }
+        let verdict: Option<bool> = if o.no_ignore { .None } else { path_verdict(ig, path, is_dir) }
+        if verdict is .Some(true) { continue }
+        if hidden && !o.hidden && o.types.include.len() == 0 && o.globs.len() == 0 {
+            if !(verdict is .Some(false)) { continue }
+        }
         if is_dir {
             if o.max_depth is .Some(md) && depth + 1 > md { continue }
-            walk_rec(o, root, path, depth + 1, mut ig, in_repo, mut files)
+            let child_repo: bool = in_repo || has_git_local(path)
+            if has_git_local(path) && path != root {
+                let fresh: walk.Ignore = walk.Ignore.empty()
+                walk_rec(o, root, path, depth + 1, mut fresh, true, mut files)
+            } else {
+                walk_rec(o, root, path, depth + 1, mut ig, child_repo, mut files)
+            }
             continue
         }
         if !is_file { continue }
@@ -231,8 +252,68 @@ priv fn emit_json_file(path: str, data: Vec<u8>, fs: FileSearch, o: Opts, engine
     let _ = write_str(end)
 }
 
+pub struct Prepared {
+    pub path: str,
+    pub ok: bool,
+    pub decoded: Vec<u8>,
+    pub fs: FileSearch,
+    pub binary_nul: Option<u64>,
+}
+
+priv fn prepare_file(f: str, o: Opts, engine: Engine, named: bool) -> Prepared needs { std.sys.Fs, std.sys.Stdio } {
+    let raw_opt: Option<Vec<u8>> = read_input(f)
+    if raw_opt is .None {
+        return Prepared { path: f.clone(), ok: false, decoded: [], fs: FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .None, searched: false }, binary_nul: .None }
+    }
+    let raw: Vec<u8> = raw_opt.unwrap_or([])
+    let (unzipped, zip_ok) = maybe_decompress(f, raw, o.search_zip)
+    if !zip_ok {
+        return Prepared { path: f.clone(), ok: false, decoded: [], fs: FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .None, searched: false }, binary_nul: .None }
+    }
+    let decoded_rec: Decoded = decode_bytes(unzipped, o.no_encoding)
+    let decoded: Vec<u8> = decoded_rec.data
+    if !o.text {
+        if looks_binary(decoded.view_of()) is .Some(nul_at) {
+            if !named && f != "-" {
+                return Prepared { path: f.clone(), ok: true, decoded: [], fs: FileSearch { hits: [], match_count: 0, matched_lines: 0, binary_offset: .Some(nul_at), searched: false }, binary_nul: .None }
+            }
+            let fs0: FileSearch = search_bytes(engine, decoded.clone(), o)
+            return Prepared { path: f.clone(), ok: true, decoded, fs: fs0, binary_nul: .Some(nul_at) }
+        }
+    }
+    let keep: bool = o.json || o.before > 0 || o.after > 0 || o.multiline
+    let fs: FileSearch = search_bytes(engine, decoded.clone(), o)
+    let stored: Vec<u8> = if keep { decoded } else { [] }
+    Prepared { path: f.clone(), ok: true, decoded: stored, fs, binary_nul: .None }
+}
+
+priv fn prepare_all(files: Vec<str>, o: Opts, engine: Engine, named: bool, workers: u64) -> Vec<Prepared> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if workers <= 1 || files.len() <= 1 {
+        let out: Vec<Prepared> = []
+        for f in files { out.push(prepare_file(f, o, engine, named)) }
+        return out
+    }
+    let n: u64 = workers
+    let chunks: Vec<Vec<Prepared>> = std.tasks.run_workers<Vec<Prepared>>(n, |wi: u64| -> Vec<Prepared> {
+        let part: Vec<Prepared> = []
+        let i: u64 = wi
+        while i < files.len() {
+            part.push(prepare_file(files[i], o, engine, named))
+            i += n
+        }
+        part
+    })
+    let out: Vec<Prepared> = []
+    for i in 0..files.len() {
+        let wi: u64 = i % n
+        let slot: u64 = i / n
+        out.push(chunks[wi][slot].clone())
+    }
+    out
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
         let (o, err) = parse_args(args)
         if err.len() > 0 { eprint_err(err); return 2 }
@@ -254,13 +335,15 @@ pub fn main() -> u8 {
             if stdin_readable() { roots.push("-"); implicit_stdin = true }
             else { roots.push(".") }
         }
+        let implicit_cwd: bool = o.paths.len() == 0 && !implicit_stdin
 
         if o.files_list {
             let any: bool = false
             for r in roots {
                 let files: Vec<str> = collect_walk(o, r)
                 for f in files {
-                    print_path_only(display_path(r, f), o)
+                    let shown: str = display_path(r, f)
+                    print_path_only(if implicit_cwd { strip_dot_slash(shown) } else { shown }, o)
                     any = true
                 }
             }
@@ -285,43 +368,42 @@ pub fn main() -> u8 {
                 let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(r)).ok()
                 if st is .None { eprint_err("No such file or directory"); had_error = true; continue }
             }
-            for f in files {
-                let raw_opt: Option<Vec<u8>> = read_input(f)
-                if raw_opt is .None { had_error = true; continue }
-                let raw: Vec<u8> = raw_opt.unwrap_or([])
-                let decoded: Vec<u8> = decode_bytes(maybe_decompress(f, raw, o.search_zip), o.no_encoding)
+            let named: bool = r != "-" && files.len() == 1 && {
+                let stn: Option<std.sys.Stat> = (try std.sys.Fs.stat(r)).ok()
+                stn is .Some(sn) && sn.kind is .File
+            }
+            let workers: u64 = if o.threads == 0 { std.os.cpu_count() } else { o.threads }
+            let prepared: Vec<Prepared> = prepare_all(files, o, engine, named, workers)
+            for prep in prepared {
+                let f: str = prep.path.clone()
+                if !prep.ok { had_error = true; continue }
+                if !prep.fs.searched && prep.binary_nul is .None { continue }
+                let decoded: Vec<u8> = prep.decoded.clone()
                 files_searched += 1
-                let named: bool = r != "-" && files.len() == 1 && {
-                    let stn: Option<std.sys.Stat> = (try std.sys.Fs.stat(r)).ok()
-                    stn is .Some(sn) && sn.kind is .File
-                }
-                if !o.text {
-                    if looks_binary(decoded.view_of()) is .Some(nul_at) {
-                        if !named && f != "-" { continue }
-                        let fs0: FileSearch = search_bytes(engine, decoded.clone(), o)
-                        if fs0.matched_lines > 0 {
-                            any_match = true
-                            if !o.quiet && !o.count && !o.count_matches && !o.files_with && !o.json {
-                                let msg: str = "binary file matches (found \"\\0\" byte around offset "
-                                msg.push(u64_str(nul_at))
-                                msg.push(")\n")
-                                let _ = write_str(msg)
-                            } else if o.count || o.count_matches || o.files_with {
-                                let disp0: str = if f == "-" { "<stdin>" } else { display_path(r, f) }
-                                if o.files_with { print_path_only(disp0, o) }
-                                else {
-                                    if show_name { let _ = write_str(disp0); let _ = write_str(":") }
-                                    let n0: u64 = if o.count_matches { fs0.match_count } else { fs0.matched_lines }
-                                    let _ = write_str(u64_str(n0))
-                                    let _ = write_str("\n")
-                                }
+                if prep.binary_nul is .Some(nul_at) {
+                    let fs0: FileSearch = prep.fs.clone()
+                    if fs0.matched_lines > 0 {
+                        any_match = true
+                        if !o.quiet && !o.count && !o.count_matches && !o.files_with && !o.json {
+                            let msg: str = "binary file matches (found \"\\0\" byte around offset "
+                            msg.push(u64_str(nul_at))
+                            msg.push(")\n")
+                            let _ = write_str(msg)
+                        } else if o.count || o.count_matches || o.files_with {
+                            let disp0: str = if f == "-" { "<stdin>" } else { let d: str = display_path(r, f); if implicit_cwd { strip_dot_slash(d) } else { d } }
+                            if o.files_with { print_path_only(disp0, o) }
+                            else {
+                                if show_name { let _ = write_str(disp0); let _ = write_str(":") }
+                                let n0: u64 = if o.count_matches { fs0.match_count } else { fs0.matched_lines }
+                                let _ = write_str(u64_str(n0))
+                                let _ = write_str("\n")
                             }
                         }
-                        continue
                     }
+                    continue
                 }
-                let fs: FileSearch = search_bytes(engine, decoded, o)
-                let disp: str = if f == "-" { "<stdin>" } else { display_path(r, f) }
+                let fs: FileSearch = prep.fs.clone()
+                let disp: str = if f == "-" { "<stdin>" } else { let d: str = display_path(r, f); if implicit_cwd { strip_dot_slash(d) } else { d } }
                 if o.quiet {
                     if fs.matched_lines > 0 { return 0 }
                     continue

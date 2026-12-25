@@ -171,3 +171,9 @@ pub fn path_ignored(ig: walk.Ignore, path: str, is_dir: bool) -> bool {
     ig.ignored(path, if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File })
 }
 
+/// `Some(true)` ignored, `Some(false)` explicitly re-included, `None` unmatched.
+pub fn path_verdict(ig: walk.Ignore, path: str, is_dir: bool) -> Option<bool> {
+    if !ig.has_any_rules() { return .None }
+    ig.verdict(path, if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File })
+}
+

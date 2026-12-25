@@ -64,15 +64,24 @@ pub fn transcode_utf16(data: [u8], be: bool) -> Vec<u8> {
     out
 }
 
+pub struct Decoded {
+    pub data: Vec<u8>,
+    pub bom_shift: u64,
+}
+
 /// Decode a file's bytes the way fang does with encoding auto: strip UTF-8 BOM,
-/// or transcode UTF-16 when a UTF-16 BOM is present.
-pub fn decode_bytes(move raw: Vec<u8>, no_encoding: bool) -> Vec<u8> {
-    if no_encoding { return raw }
+/// or transcode UTF-16 when a UTF-16 BOM is present. `bom_shift` is added back
+/// to `-b` offsets for a stripped UTF-8 BOM so they match the original file.
+pub fn decode_bytes(move raw: Vec<u8>, no_encoding: bool) -> Decoded {
+    if no_encoding { return Decoded { data: raw, bom_shift: 0 } }
     if raw.len() >= 2 && raw[0] == 0xFFu8 && raw[1] == 0xFEu8 {
-        return transcode_utf16(raw.slice(2, raw.len()).view_of(), false)
+        return Decoded { data: transcode_utf16(raw.slice(2, raw.len()).view_of(), false), bom_shift: 0 }
     }
     if raw.len() >= 2 && raw[0] == 0xFEu8 && raw[1] == 0xFFu8 {
-        return transcode_utf16(raw.slice(2, raw.len()).view_of(), true)
+        return Decoded { data: transcode_utf16(raw.slice(2, raw.len()).view_of(), true), bom_shift: 0 }
     }
-    strip_utf8_bom(raw)
+    if raw.len() >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        return Decoded { data: raw.slice(3, raw.len()), bom_shift: 3 }
+    }
+    Decoded { data: raw, bom_shift: 0 }
 }

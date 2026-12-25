@@ -1,0 +1,6 @@
+linux-x64: built and executed on this VM
+linux-arm64: built; executed under qemu-aarch64-static -L /usr/aarch64-linux-gnu
+macos-arm64: blood build --target macos-arm64 failed at link (host ld cannot emit Mach-O)
+macos-x64: blood build --target macos-x64 failed (unsupported relocation)
+windows-x64: blood build failed: fstat is not available on x86_64-pc-windows-msvc
+windows-arm64: blood build failed: fstat is not available on aarch64-pc-windows-msvc

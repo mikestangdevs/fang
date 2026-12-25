@@ -125,6 +125,10 @@ pub struct Opts {
     pub help: bool,
     pub version: bool,
     pub pcre2_version: bool,
+    pub threads: u64,
+    pub sort_reverse: bool,
+    pub sort_mode: str,
+    pub binary: bool,
 }
 
 pub fn Opts.fresh() -> Opts {
@@ -139,7 +143,7 @@ pub fn Opts.fresh() -> Opts {
         no_ignore: false, hidden: false, text: false, search_zip: false, follow: false,
         max_depth: .None, sort_path: false, globs: [], types: TypeMatcher.new(),
         type_list: false, replace: .None, no_encoding: false, help: false, version: false,
-        pcre2_version: false,
+        pcre2_version: false, threads: 0, sort_reverse: false, sort_mode: "none", binary: false,
     }
 }
 
@@ -258,7 +262,7 @@ pub fn parse_args(args: Vec<str>) -> (Opts, str) needs { std.sys.Fs } {
         if a == "-z" || a == "--search-zip" { o.search_zip = true; i += 1; continue }
         if a == "--no-search-zip" { o.search_zip = false; i += 1; continue }
         if a == "--text" || a == "-a" { o.text = true; i += 1; continue }
-        if a == "--binary" { o.text = true; i += 1; continue }
+        if a == "--binary" { o.binary = true; i += 1; continue }
         if a == "--max-columns" || a == "-M" {
             if take_val(args.view_of(), i) is .Some(_) { i += 2; continue }
             return (o, "--max-columns requires a number")
@@ -358,12 +362,17 @@ pub fn parse_args(args: Vec<str>) -> (Opts, str) needs { std.sys.Fs } {
             return (o, "-d requires a number")
         }
         if a == "-j" || a == "--threads" {
-            if take_val(args.view_of(), i) is .Some(_) { i += 2; continue }
+            if take_val(args.view_of(), i) is .Some(v) {
+                if parse_u64(v) is .Some(n) { o.threads = n; i += 2; continue }
+                return (o, "invalid thread count")
+            }
             return (o, "--threads requires a number")
         }
         if a == "--sort" || a == "--sortr" {
             if take_val(args.view_of(), i) is .Some(v) {
-                o.sort_path = v == "path"
+                o.sort_mode = v.clone()
+                o.sort_reverse = a == "--sortr"
+                o.sort_path = v == "path" || v == "modified" || v == "accessed" || v == "created"
                 i += 2
                 continue
             }
@@ -374,8 +383,22 @@ pub fn parse_args(args: Vec<str>) -> (Opts, str) needs { std.sys.Fs } {
             return (o, "--color requires auto|always|never")
         }
         if a.starts_with("--color=") { i += 1; continue }
-        if a.starts_with("--sort=") { o.sort_path = after_eq(a, 7) == "path"; i += 1; continue }
-        if a.starts_with("--sortr=") { o.sort_path = after_eq(a, 8) == "path"; i += 1; continue }
+        if a.starts_with("--sort=") {
+            let v: str = after_eq(a, 7)
+            o.sort_mode = v.clone()
+            o.sort_reverse = false
+            o.sort_path = v == "path" || v == "modified" || v == "accessed" || v == "created"
+            i += 1
+            continue
+        }
+        if a.starts_with("--sortr=") {
+            let v: str = after_eq(a, 8)
+            o.sort_mode = v.clone()
+            o.sort_reverse = true
+            o.sort_path = v == "path" || v == "modified" || v == "accessed" || v == "created"
+            i += 1
+            continue
+        }
         if a.starts_with("--max-columns=") { i += 1; continue }
         if a == "-E" || a == "--encoding" {
             if take_val(args.view_of(), i) is .Some(v) {

@@ -1,2 +1,2 @@
 fang 0.2.3 (blood)
-234:pub fn main() -> u8 {
+315:pub fn main() -> u8 {

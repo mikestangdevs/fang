@@ -10,6 +10,6 @@ Package {
         Dep { name: "lz4", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/lz4" } }
         Dep { name: "brotli", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/brotli" } }
     ]
-    caps: [.Fs, .Env, .Stdio, .Tty, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Scheduler]
     ffi: Ffi {}
 }

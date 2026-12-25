@@ -1,0 +1,20 @@
+Benchmark 1: rg (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    2.051 s   ±   0.016 s      2.031 s   …   2.074 s
+  Memory       149.9 MiB ±     7.4 MiB    136.0 MiB …   157.7 MiB
+ 
+Benchmark 2: fang-rattle-0.2.3 (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    0.978 s   ±   0.006 s      0.972 s   …   0.991 s            -52.3%  (2.1x faster)
+  Memory       245.7 MiB ±     6.4 MiB    239.5 MiB …   259.2 MiB          +63.9%  (1.6x more)
+ 
+Benchmark 3: fang-blood (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time   39.173 s   ±   0.560 s     38.383 s   …  39.924 s          +1810.1%  (19.1x slower)
+  Memory      9653.8 MiB ±     0.1 MiB   9653.7 MiB …  9653.9 MiB        +6339.5%  (64.4x more)
+ 
+Benchmark 4: bgrep (7 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    1.380 s   ±   0.020 s      1.365 s   …   1.414 s            -32.7%  (1.5x faster)
+  Memory       229.2 MiB ±    14.2 MiB    204.2 MiB …   242.1 MiB          +52.9%  (1.5x more)
+ 

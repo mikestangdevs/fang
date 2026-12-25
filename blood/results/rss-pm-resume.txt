@@ -1,4 +1,7 @@
-TIME rg
-TIME fang
-TIME blood
-TIME bgrep
+command: PM_RESUME .
+cwd: /tmp/corpus/linux
+timer: /usr/bin/time -f rss_kb=%M elapsed=%e
+rg rss_kb=10352 elapsed=0.30
+fang-0.2.3 rss_kb=4132 elapsed=0.21
+fang-blood rss_kb=202064 elapsed=1.33
+bgrep rss_kb=42472 elapsed=0.22

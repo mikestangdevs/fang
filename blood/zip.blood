@@ -5,7 +5,7 @@ priv const MAX_OUT: u64 = 1_073_741_824
 
 pub fn zip_kind(path: str) -> str {
     if path.ends_with(".tar.gz") || path.ends_with(".tgz") || path.ends_with(".gz") { return "gz" }
-    if path.ends_with(".tar.zst") || path.ends_with(".tzst") || path.ends_with(".zst") { return "zst" }
+    if path.ends_with(".tar.zst") || path.ends_with(".tzst") || path.ends_with(".zst") || path.ends_with(".zstd") { return "zst" }
     if path.ends_with(".tbz2") || path.ends_with(".bz2") { return "bz2" }
     if path.ends_with(".txz") || path.ends_with(".xz") { return "xz" }
     if path.ends_with(".lzma") { return "lzma" }
@@ -120,18 +120,34 @@ pub fn decompress_bz2(data: [u8]) -> Option<Vec<u8>> {
     .None
 }
 
-pub fn maybe_decompress(path: str, move raw: Vec<u8>, search_zip: bool) -> Vec<u8> {
-    if !search_zip { return raw }
-    let kind: str = zip_kind(path)
-    if kind == "" { return raw }
+pub fn sniff_kind(path: str, data: [u8]) -> str {
+    let by_ext: str = zip_kind(path)
+    if by_ext != "" { return by_ext }
+    if data.len() >= 2 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8 { return "gz" }
+    if data.len() >= 4 && data[0] == 0x28u8 && data[1] == 0xB5u8 && data[2] == 0x2Fu8 && data[3] == 0xFDu8 { return "zst" }
+    if data.len() >= 6 && data[0] == 0xFDu8 && data[1] == 0x37u8 && data[2] == 0x7Au8 && data[3] == 0x58u8 && data[4] == 0x5Au8 && data[5] == 0x00u8 { return "xz" }
+    if data.len() >= 3 && data[0] == 'B' && data[1] == 'Z' && data[2] == 'h' { return "bz2" }
+    if data.len() >= 4 && data[0] == 0x04u8 && data[1] == 0x22u8 && data[2] == 0x4Du8 && data[3] == 0x18u8 { return "lz4" }
+    if data.len() >= 2 && data[0] == 0x1Fu8 && data[1] == 0x9Du8 { return "Z" }
+    ""
+}
+
+pub fn maybe_decompress(path: str, move raw: Vec<u8>, search_zip: bool) -> (Vec<u8>, bool) {
+    if !search_zip { return (raw, true) }
+    let kind: str = sniff_kind(path, raw.view_of())
+    if kind == "" { return (raw, true) }
     if kind == "Z" {
-        if decompress_z(raw.view_of()) is .Some(v) { return v }
-        return raw
+        if decompress_z(raw.view_of()) is .Some(v) { return (v, true) }
+        return (raw, false)
     }
     if kind == "bz2" {
-        if decompress_bz2(raw.view_of()) is .Some(v) { return v }
-        return raw
+        if decompress_bz2(raw.view_of()) is .Some(v) { return (v, true) }
+        return (raw, false)
     }
-    if decompress_kind(kind, raw.view_of()) is .Some(v) { return v }
-    raw
+    if kind == "lzma" {
+        if (try xz.decompress(raw.view_of(), MAX_OUT)).ok() is .Some(v) { return (v, true) }
+        return (raw, false)
+    }
+    if decompress_kind(kind, raw.view_of()) is .Some(v) { return (v, true) }
+    (raw, false)
 }

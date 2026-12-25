@@ -65,15 +65,15 @@
     "fang_n": 98264,
     "fang_sha": "2b0302114ad5faf36c11ea83d4c2fa31266ebeb5dc9b09e87f1ab6b0aeba9a3a",
     "blood_rc": 0,
-    "blood_n": 97787,
-    "blood_sha": "45e3036d4674fdb0de0b84b91cfef86512cfe24d608c268ac57a7dbd40820f12",
+    "blood_n": 98264,
+    "blood_sha": "2b0302114ad5faf36c11ea83d4c2fa31266ebeb5dc9b09e87f1ab6b0aeba9a3a",
     "bgrep_rc": 0,
     "bgrep_n": 98264,
     "bgrep_sha": "2b0302114ad5faf36c11ea83d4c2fa31266ebeb5dc9b09e87f1ab6b0aeba9a3a",
-    "blood_eq_rg": false,
+    "blood_eq_rg": true,
     "fang_eq_rg": true,
     "bgrep_eq_rg": true,
-    "blood_eq_fang": false
+    "blood_eq_fang": true
   },
   {
     "workload": "PM_RESUME|PM_SUSPEND|PM_HIBERNATE|PM_RESTORE",
@@ -103,15 +103,15 @@
     "fang_n": 22345489,
     "fang_sha": "a01c834f5e5fea3d292aad056c0d214582ec3e86db027efdd7ca5935318d0b1b",
     "blood_rc": 0,
-    "blood_n": 22342473,
-    "blood_sha": "e5ea18349dff79826283ddf84559568bbd05923df3660e2c203ca7d3b2db4166",
+    "blood_n": 22345489,
+    "blood_sha": "a01c834f5e5fea3d292aad056c0d214582ec3e86db027efdd7ca5935318d0b1b",
     "bgrep_rc": 0,
     "bgrep_n": 22345489,
     "bgrep_sha": "a01c834f5e5fea3d292aad056c0d214582ec3e86db027efdd7ca5935318d0b1b",
-    "blood_eq_rg": false,
+    "blood_eq_rg": true,
     "fang_eq_rg": true,
     "bgrep_eq_rg": true,
-    "blood_eq_fang": false
+    "blood_eq_fang": true
   },
   {
     "workload": "-P (?<=EXPORT_SYMBOL\\()\\w+",

@@ -29,7 +29,7 @@ pub fn compile_engine(o: Opts) -> Engine fails { regex.Refused } {
     let fold: bool = o.ignore_case || (o.smart_case && !o.case_sensitive && smart_case_on(o.patterns, o.fixed))
     let body: str = join_patterns(o.patterns, o.fixed)
     if o.line_regexp {
-        let t: str = "^(?:"
+        let t: str = "(?m)^(?:"
         t.push(body)
         t.push(")$")
         body = t
@@ -66,14 +66,18 @@ priv fn line_has_nul(data: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn find_spans_rx(m: regex.Matcher, line: [u8]) -> Vec<(u64, u64)> {
+priv fn spans_from_buf(all: buf<regex.Span>) -> Vec<(u64, u64)> {
     let spans: Vec<(u64, u64)> = []
-    let all: buf<regex.Span> = regex.pike_find_all_bytes(m, line)
     for i in 0..all.len() {
         let sp: regex.Span = all[i]
         spans.push((sp.lo, sp.hi))
     }
     spans
+}
+
+priv fn find_spans_rx(m: regex.Matcher, line: [u8], pike: bool) -> Vec<(u64, u64)> {
+    if pike { return spans_from_buf(regex.pike_find_all_bytes(m, line)) }
+    spans_from_buf(regex.find_all_bytes(m, line))
 }
 
 priv fn find_spans_pcre(m: regex.PcreMatcher, line: [u8]) -> Vec<(u64, u64)> {
@@ -90,10 +94,39 @@ priv fn find_spans_pcre(m: regex.PcreMatcher, line: [u8]) -> Vec<(u64, u64)> {
 }
 
 pub fn find_spans(e: Engine, line: [u8]) -> Vec<(u64, u64)> {
+    find_spans_mode(e, line, false)
+}
+
+pub fn find_spans_mode(e: Engine, line: [u8], pike: bool) -> Vec<(u64, u64)> {
     match e {
-        .Rx { m } => find_spans_rx(m, line),
+        .Rx { m } => find_spans_rx(m, line, pike),
         .Pcre { m } => find_spans_pcre(m, line),
     }
+}
+
+priv fn literal_spans(data: [u8], needle: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    if needle.len() == 0 { return spans }
+    let at: u64 = 0
+    while at <= data.len() {
+        let hit: u64 = std.bytes.find(data, at, data.len(), needle)
+        if hit >= data.len() { break }
+        spans.push((hit, hit + needle.len()))
+        at = hit + needle.len()
+        if needle.len() == 0 { break }
+    }
+    spans
+}
+
+priv fn line_index_at(lines: Vec<(u64, u64, u64)>, off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = lines.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if lines[mid].0 <= off { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    lo - 1
 }
 
 pub fn line_matches(e: Engine, line: [u8]) -> bool {
@@ -169,12 +202,29 @@ pub fn search_bytes(e: Engine, data: Vec<u8>, o: Opts) -> FileSearch {
         return FileSearch { hits, match_count, matched_lines, binary_offset: .None, searched: true }
     }
     let lines: Vec<(u64, u64, u64)> = split_lines(view)
-    let line_no: u64 = 1
-    for rec in lines {
+    let pike: bool = o.replace is .Some(_)
+    let fold: bool = o.ignore_case || (o.smart_case && !o.case_sensitive && smart_case_on(o.patterns, o.fixed))
+    let lit_fast: bool = o.fixed && o.patterns.len() == 1 && !fold && !o.word && !o.line_regexp && o.engine == 0
+    let all_spans: Vec<(u64, u64)> = if lit_fast { literal_spans(view, std.bytes.of_str(o.patterns[0]).view_of()) } else { [] }
+    let line_spans: Vec<Vec<(u64, u64)>> = []
+    for _i in 0..lines.len() { line_spans.push([]) }
+    if lit_fast {
+        for sp in all_spans {
+            if lines.len() == 0 { break }
+            let li: u64 = line_index_at(lines, sp.0)
+            if li < lines.len() {
+                let rec: (u64, u64, u64) = lines[li]
+                if sp.0 >= rec.0 && sp.1 <= rec.1 {
+                    line_spans[li].push((sp.0 - rec.0, sp.1 - rec.0))
+                }
+            }
+        }
+    }
+    for li in 0..lines.len() {
+        let rec: (u64, u64, u64) = lines[li]
         let start: u64 = rec.0
         let end: u64 = rec.1
-        let line: [u8] = view[start..end]
-        let spans: Vec<(u64, u64)> = find_spans(e, line)
+        let spans: Vec<(u64, u64)> = if lit_fast { line_spans[li].clone() } else { find_spans_mode(e, view[start..end], pike) }
         let matched: bool = spans.len() > 0
         if o.invert { matched = !matched }
         if o.max_count is .Some(0) { matched = false }
@@ -182,12 +232,10 @@ pub fn search_bytes(e: Engine, data: Vec<u8>, o: Opts) -> FileSearch {
             matched_lines += 1
             if o.invert { match_count += 1 } else { match_count += spans.len() }
             let col: u64 = if spans.len() > 0 { spans[0].0 + 1 } else { 1 }
-            let off: u64 = if o.only_matching && spans.len() > 0 { start + spans[0].0 } else { start }
-            let stored: Vec<u8> = data.slice(start, end)
-            hits.push(Hit { line_no, col, offset: off, line: stored, spans })
+            let off: u64 = start
+            hits.push(Hit { line_no: li + 1, col, offset: off, line: data.slice(start, end), spans })
             if o.max_count is .Some(mc) && matched_lines >= mc { break }
         }
-        line_no += 1
     }
     FileSearch { hits, match_count, matched_lines, binary_offset: .None, searched: true }
 }
@@ -201,24 +249,24 @@ pub fn bytes_to_str(data: [u8]) -> str {
 }
 
 pub fn json_escape(s: str) -> str {
-    let o: str = ""
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..s.len() {
         let b: u8 = s.byte(i)
-        if b == '"' { o.push("\\\"") }
-        else if b == '\\' { o.push("\\\\") }
-        else if b == '\n' { o.push("\\n") }
-        else if b == '\r' { o.push("\\r") }
-        else if b == '\t' { o.push("\\t") }
+        if b == '"' { o.push_str("\\\"") }
+        else if b == '\\' { o.push_str("\\\\") }
+        else if b == '\n' { o.push_str("\\n") }
+        else if b == '\r' { o.push_str("\\r") }
+        else if b == '\t' { o.push_str("\\t") }
         else if b < 0x20u8 {
-            o.push("\\u00")
+            o.push_str("\\u00")
             let hex: str = "0123456789abcdef"
-            o.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
-            o.push(hex[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1])
+            o.push_byte(hex.byte((b >> 4).to_u64()))
+            o.push_byte(hex.byte((b & 15u8).to_u64()))
         } else {
-            o.push(s[i..i + 1])
+            o.push_byte(b)
         }
     }
-    o
+    (try o.to_str()).unwrap_or("")
 }
 
 pub fn replace_line(e: Engine, line: [u8], tpl: str) -> Vec<u8> {
