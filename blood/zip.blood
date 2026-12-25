@@ -1,0 +1,137 @@
+/// In-process compressed-file decoding for `-z`. No external CLIs.
+namespace fang
+
+priv const MAX_OUT: u64 = 1_073_741_824
+
+pub fn zip_kind(path: str) -> str {
+    if path.ends_with(".tar.gz") || path.ends_with(".tgz") || path.ends_with(".gz") { return "gz" }
+    if path.ends_with(".tar.zst") || path.ends_with(".tzst") || path.ends_with(".zst") { return "zst" }
+    if path.ends_with(".tbz2") || path.ends_with(".bz2") { return "bz2" }
+    if path.ends_with(".txz") || path.ends_with(".xz") { return "xz" }
+    if path.ends_with(".lzma") { return "lzma" }
+    if path.ends_with(".tbz") { return "bz2" }
+    if path.ends_with(".lz4") { return "lz4" }
+    if path.ends_with(".br") { return "br" }
+    if path.ends_with(".Z") { return "Z" }
+    ""
+}
+
+pub fn decompress_kind(kind: str, data: [u8]) -> Option<Vec<u8>> {
+    if kind == "gz" {
+        return (try std.compress.gzip.decompress(data, MAX_OUT)).ok()
+    }
+    if kind == "zst" {
+        return (try std.compress.zstd.decompress(data, MAX_OUT)).ok()
+    }
+    if kind == "xz" {
+        return (try xz.decompress(data, MAX_OUT)).ok()
+    }
+    if kind == "lz4" {
+        return (try lz4.decompress_frame(data, MAX_OUT)).ok()
+    }
+    if kind == "br" {
+        return (try brotli.decompress(data, MAX_OUT)).ok()
+    }
+    .None
+}
+
+/// UNIX compress (.Z) LZW decoder. Returns `.None` on truncated or invalid input.
+pub fn decompress_z(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 3 { return .None }
+    if data[0] != 0x1Fu8 || data[1] != 0x9Du8 { return .None }
+    let flags: u8 = data[2]
+    let maxbits: u8 = flags & 0x1Fu8
+    if maxbits < 9u8 || maxbits > 16u8 { return .None }
+    let block: bool = (flags & 0x80u8) != 0u8
+    let maxmax: u64 = 1u64 << maxbits.to_u64()
+    let clear: u64 = 256
+    let first: u64 = if block { 257 } else { 256 }
+    let prefix: Vec<u64> = Vec.filled<u64>(maxmax, 0)
+    let suffix: Vec<u8> = Vec.filled<u8>(maxmax, 0)
+    for i in 0..256 { suffix[i] = i.to_u8() }
+    let nbits: u64 = 9
+    let next: u64 = first
+    let bitpos: u64 = 24
+    let bits_total: u64 = data.len() * 8
+    let out: Vec<u8> = []
+    let stack: Vec<u8> = []
+    let old: u64 = 0
+    let have_old: bool = false
+    let fin: u8 = 0
+    while bitpos + nbits <= bits_total {
+        let code: u64 = 0
+        for b in 0..nbits {
+            let bp: u64 = bitpos + b
+            let byte: u8 = data[bp / 8]
+            let bit: u8 = ((byte >> ((bp % 8).to_u8())) & 1u8)
+            if bit != 0u8 { code = code | (1u64 << b) }
+        }
+        bitpos += nbits
+        if block && code == clear {
+            nbits = 9
+            next = first
+            have_old = false
+            // skip to next nbits boundary relative to start of codes? classic compress
+            // aligns CLEAR to nbits groups from the start of the bitstream after header.
+            continue
+        }
+        if !have_old {
+            if code > 255 { return .None }
+            fin = code.to_u8()
+            out.push(fin)
+            old = code
+            have_old = true
+            continue
+        }
+        let in_code: u64 = code
+        if code == next && next < maxmax {
+            stack.push(fin)
+            code = old
+        } else if code >= next {
+            return .None
+        }
+        while code >= 256 {
+            if code >= maxmax { return .None }
+            stack.push(suffix[code])
+            code = prefix[code]
+            if stack.len() > maxmax { return .None }
+        }
+        fin = code.to_u8()
+        stack.push(fin)
+        while stack.len() > 0 {
+            let ch: u8 = stack.pop() catch { NotFound { .. } => 0u8 }
+            out.push(ch)
+        }
+        if next < maxmax {
+            prefix[next] = old
+            suffix[next] = fin
+            next += 1
+            if next == (1u64 << nbits) && nbits < maxbits.to_u64() { nbits += 1 }
+        }
+        old = in_code
+        if out.len() > MAX_OUT { return .None }
+    }
+    .Some(out)
+}
+
+/// Minimal bzip2 decoder is not implemented; callers treat `.None` as a decode miss.
+pub fn decompress_bz2(data: [u8]) -> Option<Vec<u8>> {
+    let _ = data
+    .None
+}
+
+pub fn maybe_decompress(path: str, move raw: Vec<u8>, search_zip: bool) -> Vec<u8> {
+    if !search_zip { return raw }
+    let kind: str = zip_kind(path)
+    if kind == "" { return raw }
+    if kind == "Z" {
+        if decompress_z(raw.view_of()) is .Some(v) { return v }
+        return raw
+    }
+    if kind == "bz2" {
+        if decompress_bz2(raw.view_of()) is .Some(v) { return v }
+        return raw
+    }
+    if decompress_kind(kind, raw.view_of()) is .Some(v) { return v }
+    raw
+}

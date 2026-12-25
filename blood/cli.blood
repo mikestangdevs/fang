@@ -1,0 +1,486 @@
+/// fang CLI flags, help, and argv parsing.
+namespace fang
+
+pub const VERSION: str = "fang 0.2.3 (blood)\n"
+
+pub const HELP: str = "fang 0.2.3 - fast parallel regex & literal search written in Blood
+
+USAGE:
+    fang [OPTIONS] <PATTERN> [PATH...]
+    fang [OPTIONS] -e <PATTERN>... [PATH...]
+    fang [OPTIONS] -f <FILE>... [PATH...]
+    fang [OPTIONS] --files [PATH...]
+
+PATTERN OPTIONS:
+    -e, --regexp <PATTERN>    Add a pattern to search for (repeatable)
+    -f, --file <FILE>         Read patterns from file, one per line
+    -F, --fixed-strings       Treat patterns as literal strings
+    -i, --ignore-case         Case-insensitive search
+    -s, --case-sensitive      Case-sensitive search (overrides -i/-S)
+    -S, --smart-case          Case-insensitive if pattern is all lowercase
+    -w, --word-regexp         Only show matches surrounded by word boundaries
+    -x, --line-regexp         Only show matches that match the entire line
+    -P, --pcre2               Enable PCRE2 matching (lookaround, backreferences, etc.)
+        --engine <ENGINE>     Regex engine: default, pcre2, or auto
+        --pcre2-version       Print PCRE2 compatibility version and exit
+    -U, --multiline           Enable matching across multiple lines
+        --multiline-dotall    Allow '.' to match '\\n' in multiline mode
+
+FILTERING OPTIONS:
+    -g, --glob <GLOB>         Include/exclude files matching glob (prefix '!' to exclude)
+        --iglob <GLOB>        Case-insensitive --glob
+    -t, --type <TYPE>         Only search files matching TYPE
+    -T, --type-not <TYPE>     Do not search files matching TYPE
+        --type-add <SPEC>     Add custom file type (e.g. 'web:*.{html,css}')
+        --type-list           Show all built-in file types
+        --no-ignore           Do not respect .gitignore / .ignore / .rgignore / .fgignore
+        --hidden, -.          Search hidden files and directories
+    -a, --text                Search binary files as if they were text
+    -z, --search-zip          Search compressed files (gz, bz2, xz, lz4, lzma, br, zst, Z)
+        --no-search-zip       Do not search compressed files (default)
+    -u, --unrestricted        -u: no-ignore, -uu: +hidden, -uuu: +binary
+    -L, --follow              Follow symbolic links (with cycle detection)
+        --no-follow           Do not follow symbolic links (default)
+    -d, --max-depth <N>       Descend at most N directory levels
+
+OUTPUT OPTIONS:
+    -c, --count               Show count of matching lines per file
+        --count-matches       Show total count of matches per file
+    -l, --files-with-matches  Only print paths with at least one match
+        --files-without-match Only print paths with no matches
+        --files               Print every file that would be searched
+    -v, --invert-match        Invert matching (select non-matching lines)
+    -o, --only-matching       Print only matched parts of matching lines
+    -n, --line-number         Show 1-based line numbers
+    -N, --no-line-number      Suppress line numbers
+        --column              Show 1-based column number of first match
+    -b, --byte-offset         Show 0-based byte offset of each match/line
+    -H, --with-filename       Always print file path prefix
+    -I, --no-filename         Never print file path prefix
+    -A, --after-context <N>   Show N lines after each match
+    -B, --before-context <N>  Show N lines before each match
+    -C, --context <N>         Show N lines before and after each match
+    -m, --max-count <N>       Limit matching lines per file to N
+    -r, --replace <TEXT>      Replace matches with TEXT ($$0, $$1, $$name)
+        --vimgrep             Show results in vim-compatible path:line:col:text format
+        --json                Print results in ripgrep-compatible NDJSON format
+        --color <WHEN>        Color output: auto, always, never
+        --heading             Print file path above matches
+        --no-heading          Print file path on each line
+    -0, --null                Print NUL byte after file paths
+    -q, --quiet               Do not print anything; exit 0 on first match
+        --stats               Print search statistics at the end
+        --sort <MODE>         Sort results (supports 'path')
+    -j, --threads <N>         Number of worker threads (default: CPU count)
+    -V, --version             Print version
+    -h, --help                Print help
+"
+
+pub struct Opts {
+    pub patterns: Vec<str>,
+    pub paths: Vec<str>,
+    pub fixed: bool,
+    pub ignore_case: bool,
+    pub smart_case: bool,
+    pub case_sensitive: bool,
+    pub word: bool,
+    pub line_regexp: bool,
+    pub multiline: bool,
+    pub dotall: bool,
+    pub engine: u8,
+    pub no_unicode: bool,
+    pub count: bool,
+    pub count_matches: bool,
+    pub files_with: bool,
+    pub files_without: bool,
+    pub files_list: bool,
+    pub invert: bool,
+    pub only_matching: bool,
+    pub vimgrep: bool,
+    pub json: bool,
+    pub quiet: bool,
+    pub stats: bool,
+    pub column: bool,
+    pub byte_offset: bool,
+    pub null_sep: bool,
+    pub line_number: Option<bool>,
+    pub with_filename: Option<bool>,
+    pub heading: Option<bool>,
+    pub before: u64,
+    pub after: u64,
+    pub max_count: Option<u64>,
+    pub unrestricted: u64,
+    pub no_ignore: bool,
+    pub hidden: bool,
+    pub text: bool,
+    pub search_zip: bool,
+    pub follow: bool,
+    pub max_depth: Option<u64>,
+    pub sort_path: bool,
+    pub globs: Vec<walk.Glob>,
+    pub types: TypeMatcher,
+    pub type_list: bool,
+    pub replace: Option<str>,
+    pub no_encoding: bool,
+    pub help: bool,
+    pub version: bool,
+    pub pcre2_version: bool,
+}
+
+pub fn Opts.fresh() -> Opts {
+    Opts {
+        patterns: [], paths: [], fixed: false, ignore_case: false, smart_case: false,
+        case_sensitive: false, word: false, line_regexp: false, multiline: false, dotall: false,
+        engine: 0, no_unicode: false, count: false, count_matches: false, files_with: false,
+        files_without: false, files_list: false, invert: false, only_matching: false,
+        vimgrep: false, json: false, quiet: false, stats: false, column: false,
+        byte_offset: false, null_sep: false, line_number: .None, with_filename: .None,
+        heading: .None, before: 0, after: 0, max_count: .None, unrestricted: 0,
+        no_ignore: false, hidden: false, text: false, search_zip: false, follow: false,
+        max_depth: .None, sort_path: false, globs: [], types: TypeMatcher.new(),
+        type_list: false, replace: .None, no_encoding: false, help: false, version: false,
+        pcre2_version: false,
+    }
+}
+
+pub fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn read_pattern_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.sys.Fs.read(path)?
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= data.len() {
+        if i == data.len() || data[i] == '\n' {
+            let end: u64 = i
+            let line_end: u64 = end
+            if line_end > start && data[line_end - 1] == '\r' { line_end = line_end - 1 }
+            let slice: [u8] = data.view_of()[start..line_end]
+            let text: str = (try std.text.from_utf8_slice(slice)).unwrap_or("")
+            if i < data.len() || start < data.len() { out.push(text) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn take_val(args: [str], i: u64) -> Option<str> {
+    if i + 1 >= args.len() { return .None }
+    .Some(args[i + 1].clone())
+}
+
+priv fn after_eq(a: str, prefix_len: u64) -> str {
+    a[prefix_len..a.len()].clone()
+}
+
+pub fn parse_args(args: Vec<str>) -> (Opts, str) needs { std.sys.Fs } {
+    let o: Opts = Opts.fresh()
+    let err: str = ""
+    let i: u64 = 0
+    let dashdash: bool = false
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if dashdash {
+            if o.patterns.len() == 0 && !o.files_list { o.patterns.push(a) } else { o.paths.push(a) }
+            i += 1
+            continue
+        }
+        if a == "--" { dashdash = true; i += 1; continue }
+        if a == "-h" || a == "--help" { o.help = true; i += 1; continue }
+        if a == "-V" || a == "--version" { o.version = true; i += 1; continue }
+        if a == "--pcre2-version" { o.pcre2_version = true; i += 1; continue }
+        if a == "--type-list" { o.type_list = true; i += 1; continue }
+        if a == "--fixed-strings" { o.fixed = true; i += 1; continue }
+        if a == "--ignore-case" { o.ignore_case = true; o.smart_case = false; i += 1; continue }
+        if a == "--case-sensitive" { o.ignore_case = false; o.smart_case = false; o.case_sensitive = true; i += 1; continue }
+        if a == "--smart-case" { o.smart_case = true; o.ignore_case = false; i += 1; continue }
+        if a == "--word-regexp" { o.word = true; i += 1; continue }
+        if a == "--line-regexp" { o.line_regexp = true; i += 1; continue }
+        if a == "--no-unicode" { o.no_unicode = true; i += 1; continue }
+        if a == "--unicode" { o.no_unicode = false; i += 1; continue }
+        if a == "-P" || a == "--pcre2" { o.engine = 1; i += 1; continue }
+        if a == "--no-pcre2" { o.engine = 0; i += 1; continue }
+        if a == "--auto-hybrid-regex" { o.engine = 2; i += 1; continue }
+        if a == "--engine" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if v == "default" { o.engine = 0 }
+                else if v == "pcre2" { o.engine = 1 }
+                else if v == "auto" { o.engine = 2 }
+                else { return (o, "unrecognized regex engine") }
+                i += 2
+                continue
+            }
+            return (o, "--engine requires a value (default, pcre2, auto)")
+        }
+        if a.starts_with("--engine=") {
+            let v: str = after_eq(a, 9)
+            if v == "default" { o.engine = 0 }
+            else if v == "pcre2" { o.engine = 1 }
+            else if v == "auto" { o.engine = 2 }
+            else { return (o, "unrecognized regex engine") }
+            i += 1
+            continue
+        }
+        if a == "--multiline" { o.multiline = true; i += 1; continue }
+        if a == "--multiline-dotall" { o.multiline = true; o.dotall = true; i += 1; continue }
+        if a == "--count" { o.count = true; i += 1; continue }
+        if a == "--count-matches" { o.count_matches = true; i += 1; continue }
+        if a == "--files-with-matches" { o.files_with = true; i += 1; continue }
+        if a == "--files-without-match" { o.files_without = true; i += 1; continue }
+        if a == "--files" { o.files_list = true; i += 1; continue }
+        if a == "--invert-match" { o.invert = true; i += 1; continue }
+        if a == "--only-matching" { o.only_matching = true; i += 1; continue }
+        if a == "--vimgrep" { o.vimgrep = true; i += 1; continue }
+        if a == "--json" { o.json = true; i += 1; continue }
+        if a == "--quiet" { o.quiet = true; i += 1; continue }
+        if a == "--stats" { o.stats = true; i += 1; continue }
+        if a == "--column" { o.column = true; i += 1; continue }
+        if a == "--byte-offset" { o.byte_offset = true; i += 1; continue }
+        if a == "--null" { o.null_sep = true; i += 1; continue }
+        if a == "--line-number" { o.line_number = .Some(true); i += 1; continue }
+        if a == "--no-line-number" { o.line_number = .Some(false); i += 1; continue }
+        if a == "--with-filename" { o.with_filename = .Some(true); i += 1; continue }
+        if a == "--no-filename" { o.with_filename = .Some(false); i += 1; continue }
+        if a == "--heading" { o.heading = .Some(true); i += 1; continue }
+        if a == "--no-heading" { o.heading = .Some(false); i += 1; continue }
+        if a == "--no-ignore" { o.no_ignore = true; i += 1; continue }
+        if a == "--hidden" { o.hidden = true; i += 1; continue }
+        if a == "-z" || a == "--search-zip" { o.search_zip = true; i += 1; continue }
+        if a == "--no-search-zip" { o.search_zip = false; i += 1; continue }
+        if a == "--text" || a == "-a" { o.text = true; i += 1; continue }
+        if a == "--binary" { o.text = true; i += 1; continue }
+        if a == "--max-columns" || a == "-M" {
+            if take_val(args.view_of(), i) is .Some(_) { i += 2; continue }
+            return (o, "--max-columns requires a number")
+        }
+        if a == "--max-columns-preview" { i += 1; continue }
+        if a == "--include-zero" || a == "--passthru" || a == "--trim" { i += 1; continue }
+        if a == "--follow" { o.follow = true; i += 1; continue }
+        if a == "--no-follow" { o.follow = false; i += 1; continue }
+        if a == "--no-hidden" { o.hidden = false; i += 1; continue }
+        if a == "--unrestricted" { o.unrestricted += 1; i += 1; continue }
+        if a == "-e" || a == "--regexp" {
+            if take_val(args.view_of(), i) is .Some(v) { o.patterns.push(v); i += 2; continue }
+            return (o, "--regexp requires a pattern")
+        }
+        if a.starts_with("--regexp=") { o.patterns.push(after_eq(a, 9)); i += 1; continue }
+        if a == "-f" || a == "--file" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                let got: Vec<str> = read_pattern_file(v) catch { std.sys.IoError { .. } => { return (o, "could not open pattern file") } }
+                for p in got { o.patterns.push(p.clone()) }
+                i += 2
+                continue
+            }
+            return (o, "--file requires a path")
+        }
+        if a == "-g" || a == "--glob" {
+            if take_val(args.view_of(), i) is .Some(v) { o.globs.push(walk.Glob.parse(v)); i += 2; continue }
+            return (o, "--glob requires a pattern")
+        }
+        if a.starts_with("--glob=") { o.globs.push(walk.Glob.parse(after_eq(a, 7))); i += 1; continue }
+        if a == "--iglob" {
+            if take_val(args.view_of(), i) is .Some(v) { o.globs.push(walk.Glob.parse_case_insensitive(v)); i += 2; continue }
+            return (o, "--iglob requires a pattern")
+        }
+        if a == "-t" || a == "--type" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if !o.types.has_type(v) { return (o, "unrecognized file type") }
+                o.types.include.push(v)
+                i += 2
+                continue
+            }
+            return (o, "--type requires a type name")
+        }
+        if a == "-T" || a == "--type-not" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if !o.types.has_type(v) { return (o, "unrecognized file type") }
+                o.types.exclude.push(v)
+                i += 2
+                continue
+            }
+            return (o, "--type-not requires a type name")
+        }
+        if a == "--type-add" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if !o.types.add_spec(v) { return (o, "invalid --type-add spec") }
+                i += 2
+                continue
+            }
+            return (o, "--type-add requires a spec")
+        }
+        if a == "-r" || a == "--replace" {
+            if take_val(args.view_of(), i) is .Some(v) { o.replace = .Some(v); i += 2; continue }
+            return (o, "--replace requires a template")
+        }
+        if a == "-A" || a == "--after-context" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if parse_u64(v) is .Some(n) { o.after = n; i += 2; continue }
+                return (o, "invalid -A value")
+            }
+            return (o, "-A requires a number")
+        }
+        if a == "-B" || a == "--before-context" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if parse_u64(v) is .Some(n) { o.before = n; i += 2; continue }
+                return (o, "invalid -B value")
+            }
+            return (o, "-B requires a number")
+        }
+        if a == "-C" || a == "--context" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if parse_u64(v) is .Some(n) { o.before = n; o.after = n; i += 2; continue }
+                return (o, "invalid -C value")
+            }
+            return (o, "-C requires a number")
+        }
+        if a == "-m" || a == "--max-count" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if parse_u64(v) is .Some(n) { o.max_count = .Some(n); i += 2; continue }
+                return (o, "invalid -m value")
+            }
+            return (o, "-m requires a number")
+        }
+        if a == "-d" || a == "--max-depth" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                if parse_u64(v) is .Some(n) { o.max_depth = .Some(n); i += 2; continue }
+                return (o, "invalid --max-depth value")
+            }
+            return (o, "-d requires a number")
+        }
+        if a == "-j" || a == "--threads" {
+            if take_val(args.view_of(), i) is .Some(_) { i += 2; continue }
+            return (o, "--threads requires a number")
+        }
+        if a == "--sort" || a == "--sortr" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                o.sort_path = v == "path"
+                i += 2
+                continue
+            }
+            return (o, "--sort requires a mode")
+        }
+        if a == "--color" {
+            if take_val(args.view_of(), i) is .Some(_) { i += 2; continue }
+            return (o, "--color requires auto|always|never")
+        }
+        if a.starts_with("--color=") { i += 1; continue }
+        if a.starts_with("--sort=") { o.sort_path = after_eq(a, 7) == "path"; i += 1; continue }
+        if a.starts_with("--sortr=") { o.sort_path = after_eq(a, 8) == "path"; i += 1; continue }
+        if a.starts_with("--max-columns=") { i += 1; continue }
+        if a == "-E" || a == "--encoding" {
+            if take_val(args.view_of(), i) is .Some(v) {
+                o.no_encoding = v == "none"
+                i += 2
+                continue
+            }
+            return (o, "--encoding requires a value")
+        }
+        if a.starts_with("-") && a.len() > 1 && !a.starts_with("--") {
+            let k: u64 = 1
+            while k < a.len() {
+                let c: u8 = a.byte(k)
+                if c == 'F' { o.fixed = true }
+                else if c == 'i' { o.ignore_case = true; o.smart_case = false }
+                else if c == 's' { o.ignore_case = false; o.smart_case = false; o.case_sensitive = true }
+                else if c == 'S' { o.smart_case = true; o.ignore_case = false }
+                else if c == 'w' { o.word = true }
+                else if c == 'x' { o.line_regexp = true }
+                else if c == 'U' { o.multiline = true }
+                else if c == 'c' { o.count = true }
+                else if c == 'l' { o.files_with = true }
+                else if c == 'v' { o.invert = true }
+                else if c == 'o' { o.only_matching = true }
+                else if c == 'n' { o.line_number = .Some(true) }
+                else if c == 'N' { o.line_number = .Some(false) }
+                else if c == 'H' { o.with_filename = .Some(true) }
+                else if c == 'I' { o.with_filename = .Some(false) }
+                else if c == 'b' { o.byte_offset = true }
+                else if c == '0' { o.null_sep = true }
+                else if c == 'q' { o.quiet = true }
+                else if c == 'L' { o.follow = true }
+                else if c == '.' { o.hidden = true }
+                else if c == 'u' { o.unrestricted += 1 }
+                else if c == 'a' { o.text = true }
+                else if c == 'z' { o.search_zip = true }
+                else if c == 'P' { o.engine = 1 }
+                else if c == 'A' || c == 'B' || c == 'C' || c == 'm' || c == 'd' || c == 'e' || c == 'g' || c == 't' || c == 'T' || c == 'r' || c == 'f' || c == 'j' {
+                    let rest: str = if k + 1 < a.len() { a[k + 1..a.len()].clone() } else { "" }
+                    let val: str = rest
+                    if val.len() == 0 {
+                        if take_val(args.view_of(), i) is .Some(v) { val = v; i += 1 } else { return (o, "flag requires a value") }
+                    }
+                    if c == 'A' { if parse_u64(val) is .Some(n) { o.after = n } else { return (o, "invalid -A value") } }
+                    else if c == 'B' { if parse_u64(val) is .Some(n) { o.before = n } else { return (o, "invalid -B value") } }
+                    else if c == 'C' { if parse_u64(val) is .Some(n) { o.before = n; o.after = n } else { return (o, "invalid -C value") } }
+                    else if c == 'm' { if parse_u64(val) is .Some(n) { o.max_count = .Some(n) } else { return (o, "invalid -m value") } }
+                    else if c == 'd' { if parse_u64(val) is .Some(n) { o.max_depth = .Some(n) } else { return (o, "invalid --max-depth value") } }
+                    else if c == 'e' { o.patterns.push(val) }
+                    else if c == 'g' { o.globs.push(walk.Glob.parse(val)) }
+                    else if c == 't' {
+                        if !o.types.has_type(val) { return (o, "unrecognized file type") }
+                        o.types.include.push(val)
+                    }
+                    else if c == 'T' {
+                        if !o.types.has_type(val) { return (o, "unrecognized file type") }
+                        o.types.exclude.push(val)
+                    }
+                    else if c == 'r' { o.replace = .Some(val) }
+                    else if c == 'f' {
+                        let got: Vec<str> = read_pattern_file(val) catch { std.sys.IoError { .. } => { return (o, "could not open pattern file") } }
+                        for p in got { o.patterns.push(p.clone()) }
+                    }
+                    k = a.len()
+                    continue
+                } else {
+                    return (o, "unrecognized flag")
+                }
+                k += 1
+            }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") && a != "-" { return (o, "unrecognized flag") }
+        if o.patterns.len() == 0 && !o.files_list { o.patterns.push(a) } else { o.paths.push(a) }
+        i += 1
+    }
+    if o.unrestricted >= 1 { o.no_ignore = true }
+    if o.unrestricted >= 2 { o.hidden = true }
+    if o.unrestricted >= 3 { o.text = true }
+    (o, err)
+}
+
+pub fn escape_fixed(p: str) -> str {
+    let s: str = ""
+    for i in 0..p.len() {
+        let b: u8 = p.byte(i)
+        if b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$' {
+            s.push("\\")
+        }
+        s.push(p[i..i + 1])
+    }
+    s
+}
+
+pub fn smart_case_on(patterns: Vec<str>, fixed: bool) -> bool {
+    let any_lit: bool = false
+    let any_up: bool = false
+    for p in patterns {
+        if p.len() > 0 { any_lit = true }
+        for i in 0..p.len() {
+            let b: u8 = p.byte(i)
+            if b >= 'A' && b <= 'Z' { any_up = true }
+        }
+        let _ = fixed
+    }
+    any_lit && !any_up
+}

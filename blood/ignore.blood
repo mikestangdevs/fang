@@ -1,0 +1,173 @@
+/// `.fgignore` overlay: fang's own ignore file, highest precedence over other ignore sources.
+namespace fang
+
+priv fn parent_of(path: str) -> str {
+    let last: u64 = 0
+    let found: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last = i; found = true }
+    }
+    if !found { return "" }
+    if last == 0 { return "/" }
+    path[0..last].clone()
+}
+
+priv fn join2(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    if a.ends_with("/") {
+        let s: str = a.clone()
+        s.push(b)
+        return s
+    }
+    std.path.join(a, b)
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let present: bool = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !present { return .None }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn abs_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return path.clone() }
+    let cwd: str = std.sys.Env.var("PWD") ?? "."
+    if path == "." { return cwd }
+    join2(cwd, path)
+}
+
+/// Collect `.fgignore` bodies from `dir` and every ancestor, nearest last.
+pub fn load_fgignore_rules(root: str) -> walk.Ignore needs { std.sys.Fs, std.sys.Env } {
+    let ig: walk.Ignore = walk.Ignore.empty()
+    let dir: str = abs_path(root)
+    let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(root)).ok()
+    if st is .Some(s) && s.kind is .File { dir = parent_of(dir) }
+    let chain: Vec<str> = []
+    let cur: str = dir
+    while cur.len() > 0 {
+        chain.push(cur.clone())
+        let p: str = parent_of(cur)
+        if p == cur { break }
+        if p.len() == 0 { break }
+        cur = p
+        if cur == "/" { chain.push("/"); break }
+    }
+    // ancestors first (far), then nearer
+    let i: u64 = chain.len()
+    while i > 0 {
+        i -= 1
+        let d: str = chain[i].clone()
+        let fp: str = join2(d, ".fgignore")
+        if read_text_opt(fp) is .Some(text) {
+            ig.add_tiered(d, walk.BaseKind.Ancestor, text, walk.Tier.FdIgnore)
+        }
+    }
+    ig
+}
+
+pub fn load_dir_fgignore(mut ig: walk.Ignore, dir: str) needs { std.sys.Fs } {
+    let fp: str = join2(dir, ".fgignore")
+    if read_text_opt(fp) is .Some(text) {
+        ig.add_tiered(dir, walk.BaseKind.UnderRoot, text, walk.Tier.FdIgnore)
+    }
+}
+
+pub fn fg_ignored(ig: walk.Ignore, path: str, is_dir: bool) -> bool {
+    let kind: walk.EntryKind = if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
+    ig.ignored(path, kind)
+}
+
+/// True when any ancestor directory of `path` is ignored by `.fgignore`.
+pub fn fg_path_ignored(ig: walk.Ignore, path: str) -> bool needs { std.sys.Env } {
+    if !ig.has_any_rules() { return false }
+    if fg_ignored(ig, path, false) { return true }
+    let abs: str = abs_path(path)
+    if abs != path && fg_ignored(ig, abs, false) { return true }
+    let cur: str = parent_of(abs)
+    while cur.len() > 0 {
+        if fg_ignored(ig, cur, true) { return true }
+        let p: str = parent_of(cur)
+        if p == cur { break }
+        cur = p
+        if cur == "/" { break }
+    }
+    false
+}
+
+pub fn glob_allows(globs: Vec<walk.Glob>, rel: str) -> bool {
+    if globs.len() == 0 { return true }
+    walk.allowed(globs, rel, walk.EntryKind.File)
+}
+
+pub fn is_hidden_name(name: str) -> bool {
+    name.starts_with(".") && name != "." && name != ".."
+}
+
+priv fn has_git(dir: str) -> bool needs { std.sys.Fs } {
+    let g: str = join2(dir, ".git")
+    std.sys.Fs.exists(g) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn repo_here_or_above(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cur: str = dir.clone()
+    if cur.len() == 0 { cur = "." }
+    while cur.len() > 0 {
+        if has_git(cur) { return true }
+        let p: str = parent_of(cur)
+        if p == cur { break }
+        if p.len() == 0 {
+            if cur != "." && has_git(".") { return true }
+            break
+        }
+        cur = p
+    }
+    false
+}
+
+priv fn add_if(mut ig: walk.Ignore, dir: str, name: str, tier: walk.Tier) needs { std.sys.Fs } {
+    let fp: str = join2(dir, name)
+    if read_text_opt(fp) is .Some(text) {
+        ig.add_tiered(dir, walk.BaseKind.UnderRoot, text, tier)
+    }
+}
+
+pub fn load_dir_ignores(mut ig: walk.Ignore, dir: str, in_repo: bool) needs { std.sys.Fs } {
+    if in_repo {
+        add_if(mut ig, dir, ".gitignore", walk.Tier.Gitignore)
+        let excl: str = join2(join2(dir, ".git"), "info/exclude")
+        if read_text_opt(excl) is .Some(text) {
+            ig.add_tiered(dir, walk.BaseKind.UnderRoot, text, walk.Tier.Exclude)
+        }
+    }
+    add_if(mut ig, dir, ".ignore", walk.Tier.Ignore)
+    add_if(mut ig, dir, ".rgignore", walk.Tier.Rgignore)
+    add_if(mut ig, dir, ".fgignore", walk.Tier.FdIgnore)
+}
+
+pub fn load_ancestor_ignores(root: str) -> walk.Ignore needs { std.sys.Fs, std.sys.Env } {
+    let ig: walk.Ignore = walk.Ignore.empty()
+    let dir: str = root.clone()
+    let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(root)).ok()
+    if st is .Some(s) && (s.kind is .File) { dir = parent_of(dir) }
+    let in_repo: bool = repo_here_or_above(if dir.len() == 0 { "." } else { dir.clone() })
+    let chain: Vec<str> = []
+    let cur: str = parent_of(if dir.len() == 0 { "." } else { dir.clone() })
+    while cur.len() > 0 {
+        chain.push(cur.clone())
+        let p: str = parent_of(cur)
+        if p == cur || p.len() == 0 { break }
+        cur = p
+        if cur == "/" { chain.push("/"); break }
+    }
+    let i: u64 = chain.len()
+    while i > 0 {
+        i -= 1
+        load_dir_ignores(mut ig, chain[i], in_repo)
+    }
+    ig
+}
+
+pub fn path_ignored(ig: walk.Ignore, path: str, is_dir: bool) -> bool {
+    if !ig.has_any_rules() { return false }
+    ig.ignored(path, if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File })
+}
+

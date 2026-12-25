@@ -1,0 +1,187 @@
+[
+  {
+    "file": "01-literal.json",
+    "workload": null,
+    "tools": {
+      "rg": {
+        "median_s": 0.27920464100000003,
+        "median_ms": 279.20464100000004,
+        "median_rss_bytes": 10502144.0,
+        "median_rss_mib": 10.015625
+      },
+      "fang-rattle-0.2.3": {
+        "median_s": 0.20620986900000002,
+        "median_ms": 206.20986900000003,
+        "median_rss_bytes": 4149248.0,
+        "median_rss_mib": 3.95703125
+      },
+      "fang-blood": {
+        "median_s": 7.60921943,
+        "median_ms": 7609.219429999999,
+        "median_rss_bytes": 44670976.0,
+        "median_rss_mib": 42.6015625
+      },
+      "bgrep": {
+        "median_s": 0.21213320200000002,
+        "median_ms": 212.133202,
+        "median_rss_bytes": 49065984.0,
+        "median_rss_mib": 46.79296875
+      }
+    },
+    "rg_over_blood": 0.04,
+    "fang_over_blood": 0.03,
+    "bgrep_over_blood": 0.03,
+    "rg_over_fang": 1.35,
+    "rg_over_bgrep": 1.32,
+    "blood_rss_over_rg": 4.25,
+    "rg_rss_over_blood": 0.24
+  },
+  {
+    "file": "02-literal-n.json",
+    "workload": null,
+    "tools": {
+      "rg": {
+        "median_s": 0.291541125,
+        "median_ms": 291.541125,
+        "median_rss_bytes": 10502144.0,
+        "median_rss_mib": 10.015625
+      },
+      "fang-rattle-0.2.3": {
+        "median_s": 0.209933361,
+        "median_ms": 209.93336100000002,
+        "median_rss_bytes": 4063232.0,
+        "median_rss_mib": 3.875
+      },
+      "fang-blood": {
+        "median_s": 7.61151068,
+        "median_ms": 7611.51068,
+        "median_rss_bytes": 44675072.0,
+        "median_rss_mib": 42.60546875
+      },
+      "bgrep": {
+        "median_s": 0.22044466000000001,
+        "median_ms": 220.44466000000003,
+        "median_rss_bytes": 44290048.0,
+        "median_rss_mib": 42.23828125
+      }
+    },
+    "rg_over_blood": 0.04,
+    "fang_over_blood": 0.03,
+    "bgrep_over_blood": 0.03,
+    "rg_over_fang": 1.39,
+    "rg_over_bgrep": 1.32,
+    "blood_rss_over_rg": 4.25,
+    "rg_rss_over_blood": 0.24
+  },
+  {
+    "file": "03-literal-n-i.json",
+    "workload": null,
+    "tools": {
+      "rg": {
+        "median_s": 0.32249373600000003,
+        "median_ms": 322.493736,
+        "median_rss_bytes": 10563584.0,
+        "median_rss_mib": 10.07421875
+      },
+      "fang-rattle-0.2.3": {
+        "median_s": 0.226871398,
+        "median_ms": 226.871398,
+        "median_rss_bytes": 4268032.0,
+        "median_rss_mib": 4.0703125
+      },
+      "fang-blood": {
+        "median_s": 7.819096336,
+        "median_ms": 7819.0963360000005,
+        "median_rss_bytes": 44806144.0,
+        "median_rss_mib": 42.73046875
+      },
+      "bgrep": {
+        "median_s": 0.254942135,
+        "median_ms": 254.942135,
+        "median_rss_bytes": 44552192.0,
+        "median_rss_mib": 42.48828125
+      }
+    },
+    "rg_over_blood": 0.04,
+    "fang_over_blood": 0.03,
+    "bgrep_over_blood": 0.03,
+    "rg_over_fang": 1.42,
+    "rg_over_bgrep": 1.26,
+    "blood_rss_over_rg": 4.24,
+    "rg_rss_over_blood": 0.24
+  },
+  {
+    "file": "04-alt.json",
+    "workload": null,
+    "tools": {
+      "rg": {
+        "median_s": 0.344283086,
+        "median_ms": 344.283086,
+        "median_rss_bytes": 10432512.0,
+        "median_rss_mib": 9.94921875
+      },
+      "fang-rattle-0.2.3": {
+        "median_s": 0.22947555400000003,
+        "median_ms": 229.47555400000002,
+        "median_rss_bytes": 4149248.0,
+        "median_rss_mib": 3.95703125
+      },
+      "fang-blood": {
+        "median_s": 11.136327728,
+        "median_ms": 11136.327728,
+        "median_rss_bytes": 44871680.0,
+        "median_rss_mib": 42.79296875
+      },
+      "bgrep": {
+        "median_s": 0.21397221300000002,
+        "median_ms": 213.972213,
+        "median_rss_bytes": 44154880.0,
+        "median_rss_mib": 42.109375
+      }
+    },
+    "rg_over_blood": 0.03,
+    "fang_over_blood": 0.02,
+    "bgrep_over_blood": 0.02,
+    "rg_over_fang": 1.5,
+    "rg_over_bgrep": 1.61,
+    "blood_rss_over_rg": 4.3,
+    "rg_rss_over_blood": 0.23
+  },
+  {
+    "file": "05-pcre.json",
+    "workload": null,
+    "tools": {
+      "rg": {
+        "median_s": 6.058533436,
+        "median_ms": 6058.533436000001,
+        "median_rss_bytes": 10301440.0,
+        "median_rss_mib": 9.82421875
+      },
+      "fang-rattle-0.2.3": {
+        "median_s": 0.209855914,
+        "median_ms": 209.855914,
+        "median_rss_bytes": 5136384.0,
+        "median_rss_mib": 4.8984375
+      },
+      "fang-blood": {
+        "median_s": 5.100852814,
+        "median_ms": 5100.852814,
+        "median_rss_bytes": 44666880.0,
+        "median_rss_mib": 42.59765625
+      },
+      "bgrep": {
+        "median_s": 0.21009226,
+        "median_ms": 210.09226,
+        "median_rss_bytes": 46493696.0,
+        "median_rss_mib": 44.33984375
+      }
+    },
+    "rg_over_blood": 1.19,
+    "fang_over_blood": 0.04,
+    "bgrep_over_blood": 0.04,
+    "rg_over_fang": 28.87,
+    "rg_over_bgrep": 28.84,
+    "blood_rss_over_rg": 4.34,
+    "rg_rss_over_blood": 0.23
+  }
+]

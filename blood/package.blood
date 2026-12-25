@@ -1,0 +1,15 @@
+/// Blood port of fang: recursive regex search with fang's CLI, ignore files, and output.
+Package {
+    name: "fang"
+    src: "."
+    entry: "fang.main"
+    deps: [
+        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/regex" } }
+        Dep { name: "walk", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/walk" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "xz", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/xz" } }
+        Dep { name: "lz4", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/lz4" } }
+        Dep { name: "brotli", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "8521feddc58e75ca224a7cb505c18e1646bd6d9b", path: "pkg/brotli" } }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Tty, .Clock]
+    ffi: Ffi {}
+}

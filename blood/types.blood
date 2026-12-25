@@ -1,0 +1,146 @@
+/// Built-in `-t` / `-T` file types, including fang's `rattle` type.
+namespace fang
+
+pub struct FileTypeDef {
+    pub name: str,
+    pub globs: Vec<str>,
+}
+
+pub struct TypeMatcher {
+    pub defs: Vec<FileTypeDef>,
+    pub include: Vec<str>,
+    pub exclude: Vec<str>,
+}
+
+priv fn def(move name: str, move globs: Vec<str>) -> FileTypeDef {
+    FileTypeDef { name, globs }
+}
+
+pub fn TypeMatcher.new() -> TypeMatcher {
+    let defs: Vec<FileTypeDef> = [
+        def("c", ["*.c", "*.h"]),
+        def("cpp", ["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"]),
+        def("css", ["*.css", "*.scss", "*.sass", "*.less"]),
+        def("csv", ["*.csv", "*.tsv"]),
+        def("docker", ["Dockerfile", "Dockerfile.*", "*.dockerfile"]),
+        def("elisp", ["*.el"]),
+        def("go", ["*.go"]),
+        def("graphql", ["*.graphql", "*.gql"]),
+        def("haskell", ["*.hs", "*.lhs"]),
+        def("html", ["*.html", "*.htm", "*.xhtml"]),
+        def("java", ["*.java"]),
+        def("js", ["*.js", "*.jsx", "*.mjs", "*.cjs"]),
+        def("json", ["*.json", "*.jsonl", "*.ndjson"]),
+        def("kotlin", ["*.kt", "*.kts"]),
+        def("log", ["*.log"]),
+        def("lua", ["*.lua"]),
+        def("make", ["Makefile", "makefile", "GNUmakefile", "*.mk", "*.mak"]),
+        def("md", ["*.md", "*.markdown", "*.mdx"]),
+        def("nix", ["*.nix"]),
+        def("ocaml", ["*.ml", "*.mli"]),
+        def("php", ["*.php"]),
+        def("proto", ["*.proto"]),
+        def("py", ["*.py", "*.pyi", "*.pyw"]),
+        def("rattle", ["*.rt", "*.antt"]),
+        def("ruby", ["*.rb", "*.rake", "Rakefile", "Gemfile"]),
+        def("rust", ["*.rs"]),
+        def("scala", ["*.scala", "*.sc"]),
+        def("sh", ["*.sh", "*.bash", "*.zsh", "*.ksh"]),
+        def("sql", ["*.sql"]),
+        def("swift", ["*.swift"]),
+        def("tf", ["*.tf", "*.tfvars"]),
+        def("toml", ["*.toml"]),
+        def("ts", ["*.ts", "*.tsx", "*.mts", "*.cts"]),
+        def("txt", ["*.txt"]),
+        def("vim", ["*.vim", ".vimrc"]),
+        def("xml", ["*.xml", "*.xsd", "*.xsl", "*.svg"]),
+        def("yaml", ["*.yaml", "*.yml"]),
+        def("zig", ["*.zig"]),
+    ]
+    TypeMatcher { defs, include: [], exclude: [] }
+}
+
+pub fn TypeMatcher.has_type(t: TypeMatcher, name: str) -> bool {
+    for d in t.defs {
+        if d.name == name { return true }
+    }
+    false
+}
+
+pub fn TypeMatcher.add_spec(mut t: TypeMatcher, spec: str) -> bool {
+    let colon: u64 = 0
+    let found: bool = false
+    for i in 0..spec.len() {
+        if spec.byte(i) == ':' {
+            colon = i
+            found = true
+            break
+        }
+    }
+    if !found || colon == 0 || colon + 1 >= spec.len() { return false }
+    let name: str = spec[0..colon].clone()
+    let glob: str = spec[colon + 1..spec.len()].clone()
+    for i in 0..t.defs.len() {
+        if t.defs[i].name == name {
+            t.defs[i].globs.push(glob)
+            return true
+        }
+    }
+    t.defs.push(FileTypeDef { name, globs: [glob] })
+    true
+}
+
+priv fn leaf_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn glob_leaf(pat: str, name: str) -> bool {
+    walk.glob_at_bytes(pat, std.bytes.of_str(name).view_of(), walk.CaseMode.Sensitive)
+}
+
+priv fn TypeMatcher.matches_type(t: TypeMatcher, type_name: str, file_name: str) -> bool {
+    for d in t.defs {
+        if d.name == type_name {
+            for g in d.globs {
+                if glob_leaf(g, file_name) { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn TypeMatcher.allows_file(t: TypeMatcher, path: str) -> bool {
+    let name: str = leaf_name(path)
+    if t.exclude.len() > 0 {
+        for x in t.exclude {
+            if t.matches_type(x, name) { return false }
+        }
+    }
+    if t.include.len() > 0 {
+        for x in t.include {
+            if t.matches_type(x, name) { return true }
+        }
+        return false
+    }
+    true
+}
+
+pub fn TypeMatcher.format_list(t: TypeMatcher) -> str {
+    let s: str = ""
+    for d in t.defs {
+        s.push(d.name)
+        s.push(": ")
+        for i in 0..d.globs.len() {
+            if i > 0 { s.push(", ") }
+            s.push(d.globs[i])
+        }
+        s.push("\n")
+    }
+    s
+}

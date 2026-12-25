@@ -1,0 +1,441 @@
+/// fang CLI entry: parse flags, walk paths, search, print.
+namespace fang
+
+priv fn eprint_err(msg: str) needs { std.sys.Stdio } {
+    let s: str = "fang: "
+    s.push(msg)
+    s.push("\n")
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn write_bytes(data: [u8]) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(data)).is_ok()
+}
+
+priv fn write_str(s: str) -> bool needs { std.sys.Stdio } {
+    write_bytes(std.bytes.of_str(s).view_of())
+}
+
+priv fn u64_str(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn stdin_readable() -> bool needs { std.sys.Stdio, std.os.Libc } {
+    if std.sys.Stdio.is_tty(0) { return false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ok: bool = try { std.os.Libc.fstat(0, mut st)? == 0 } catch { std.os.Errno { .. } => false }
+    if !ok { return false }
+    let kind: u16 = std.sys.stat_mode(st) & 0xF000u16
+    kind == 0x1000u16 || kind == 0x8000u16 || kind == 0xC000u16
+}
+
+priv fn display_path(root: str, path: str) -> str {
+    if root == "." || root == "./" || root == ".//" {
+        if path.starts_with("./") { return path.clone() }
+        let s: str = "./"
+        if path.starts_with(".") && path.len() > 1 && path.byte(1) == '/' {
+            return path.clone()
+        }
+        s.push(path)
+        return s
+    }
+    path.clone()
+}
+
+priv fn rel_under(root: str, path: str) -> str {
+    if path == root { return path.clone() }
+    if path.starts_with(root) {
+        let n: u64 = root.len()
+        if path.len() > n && path.byte(n) == '/' { return path[n + 1..path.len()].clone() }
+    }
+    path.clone()
+}
+
+priv fn walk_rec(o: Opts, root: str, dir: str, depth: u64, mut ig: walk.Ignore, in_repo: bool, mut files: Vec<str>) needs { std.sys.Fs } {
+    if o.max_depth is .Some(md) && depth > md { return }
+    if !o.no_ignore { load_dir_ignores(mut ig, dir, in_repo || has_git_local(dir)) }
+    let ents: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    let names: Vec<str> = []
+    for e in ents { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        if name == "." || name == ".." { continue }
+        if name == ".git" && !o.hidden { continue }
+        let hidden: bool = is_hidden_name(name)
+        if hidden && !o.hidden && o.types.include.len() == 0 && o.globs.len() == 0 { continue }
+        let path: str = if dir.ends_with("/") { let s: str = dir.clone(); s.push(name); s } else { std.path.join(dir, name) }
+        let st: std.sys.Stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { continue } }
+        let is_dir: bool = st.kind is .Dir
+        let is_file: bool = st.kind is .File
+        if st.kind is .Symlink {
+            if o.follow {
+                let st2: Option<std.sys.Stat> = (try std.sys.Fs.stat(path)).ok()
+                if st2 is .Some(s2) {
+                    is_dir = s2.kind is .Dir
+                    is_file = s2.kind is .File
+                }
+            } else {
+                continue
+            }
+        }
+        if !o.no_ignore && path_ignored(ig, path, is_dir) { continue }
+        if is_dir {
+            if o.max_depth is .Some(md) && depth + 1 > md { continue }
+            walk_rec(o, root, path, depth + 1, mut ig, in_repo, mut files)
+            continue
+        }
+        if !is_file { continue }
+        if !o.types.allows_file(path) { continue }
+        if !glob_allows(o.globs, rel_under(root, path)) { continue }
+        files.push(path)
+    }
+}
+
+priv fn has_git_local(dir: str) -> bool needs { std.sys.Fs } {
+    let g: str = std.path.join(dir, ".git")
+    std.sys.Fs.exists(g) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn collect_walk(o: Opts, root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let files: Vec<str> = []
+    let st: std.sys.Stat = std.sys.Fs.stat(root) catch { std.sys.IoError { .. } => { return files } }
+    if st.kind is .File {
+        files.push(root.clone())
+        return files
+    }
+    if st.kind is .Symlink {
+        let st2: Option<std.sys.Stat> = (try std.sys.Fs.stat(root)).ok()
+        if st2 is .Some(s2) && s2.kind is .File { files.push(root.clone()); return files }
+        if !(o.follow && st2 is .Some(s3) && s3.kind is .Dir) { return files }
+    }
+    let ig: walk.Ignore = if o.no_ignore { walk.Ignore.empty() } else { load_ancestor_ignores(root) }
+    let in_repo: bool = repo_here_or_above(root)
+    walk_rec(o, root, root, 0, mut ig, in_repo, mut files)
+    if o.sort_path { files.sort() }
+    files
+}
+
+priv fn read_input(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" { return (try std.sys.Stdio.read_all_bytes(std.u64.MAX)).ok().map { move b => std.bytes.Bytes.into_vec(move b) } }
+    (try std.sys.Fs.read(path)).ok()
+}
+
+priv fn path_sep(o: Opts) -> str {
+    if o.null_sep { "\0" } else { "\n" }
+}
+
+priv fn print_path_only(path: str, o: Opts) needs { std.sys.Stdio } {
+    let _ = write_str(path)
+    let _ = write_str(path_sep(o))
+}
+
+priv fn prefix(path: str, show_name: bool, o: Opts, line_no: u64, col: u64, offset: u64, is_ctx: bool) -> str {
+    let s: str = ""
+    let sep: str = if is_ctx { "-" } else { ":" }
+    if show_name {
+        s.push(path)
+        s.push(sep)
+    }
+    let show_n: bool = o.line_number ?? false
+    if show_n || o.vimgrep || o.column {
+        s.push(u64_str(line_no))
+        s.push(sep)
+    }
+    if o.column || o.vimgrep {
+        s.push(u64_str(col))
+        s.push(sep)
+    }
+    if o.byte_offset {
+        s.push(u64_str(offset))
+        s.push(sep)
+    }
+    s
+}
+
+priv fn emit_hit_line(path: str, show_name: bool, o: Opts, hit: Hit, engine: Engine) needs { std.sys.Stdio } {
+    if o.only_matching && !o.invert {
+        for sp in hit.spans {
+            let pfx: str = prefix(path, show_name, o, hit.line_no, sp.0 + 1, hit.offset + sp.0, false)
+            let _ = write_str(pfx)
+            let piece: [u8] = hit.line.view_of()[sp.0..sp.1]
+            let _ = write_bytes(piece)
+            let _ = write_str("\n")
+        }
+        return
+    }
+    let pfx: str = prefix(path, show_name, o, hit.line_no, hit.col, hit.offset, false)
+    let _ = write_str(pfx)
+    if o.replace is .Some(tpl) && !o.invert {
+        let replaced: Vec<u8> = replace_line(engine, hit.line.view_of(), tpl)
+        let _ = write_bytes(replaced.view_of())
+    } else {
+        let _ = write_bytes(hit.line.view_of())
+    }
+    let _ = write_str("\n")
+}
+
+priv fn json_text_field(data: [u8]) -> str {
+    let t: str = bytes_to_str(data)
+    let s: str = "{\"text\":\""
+    s.push(json_escape(t))
+    s.push("\"}")
+    s
+}
+
+priv fn emit_json_file(path: str, data: Vec<u8>, fs: FileSearch, o: Opts, engine: Engine) needs { std.sys.Stdio } {
+    let begin: str = "{\"type\":\"begin\",\"data\":{\"path\":"
+    begin.push(json_text_field(std.bytes.of_str(path).view_of()))
+    begin.push("}}\n")
+    write_str(begin)
+    for hit in fs.hits {
+        let rec: str = "{\"type\":\"match\",\"data\":{\"path\":"
+        rec.push(json_text_field(std.bytes.of_str(path).view_of()))
+        rec.push(",\"lines\":")
+        let line_nl: Vec<u8> = hit.line.clone()
+        line_nl.push('\n')
+        rec.push(json_text_field(line_nl.view_of()))
+        rec.push(",\"line_number\":")
+        rec.push(u64_str(hit.line_no))
+        rec.push(",\"absolute_offset\":")
+        rec.push(u64_str(hit.offset))
+        rec.push(",\"submatches\":[")
+        for i in 0..hit.spans.len() {
+            if i > 0 { rec.push(",") }
+            let sp: (u64, u64) = hit.spans[i]
+            rec.push("{\"match\":")
+            rec.push(json_text_field(hit.line.view_of()[sp.0..sp.1]))
+            rec.push(",\"start\":")
+            rec.push(u64_str(sp.0))
+            rec.push(",\"end\":")
+            rec.push(u64_str(sp.1))
+            rec.push("}")
+        }
+        rec.push("]}}\n")
+        write_str(rec)
+        let _ = engine
+        let _ = o
+    }
+    let end: str = "{\"type\":\"end\",\"data\":{\"path\":"
+    end.push(json_text_field(std.bytes.of_str(path).view_of()))
+    end.push(",\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0s\"},\"searches\":1,\"searches_with_match\":")
+    end.push(if fs.matched_lines > 0 { "1" } else { "0" })
+    end.push(",\"bytes_searched\":")
+    end.push(u64_str(data.len()))
+    end.push(",\"bytes_printed\":0,\"matched_lines\":")
+    end.push(u64_str(fs.matched_lines))
+    end.push(",\"matches\":")
+    end.push(u64_str(fs.match_count))
+    end.push("}}}\n")
+    let _ = write_str(end)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let args: Vec<str> = std.os.args()
+        let (o, err) = parse_args(args)
+        if err.len() > 0 { eprint_err(err); return 2 }
+        if o.help { write_str(HELP); return 0 }
+        if o.version { write_str(VERSION); return 0 }
+        if o.pcre2_version { write_str("PCRE2 10.45 compatible (fang Blood regex engine)\n"); return 0 }
+        if o.type_list { write_str(o.types.format_list()); return 0 }
+
+        if o.patterns.len() == 0 && !o.files_list {
+            eprint_err("missing pattern")
+            return 2
+        }
+
+        let engine: Engine = compile_engine(o) catch { regex.Refused { .. } => { eprint_err("invalid regex"); return 2 } }
+
+        let roots: Vec<str> = o.paths.clone()
+        let implicit_stdin: bool = false
+        if roots.len() == 0 {
+            if stdin_readable() { roots.push("-"); implicit_stdin = true }
+            else { roots.push(".") }
+        }
+
+        if o.files_list {
+            let any: bool = false
+            for r in roots {
+                let files: Vec<str> = collect_walk(o, r)
+                for f in files {
+                    print_path_only(display_path(r, f), o)
+                    any = true
+                }
+            }
+            if any { return 0 }
+            return 1
+        }
+
+        let show_name_default: bool = roots.len() > 1 || implicit_stdin == false && roots.len() == 1 && {
+            let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(roots[0])).ok()
+            st is .Some(s) && s.kind is .Dir
+        }
+        let show_name: bool = o.with_filename ?? show_name_default
+        if implicit_stdin && o.with_filename is .None { show_name = false }
+
+        let any_match: bool = false
+        let had_error: bool = false
+        let files_searched: u64 = 0
+
+        for r in roots {
+            let files: Vec<str> = if r == "-" { ["-"] } else { collect_walk(o, r) }
+            if r != "-" {
+                let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(r)).ok()
+                if st is .None { eprint_err("No such file or directory"); had_error = true; continue }
+            }
+            for f in files {
+                let raw_opt: Option<Vec<u8>> = read_input(f)
+                if raw_opt is .None { had_error = true; continue }
+                let raw: Vec<u8> = raw_opt.unwrap_or([])
+                let decoded: Vec<u8> = decode_bytes(maybe_decompress(f, raw, o.search_zip), o.no_encoding)
+                files_searched += 1
+                let named: bool = r != "-" && files.len() == 1 && {
+                    let stn: Option<std.sys.Stat> = (try std.sys.Fs.stat(r)).ok()
+                    stn is .Some(sn) && sn.kind is .File
+                }
+                if !o.text {
+                    if looks_binary(decoded.view_of()) is .Some(nul_at) {
+                        if !named && f != "-" { continue }
+                        let fs0: FileSearch = search_bytes(engine, decoded.clone(), o)
+                        if fs0.matched_lines > 0 {
+                            any_match = true
+                            if !o.quiet && !o.count && !o.count_matches && !o.files_with && !o.json {
+                                let msg: str = "binary file matches (found \"\\0\" byte around offset "
+                                msg.push(u64_str(nul_at))
+                                msg.push(")\n")
+                                let _ = write_str(msg)
+                            } else if o.count || o.count_matches || o.files_with {
+                                let disp0: str = if f == "-" { "<stdin>" } else { display_path(r, f) }
+                                if o.files_with { print_path_only(disp0, o) }
+                                else {
+                                    if show_name { let _ = write_str(disp0); let _ = write_str(":") }
+                                    let n0: u64 = if o.count_matches { fs0.match_count } else { fs0.matched_lines }
+                                    let _ = write_str(u64_str(n0))
+                                    let _ = write_str("\n")
+                                }
+                            }
+                        }
+                        continue
+                    }
+                }
+                let fs: FileSearch = search_bytes(engine, decoded, o)
+                let disp: str = if f == "-" { "<stdin>" } else { display_path(r, f) }
+                if o.quiet {
+                    if fs.matched_lines > 0 { return 0 }
+                    continue
+                }
+                if o.files_with {
+                    if fs.matched_lines > 0 { print_path_only(disp, o); any_match = true }
+                    continue
+                }
+                if o.files_without {
+                    if fs.matched_lines == 0 { print_path_only(disp, o); any_match = true }
+                    continue
+                }
+                if o.count || o.count_matches {
+                    if fs.matched_lines > 0 || o.count {
+                        if show_name { write_str(disp); write_str(":") }
+                        let n: u64 = if o.count_matches { fs.match_count } else { fs.matched_lines }
+                        if n > 0 {
+                            any_match = true
+                            let _ = write_str(u64_str(n))
+                            let _ = write_str("\n")
+                        }
+                    }
+                    continue
+                }
+                if o.json {
+                    emit_json_file(disp, decoded, fs, o, engine)
+                    if fs.matched_lines > 0 { any_match = true }
+                    continue
+                }
+                if fs.hits.len() > 0 { any_match = true }
+                if o.vimgrep {
+                    for hit in fs.hits {
+                        for sp in hit.spans {
+                            write_str(disp)
+                            write_str(":")
+                            write_str(u64_str(hit.line_no))
+                            write_str(":")
+                            write_str(u64_str(sp.0 + 1))
+                            write_str(":")
+                            write_bytes(hit.line.view_of())
+                            write_str("\n")
+                        }
+                    }
+                    continue
+                }
+                // context: simple implementation without overlap merge of before/after across hits
+                if o.before > 0 || o.after > 0 {
+                    // fall back to printing matching lines only if context reconstruction is heavy;
+                    // reconstruct from decoded lines
+                    emit_with_context(disp, show_name, o, decoded, engine)
+                    continue
+                }
+                for hit in fs.hits {
+                    emit_hit_line(disp, show_name, o, hit, engine)
+                }
+            }
+        }
+
+        if o.stats {
+            write_str("\n")
+        }
+        if had_error { return 2 }
+        if any_match { return 0 }
+        1
+    }
+}
+
+priv fn emit_with_context(path: str, show_name: bool, o: Opts, data: Vec<u8>, engine: Engine) needs { std.sys.Stdio } {
+    let view: [u8] = data.view_of()
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] == '\n' {
+            lines.push((start, i))
+            start = i + 1
+        }
+    }
+    if start < view.len() { lines.push((start, view.len())) }
+    let mark: Vec<bool> = Vec.filled<bool>(lines.len(), false)
+    let is_match: Vec<bool> = Vec.filled<bool>(lines.len(), false)
+    for li in 0..lines.len() {
+        let rec: (u64, u64) = lines[li]
+        let line: [u8] = view[rec.0..rec.1]
+        let spans: Vec<(u64, u64)> = find_spans(engine, line)
+        let matched: bool = spans.len() > 0
+        if o.invert { matched = !matched }
+        if matched {
+            is_match[li] = true
+            let lo: u64 = if li > o.before { li - o.before } else { 0 }
+            let hi: u64 = li + o.after
+            if hi >= lines.len() { hi = lines.len() - 1 }
+            for k in lo..=hi { mark[k] = true }
+        }
+    }
+    let prev: Option<u64> = .None
+    for li in 0..lines.len() {
+        if !mark[li] { continue }
+        if prev is .Some(p) && li > p + 1 { let _ = write_str("--\n") }
+        prev = .Some(li)
+        let rec: (u64, u64) = lines[li]
+        let hit: Hit = Hit {
+            line_no: li + 1,
+            col: 1,
+            offset: rec.0,
+            line: data.slice(rec.0, rec.1),
+            spans: find_spans(engine, view[rec.0..rec.1]),
+        }
+        if is_match[li] {
+            emit_hit_line(path, show_name, o, hit, engine)
+        } else {
+            let pfx: str = prefix(path, show_name, o, hit.line_no, 1, hit.offset, true)
+            let _ = write_str(pfx)
+            let _ = write_bytes(hit.line.view_of())
+            let _ = write_str("\n")
+        }
+    }
+}

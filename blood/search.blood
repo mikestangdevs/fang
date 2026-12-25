@@ -1,0 +1,303 @@
+/// Pattern compile and per-file search for the Blood fang port.
+namespace fang
+
+pub enum Engine {
+    Rx { m: regex.Matcher },
+    Pcre { m: regex.PcreMatcher },
+}
+
+pub struct Hit {
+    pub line_no: u64,
+    pub col: u64,
+    pub offset: u64,
+    pub line: Vec<u8>,
+    pub spans: Vec<(u64, u64)>,
+}
+
+priv fn join_patterns(pats: Vec<str>, fixed: bool) -> str {
+    let s: str = ""
+    for i in 0..pats.len() {
+        if i > 0 { s.push("|") }
+        s.push("(?:")
+        if fixed { s.push(escape_fixed(pats[i])) } else { s.push(pats[i]) }
+        s.push(")")
+    }
+    s
+}
+
+pub fn compile_engine(o: Opts) -> Engine fails { regex.Refused } {
+    let fold: bool = o.ignore_case || (o.smart_case && !o.case_sensitive && smart_case_on(o.patterns, o.fixed))
+    let body: str = join_patterns(o.patterns, o.fixed)
+    if o.line_regexp {
+        let t: str = "^(?:"
+        t.push(body)
+        t.push(")$")
+        body = t
+    }
+    if o.multiline {
+        let t: str = if o.dotall { "(?ms)" } else { "(?m)" }
+        t.push(body)
+        body = t
+    }
+    if fold {
+        let t: str = "(?i)"
+        t.push(body)
+        body = t
+    }
+    let use_pcre: bool = o.engine == 1
+    if o.engine == 2 {
+        // auto: try default, fall back to PCRE when default refuses
+        let compiled: Option<regex.Matcher> = (try regex.Matcher.compile(body, unicode: !o.no_unicode, word: o.word, budget: .Runtime)).ok()
+        if compiled is .Some(m) { return Engine.Rx { m } }
+        use_pcre = true
+    }
+    if use_pcre {
+        let pm: regex.PcreMatcher = regex.compile_pcre_with(body, regex.PcreOptions { case_insensitive: fold, multi_line: o.multiline, dot_all: o.dotall, crlf: false, need_captures: true })?
+        return Engine.Pcre { m: pm }
+    }
+    let m: regex.Matcher = regex.Matcher.compile(body, unicode: !o.no_unicode, word: o.word, budget: .Runtime)?
+    Engine.Rx { m }
+}
+
+priv fn line_has_nul(data: [u8]) -> Option<u64> {
+    for i in 0..data.len() {
+        if data[i] == 0u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_spans_rx(m: regex.Matcher, line: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let all: buf<regex.Span> = regex.pike_find_all_bytes(m, line)
+    for i in 0..all.len() {
+        let sp: regex.Span = all[i]
+        spans.push((sp.lo, sp.hi))
+    }
+    spans
+}
+
+priv fn find_spans_pcre(m: regex.PcreMatcher, line: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at <= line.len() {
+        if m.find_at(line, at) is .Some(sp) {
+            spans.push((sp.lo, sp.hi))
+            if sp.hi == sp.lo { at = sp.lo + 1 } else { at = sp.hi }
+        } else { break }
+        if at > line.len() { break }
+    }
+    spans
+}
+
+pub fn find_spans(e: Engine, line: [u8]) -> Vec<(u64, u64)> {
+    match e {
+        .Rx { m } => find_spans_rx(m, line),
+        .Pcre { m } => find_spans_pcre(m, line),
+    }
+}
+
+pub fn line_matches(e: Engine, line: [u8]) -> bool {
+    match e {
+        .Rx { m } => regex.is_match_bytes(m, line),
+        .Pcre { m } => m.is_match(line),
+    }
+}
+
+pub struct FileSearch {
+    pub hits: Vec<Hit>,
+    pub match_count: u64,
+    pub matched_lines: u64,
+    pub binary_offset: Option<u64>,
+    pub searched: bool,
+}
+
+priv fn split_lines(data: [u8]) -> Vec<(u64, u64, u64)> {
+    // (start, content_end, next)
+    let lines: Vec<(u64, u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == '\n' {
+            lines.push((start, i, i + 1))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < data.len() { lines.push((start, data.len(), data.len())) }
+    else if data.len() == 0 { }
+    else if start == data.len() && data.len() > 0 && data[data.len() - 1] == '\n' { }
+    lines
+}
+
+pub fn search_bytes(e: Engine, data: Vec<u8>, o: Opts) -> FileSearch {
+    let view: [u8] = data.view_of()
+    if !o.text {
+        if line_has_nul(view) is .Some(off) {
+            // search only complete lines before the NUL for walked files; caller decides
+            let _ = off
+        }
+    }
+    let hits: Vec<Hit> = []
+    let match_count: u64 = 0
+    let matched_lines: u64 = 0
+    if o.multiline {
+        let spans: Vec<(u64, u64)> = find_spans(e, view)
+        match_count = spans.len()
+        let lines: Vec<(u64, u64, u64)> = split_lines(view)
+        let line_no: u64 = 1
+        for rec in lines {
+            let start: u64 = rec.0
+            let end: u64 = rec.1
+            let hit_here: bool = false
+            let col: u64 = 1
+            for sp in spans {
+                if sp.0 < rec.2 && sp.1 > start {
+                    hit_here = true
+                    if sp.0 >= start { col = sp.0 - start + 1 }
+                    break
+                }
+            }
+            if o.invert { hit_here = !hit_here }
+            if o.max_count is .Some(0) { hit_here = false }
+            if hit_here {
+                matched_lines += 1
+                hits.push(Hit { line_no, col, offset: start, line: data.slice(start, end), spans: [] })
+                if o.max_count is .Some(mc) && matched_lines >= mc { break }
+            }
+            line_no += 1
+        }
+        return FileSearch { hits, match_count, matched_lines, binary_offset: .None, searched: true }
+    }
+    let lines: Vec<(u64, u64, u64)> = split_lines(view)
+    let line_no: u64 = 1
+    for rec in lines {
+        let start: u64 = rec.0
+        let end: u64 = rec.1
+        let line: [u8] = view[start..end]
+        let spans: Vec<(u64, u64)> = find_spans(e, line)
+        let matched: bool = spans.len() > 0
+        if o.invert { matched = !matched }
+        if o.max_count is .Some(0) { matched = false }
+        if matched {
+            matched_lines += 1
+            if o.invert { match_count += 1 } else { match_count += spans.len() }
+            let col: u64 = if spans.len() > 0 { spans[0].0 + 1 } else { 1 }
+            let off: u64 = if o.only_matching && spans.len() > 0 { start + spans[0].0 } else { start }
+            let stored: Vec<u8> = data.slice(start, end)
+            hits.push(Hit { line_no, col, offset: off, line: stored, spans })
+            if o.max_count is .Some(mc) && matched_lines >= mc { break }
+        }
+        line_no += 1
+    }
+    FileSearch { hits, match_count, matched_lines, binary_offset: .None, searched: true }
+}
+
+pub fn looks_binary(data: [u8]) -> Option<u64> {
+    line_has_nul(data)
+}
+
+pub fn bytes_to_str(data: [u8]) -> str {
+    (try std.text.from_utf8_slice(data)).unwrap_or("")
+}
+
+pub fn json_escape(s: str) -> str {
+    let o: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' { o.push("\\\"") }
+        else if b == '\\' { o.push("\\\\") }
+        else if b == '\n' { o.push("\\n") }
+        else if b == '\r' { o.push("\\r") }
+        else if b == '\t' { o.push("\\t") }
+        else if b < 0x20u8 {
+            o.push("\\u00")
+            let hex: str = "0123456789abcdef"
+            o.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+            o.push(hex[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1])
+        } else {
+            o.push(s[i..i + 1])
+        }
+    }
+    o
+}
+
+pub fn replace_line(e: Engine, line: [u8], tpl: str) -> Vec<u8> {
+    match e {
+        .Rx { m } => {
+            let hay: str = bytes_to_str(line)
+            if m.captures(hay) is .Some(_) {
+                // rebuild by walking matches
+                let out: Vec<u8> = []
+                let at: u64 = 0
+                while at <= line.len() {
+                    if m.captures_at(hay, at) is .Some(c) {
+                        if c.get(0) is .Some(sp) {
+                            for i in at..sp.lo { out.push(line[i]) }
+                            let expanded: std.bytes.Bytes = regex.expand_template(tpl, line, c)
+                            let ev: [u8] = expanded.view_of()
+                            for i in 0..ev.len() { out.push(ev[i]) }
+                            if sp.hi == sp.lo { 
+                                if sp.lo < line.len() { out.push(line[sp.lo]) }
+                                at = sp.lo + 1
+                            } else { at = sp.hi }
+                            continue
+                        }
+                    }
+                    break
+                }
+                for i in at..line.len() { out.push(line[i]) }
+                out
+            } else {
+                let copy: Vec<u8> = []
+                for i in 0..line.len() { copy.push(line[i]) }
+                copy
+            }
+        },
+        .Pcre { m } => {
+            let out: Vec<u8> = []
+            let at: u64 = 0
+            while at <= line.len() {
+                if m.find_at(line, at) is .Some(sp) {
+                    for i in at..sp.lo { out.push(line[i]) }
+                    // PCRE replace: $0 only unless captures available
+                    if m.captures_at(line, at) is .Some(groups) {
+                        let built: str = apply_pcre_template(tpl, line, groups)
+                        let bb: Vec<u8> = std.bytes.of_str(built)
+                        for i in 0..bb.len() { out.push(bb[i]) }
+                    } else {
+                        let tb: Vec<u8> = std.bytes.of_str(tpl)
+                        for i in 0..tb.len() { out.push(tb[i]) }
+                    }
+                    if sp.hi == sp.lo {
+                        if sp.lo < line.len() { out.push(line[sp.lo]) }
+                        at = sp.lo + 1
+                    } else { at = sp.hi }
+                } else { break }
+            }
+            for i in at..line.len() { out.push(line[i]) }
+            out
+        },
+    }
+}
+
+priv fn apply_pcre_template(tpl: str, line: [u8], groups: Vec<Option<regex.Span>>) -> str {
+    let o: str = ""
+    let i: u64 = 0
+    while i < tpl.len() {
+        if tpl.byte(i) == '$' && i + 1 < tpl.len() {
+            let n: u8 = tpl.byte(i + 1)
+            if n == '$' { o.push("$"); i += 2; continue }
+            if n >= '0' && n <= '9' {
+                let idx: u64 = (n - '0').to_u64()
+                if idx < groups.len() && groups[idx] is .Some(sp) {
+                    o.push(bytes_to_str(line[sp.lo..sp.hi]))
+                }
+                i += 2
+                continue
+            }
+        }
+        o.push(tpl[i..i + 1])
+        i += 1
+    }
+    o
+}

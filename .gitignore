@@ -3,6 +3,9 @@
 /bench/measure
 /kernel/*.bin
 *.bin
+/blood/fng
+/blood/fng-linux-arm64
+/blood/.blood/
 
 # temp / editor files
 *.tmp
