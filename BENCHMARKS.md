@@ -4,7 +4,38 @@ fang 0.2.3 vs ripgrep 16.0.0 (PCRE2 10.45 JIT), measured with [hyperfine](https:
 
 ![fang v0.2.3 speed and peak ram side by side vs ripgrep 16.0.0 and bgrep 0.1.9 on torvalds/linux, and vs ripgrep 16.0.0 and instantgrep v0.0.7 on golang/go](bench/results/fang-speed-ram-table-v0.2.3.png)
 
-Speed and peak ram table script: [`bench/table_v0.2.3.py`](bench/table_v0.2.3.py). The speed-only linux chart is kept at [`bench/results/fang-vs-rg-linux.png`](bench/results/fang-vs-rg-linux.png).
+Speed and peak ram picture script: [`bench/side_by_side_dec25.py`](bench/side_by_side_dec25.py). The previous table script is kept at [`bench/table_v0.2.3.py`](bench/table_v0.2.3.py). The speed-only linux chart is kept at [`bench/results/fang-vs-rg-linux.png`](bench/results/fang-vs-rg-linux.png). Median times and peak ram from the bgrep logs: [`bench/summarize_bgrep.py`](bench/summarize_bgrep.py).
+
+## fang v0.2.3 on torvalds/linux, with bgrep 0.1.9 (2026-12-25)
+
+This is the run shown in the linux half of the picture above. The 2026-12-23 table below is the earlier fang vs ripgrep run, and its times are not the same run.
+
+- **fang binary:** sha256 `f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2`. It reports `fang 0.2.3 (rattle)`. 2,553,312 bytes.
+- **ripgrep 16.0.0 binary:** rev `669cb4c755`, 5,220,648 bytes.
+- **bgrep 0.1.9 binary:** sha256 `6136bd55dc6ff473388241ff0c4adbd2a6dc852f89e6a38fc9e0ce95c330359c`, 4,451,248 bytes. Default invocation, cache off (`--cache` is opt-in).
+- **Corpus:** torvalds/linux at `a7074f67f842e58e67310f62c9c6cf7f575798ec`, 97,399 tracked files, 2.1 GB. Each command runs inside the checkout with path `.`.
+- **Machine:** Intel Xeon, 8 vCPUs, 15 GiB, Debian 13.
+- **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache. Medians of the 7 per-run wall-clock times and of `memory_peak_resident` (MiB = bytes / 1,048,576).
+- **Raw output:** [`bench/results/linux-dec25/`](bench/results/linux-dec25/). Output agreement: [`bench/results/linux-dec25/output-agreement.json`](bench/results/linux-dec25/output-agreement.json).
+
+| Workload | fang v0.2.3 | ripgrep 16.0.0 | bgrep 0.1.9 | fang peak ram | ripgrep peak ram | bgrep peak ram |
+|---|---:|---:|---:|---:|---:|---:|
+| `PM_RESUME` | 119.30 ms | 208.94 ms | 196.45 ms | 5.04 MiB | 13.32 MiB | 16.66 MiB |
+| `-n PM_RESUME` | 145.99 ms | 244.32 ms | 211.93 ms | 4.79 MiB | 13.32 MiB | 16.58 MiB |
+| `-n -i PM_RESUME` | 171.66 ms | 261.17 ms | 216.82 ms | 5.29 MiB | 13.44 MiB | 16.93 MiB |
+| `--files` | 28.74 ms | 74.44 ms | 32.65 ms | 5.41 MiB | 12.82 MiB | 11.19 MiB |
+| `PM_RESUME\|PM_SUSPEND\|PM_HIBERNATE\|PM_RESTORE` | 137.60 ms | 236.00 ms | 201.23 ms | 5.16 MiB | 13.19 MiB | 16.63 MiB |
+| 16 literals | 138.63 ms | 235.30 ms | 230.92 ms | 7.29 MiB | 13.57 MiB | 17.26 MiB |
+| 32 literals | 150.01 ms | 233.72 ms | 228.90 ms | 7.41 MiB | 13.94 MiB | 17.34 MiB |
+| 32 literals `-i` | 189.54 ms | 569.63 ms | 251.66 ms | 9.29 MiB | 14.19 MiB | 17.12 MiB |
+| `\b\w{10,}\b` | 639.20 ms | 1,090.15 ms | 984.82 ms | 278.67 MiB | 274.95 MiB | 226.61 MiB |
+| `-P '(?<=EXPORT_SYMBOL\()\w+'` | 129.81 ms | 3,078.00 ms | 181.88 ms | 6.29 MiB | 13.43 MiB | 17.20 MiB |
+| `-P '(?<=CONFIG_)[A-Z0-9_]+'` | 133.66 ms | 1,314.92 ms | 195.37 ms | 7.66 MiB | 14.94 MiB | 18.61 MiB |
+| `-P '(\w+)\s*==\s*\1'` | 269.71 ms | 737.90 ms | 218.13 ms | 6.04 MiB | 13.57 MiB | 17.31 MiB |
+
+On this run, fang is faster than bgrep on 11 of 12 workloads. bgrep is faster on `-P '(\w+)\s*==\s*\1'` (218.13 ms vs 269.71 ms). fang uses less peak ram than bgrep on 11 of 12. bgrep uses less peak ram on `\b\w{10,}\b` (226.61 MiB vs 278.67 MiB). Every measured run exited 0. A later output check found the same sorted matching lines for fang, ripgrep, and bgrep on all 12 workloads.
+
+Later repeat sessions of the close rows are in [`bench/results/bgrep-recheck/`](bench/results/bgrep-recheck/). Those repeats are not the picture. On 32 literals `-i`, fang was faster than bgrep in reruns 1 and 3 (183.64 ms vs 274.83 ms, and 192.22 ms vs 239.95 ms), and bgrep was faster in rerun 2 (215.05 ms vs 250.05 ms). On the `-P` backref, bgrep was faster in reruns 1 and 3 (220.81 ms vs 239.83 ms, and 213.96 ms vs 299.82 ms), and fang was faster in rerun 2 (214.00 ms vs 259.61 ms). On `\b\w{10,}\b`, bgrep stayed lower ram in all three reruns: 227.28, 233.04, and 226.23 MiB, vs fang 279.70, 281.67, and 275.46 MiB.
 
 ## fang v0.2.3 on torvalds/linux (2026-12-23)
 
@@ -73,6 +104,28 @@ Same golang/go comparison as 2026-12-20, rerun on fang v0.2.3. The 2026-12-20 ru
 The dash means instantgrep was not timed on that alternation, same as on 2026-12-20.
 
 Every measured run exited 0. fang and rg printed the same matching lines on all 4 workloads (108, 25,471, 26,207 and 163 lines). instantgrep printed fewer: 93, 18,052, 18,602 and 147 lines, all of them present in rg's output. Those are the same counts as the 2026-12-20 check.
+
+## fang v0.2.3 on golang/go, with bgrep 0.1.9 (2026-12-25)
+
+Same four golang/go workloads as the 2026-12-23 table, rerun with bgrep 0.1.9, fang v0.2.3, and ripgrep 16.0.0 together. The picture's golang/go half is still the 2026-12-23 instantgrep comparison, and it does not show bgrep.
+
+- **fang binary:** sha256 `f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2`. It reports `fang 0.2.3 (rattle)`.
+- **ripgrep:** ripgrep 16.0.0 (rev `669cb4c755`).
+- **bgrep 0.1.9:** sha256 `6136bd55dc6ff473388241ff0c4adbd2a6dc852f89e6a38fc9e0ce95c330359c`. Default invocation, cache off.
+- **Corpus:** golang/go at `203c30e5a71d9c7be4c271af79364a1120c6c541`, 16,818 tracked files, 207 MB. Each command runs inside the checkout with path `.`.
+- **Settings:** `hyperfine --warmup 3 --runs 7`, warm cache. Medians of the 7 per-run wall-clock times and of `memory_peak_resident` (MiB = bytes / 1,048,576).
+- **Raw output:** [`bench/results/go-bgrep-dec25/`](bench/results/go-bgrep-dec25/), including gzipped stdout.
+
+| Workload | fang v0.2.3 | ripgrep 16.0.0 | bgrep 0.1.9 | fang peak ram | ripgrep peak ram | bgrep peak ram |
+|---|---:|---:|---:|---:|---:|---:|
+| `-n -e gogo` | 22.98 ms | 41.46 ms | 27.05 ms | 8.41 MiB | 10.79 MiB | 11.38 MiB |
+| `-n -e runtime` | 25.60 ms | 38.83 ms | 24.62 ms | 9.34 MiB | 11.42 MiB | 12.16 MiB |
+| `-n -i -e runtime` | 24.57 ms | 37.81 ms | 25.08 ms | 9.54 MiB | 11.23 MiB | 11.82 MiB |
+| `-n -e 'gogo\|goready\|gosched'` | 24.41 ms | 37.57 ms | 25.70 ms | 8.18 MiB | 10.73 MiB | 11.47 MiB |
+
+On this run, fang is faster than bgrep on 3 of 4 workloads. bgrep is faster on `-n -e runtime` (24.62 ms vs 25.60 ms). fang uses less peak ram than bgrep on all 4. Every measured run exited 0. Sorted stdout matched for fang, ripgrep, and bgrep on all 4 workloads (108, 25,471, 26,207, and 163 lines).
+
+Three later reruns of `-n -e runtime` are in [`bench/results/bgrep-recheck/`](bench/results/bgrep-recheck/). fang was faster than bgrep in all three: 26.63 ms vs 31.46 ms, 25.51 ms vs 32.07 ms, and 26.35 ms vs 33.38 ms.
 
 ## fang v0.2.2 on a 700 MB single file and microsoft/vscode (2026-12-20)
 

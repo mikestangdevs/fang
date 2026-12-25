@@ -1,0 +1,248 @@
+{
+  "checked": "2026-12-25",
+  "corpus": "torvalds/linux a7074f67f842e58e67310f62c9c6cf7f575798ec",
+  "note": "Output agreement check run after the Dec 25 8:04 AM CT hyperfine timing. Each tool was run once per workload. Sorted stdout was compared. This file is not a timing log.",
+  "binaries": {
+    "fang": {
+      "version": "fang 0.2.3 (rattle)",
+      "sha256": "f3467e7adece9614cbcb6757a29fd4fffbbd6804e56e3f4b139a3fa9d593f5d2"
+    },
+    "rg": {
+      "version": "ripgrep 16.0.0 (rev 669cb4c755)"
+    },
+    "bgrep": {
+      "version": "bgrep 0.1.9",
+      "sha256": "6136bd55dc6ff473388241ff0c4adbd2a6dc852f89e6a38fc9e0ce95c330359c",
+      "cache": "off, default; --cache is opt-in"
+    }
+  },
+  "rows": [
+    {
+      "id": "01",
+      "fang": {
+        "bytes": 3206,
+        "lines": 38,
+        "sorted_sha256": "2f0d5cd9e3300d547f628bdaa7b30118a35a77b2863ad9007b470181818a294f"
+      },
+      "rg": {
+        "bytes": 3206,
+        "lines": 38,
+        "sorted_sha256": "2f0d5cd9e3300d547f628bdaa7b30118a35a77b2863ad9007b470181818a294f"
+      },
+      "bgrep": {
+        "bytes": 3206,
+        "lines": 38,
+        "sorted_sha256": "2f0d5cd9e3300d547f628bdaa7b30118a35a77b2863ad9007b470181818a294f"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "02",
+      "fang": {
+        "bytes": 3342,
+        "lines": 38,
+        "sorted_sha256": "421956db19c15b1430a83e5b69fb4eaf741e06134d74ecb08480a1ca1156add5"
+      },
+      "rg": {
+        "bytes": 3342,
+        "lines": 38,
+        "sorted_sha256": "421956db19c15b1430a83e5b69fb4eaf741e06134d74ecb08480a1ca1156add5"
+      },
+      "bgrep": {
+        "bytes": 3342,
+        "lines": 38,
+        "sorted_sha256": "421956db19c15b1430a83e5b69fb4eaf741e06134d74ecb08480a1ca1156add5"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "03",
+      "fang": {
+        "bytes": 62807,
+        "lines": 723,
+        "sorted_sha256": "bedb0fad7dda498eaad3f14a0105df18c32dfe5b9e25f57f9ca7a78723242025"
+      },
+      "rg": {
+        "bytes": 62807,
+        "lines": 723,
+        "sorted_sha256": "bedb0fad7dda498eaad3f14a0105df18c32dfe5b9e25f57f9ca7a78723242025"
+      },
+      "bgrep": {
+        "bytes": 62807,
+        "lines": 723,
+        "sorted_sha256": "bedb0fad7dda498eaad3f14a0105df18c32dfe5b9e25f57f9ca7a78723242025"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "04",
+      "fang": {
+        "bytes": 4128305,
+        "lines": 97292,
+        "sorted_sha256": "a7a0720fe6e3dfa9b61fb7d19ff51d25c2cc1075a22551ec7f466bc6d2b8992a"
+      },
+      "rg": {
+        "bytes": 4128305,
+        "lines": 97292,
+        "sorted_sha256": "a7a0720fe6e3dfa9b61fb7d19ff51d25c2cc1075a22551ec7f466bc6d2b8992a"
+      },
+      "bgrep": {
+        "bytes": 4128305,
+        "lines": 97292,
+        "sorted_sha256": "a7a0720fe6e3dfa9b61fb7d19ff51d25c2cc1075a22551ec7f466bc6d2b8992a"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "05",
+      "fang": {
+        "bytes": 39667,
+        "lines": 532,
+        "sorted_sha256": "849d79fbb1dad6361e5a338ad744b81e92146ea8da94ba1482ec8be64833b685"
+      },
+      "rg": {
+        "bytes": 39667,
+        "lines": 532,
+        "sorted_sha256": "849d79fbb1dad6361e5a338ad744b81e92146ea8da94ba1482ec8be64833b685"
+      },
+      "bgrep": {
+        "bytes": 39667,
+        "lines": 532,
+        "sorted_sha256": "849d79fbb1dad6361e5a338ad744b81e92146ea8da94ba1482ec8be64833b685"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "06",
+      "fang": {
+        "bytes": 3470946,
+        "lines": 41447,
+        "sorted_sha256": "9a6a0ac0a318f2aac9231e1ebd392afce7a20289c0efaef1af8906afd3a97dce"
+      },
+      "rg": {
+        "bytes": 3470946,
+        "lines": 41447,
+        "sorted_sha256": "9a6a0ac0a318f2aac9231e1ebd392afce7a20289c0efaef1af8906afd3a97dce"
+      },
+      "bgrep": {
+        "bytes": 3470946,
+        "lines": 41447,
+        "sorted_sha256": "9a6a0ac0a318f2aac9231e1ebd392afce7a20289c0efaef1af8906afd3a97dce"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "07",
+      "fang": {
+        "bytes": 3518340,
+        "lines": 42180,
+        "sorted_sha256": "668d102526cfe07bd73feec9b5d1e74987a57bc726e66703f300070dfec9d22e"
+      },
+      "rg": {
+        "bytes": 3518340,
+        "lines": 42180,
+        "sorted_sha256": "668d102526cfe07bd73feec9b5d1e74987a57bc726e66703f300070dfec9d22e"
+      },
+      "bgrep": {
+        "bytes": 3518340,
+        "lines": 42180,
+        "sorted_sha256": "668d102526cfe07bd73feec9b5d1e74987a57bc726e66703f300070dfec9d22e"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "08",
+      "fang": {
+        "bytes": 3798926,
+        "lines": 45092,
+        "sorted_sha256": "f2e3b4a4402bfa32fa99857cf59d58e80d91dcfd61ab84ee6aa4db9e86bd5d2e"
+      },
+      "rg": {
+        "bytes": 3798926,
+        "lines": 45092,
+        "sorted_sha256": "f2e3b4a4402bfa32fa99857cf59d58e80d91dcfd61ab84ee6aa4db9e86bd5d2e"
+      },
+      "bgrep": {
+        "bytes": 3798926,
+        "lines": 45092,
+        "sorted_sha256": "f2e3b4a4402bfa32fa99857cf59d58e80d91dcfd61ab84ee6aa4db9e86bd5d2e"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "09",
+      "fang": {
+        "bytes": 2302440072,
+        "lines": 22037851,
+        "sorted_sha256": "c5df282d9f8ad48035cf782939bad1d71f4218140381b6d79bd210b60d232612"
+      },
+      "rg": {
+        "lines": 22037851,
+        "sorted_sha256": "c5df282d9f8ad48035cf782939bad1d71f4218140381b6d79bd210b60d232612"
+      },
+      "bgrep": {
+        "lines": 22037851,
+        "sorted_sha256": "c5df282d9f8ad48035cf782939bad1d71f4218140381b6d79bd210b60d232612"
+      },
+      "sorted_equal": true,
+      "note": "Raw stdout was deleted after hashing because each file was about 2.2 GB. Sorted sha256 was computed with LC_ALL=C sort | sha256sum. fang stdout was 2302440072 bytes. rg and bgrep sizes were not recorded exactly."
+    },
+    {
+      "id": "10",
+      "fang": {
+        "bytes": 1105909,
+        "lines": 16749,
+        "sorted_sha256": "12c54af53dce97633cc06ca412498e7397c216531da9d418f0d29be56081abe9"
+      },
+      "rg": {
+        "bytes": 1105909,
+        "lines": 16749,
+        "sorted_sha256": "12c54af53dce97633cc06ca412498e7397c216531da9d418f0d29be56081abe9"
+      },
+      "bgrep": {
+        "bytes": 1105909,
+        "lines": 16749,
+        "sorted_sha256": "12c54af53dce97633cc06ca412498e7397c216531da9d418f0d29be56081abe9"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "11",
+      "fang": {
+        "bytes": 19446284,
+        "lines": 224453,
+        "sorted_sha256": "ddbf3cc0db5ceb817dc28c1b46aec90058d33d437611c7be9bff8ccac9a491d2"
+      },
+      "rg": {
+        "bytes": 19446284,
+        "lines": 224453,
+        "sorted_sha256": "ddbf3cc0db5ceb817dc28c1b46aec90058d33d437611c7be9bff8ccac9a491d2"
+      },
+      "bgrep": {
+        "bytes": 19446284,
+        "lines": 224453,
+        "sorted_sha256": "ddbf3cc0db5ceb817dc28c1b46aec90058d33d437611c7be9bff8ccac9a491d2"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "12",
+      "fang": {
+        "bytes": 893884,
+        "lines": 11557,
+        "sorted_sha256": "e4a463576356a77ca0a82097532426fd575a0e25ff097eefb6b418b451798408"
+      },
+      "rg": {
+        "bytes": 893884,
+        "lines": 11557,
+        "sorted_sha256": "e4a463576356a77ca0a82097532426fd575a0e25ff097eefb6b418b451798408"
+      },
+      "bgrep": {
+        "bytes": 893884,
+        "lines": 11557,
+        "sorted_sha256": "e4a463576356a77ca0a82097532426fd575a0e25ff097eefb6b418b451798408"
+      },
+      "sorted_equal": true
+    }
+  ]
+}

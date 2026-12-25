@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Speed and peak ram as two tables side by side. fang is the first tool column."""
 import json, statistics as st
+from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 S = 2
@@ -67,7 +68,7 @@ linux_labels = [
 
 linux = []
 for i, lab in enumerate(linux_labels, 1):
-    p = f"/tmp/bgrep-linux-dec25/{i:02d}.json"
+    p = str(Path(__file__).resolve().parent / "results" / "linux-dec25" / f"{i:02d}.json")
     linux.append((lab, {
         "fang": med_named(p, "fang"),
         "rg": med_named(p, "rg"),
@@ -76,7 +77,7 @@ for i, lab in enumerate(linux_labels, 1):
 
 go = []
 for lab, name in [("gogo", "go-rare"), ("runtime", "go-common"), ("-i runtime", "go-ci"), ("gogo|goready|gosched", "go-alt")]:
-    p = f"/workspace/fang-023-chart/go-rerun/{name}.json"
+    p = str(Path(__file__).resolve().parent / "results" / "hyperfine-json-go-v0.2.3" / f"{name}.json")
     n = len(json.load(open(p))["results"])
     cells = {"rg": med_idx(p, 0), "fang": med_idx(p, 1)}
     cells["instantgrep"] = med_idx(p, 2) if n > 2 else (None, None)
@@ -181,7 +182,7 @@ text((40, y), "instantgrep times are the shipped daemon, which reloaded its inde
 y += 28
 text((40, y), "binary size: fang v0.2.3 is 2,553,312 bytes. ripgrep 16.0.0 is 5,220,648 bytes. bgrep 0.1.9 is 4,451,248 bytes.", inter(17), MUTED)
 
-out = "/workspace/fang-bgrep-chart/speed-ram-side-by-side-dec25.png"
+out = str(Path(__file__).resolve().parent / "results" / "fang-speed-ram-table-v0.2.3.png")
 img = img.resize((W, H), Image.Resampling.LANCZOS)
 img.save(out)
 print(out, img.size)

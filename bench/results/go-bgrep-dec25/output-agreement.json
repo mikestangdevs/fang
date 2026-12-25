@@ -1,0 +1,86 @@
+{
+  "corpus": "golang/go 203c30e5a71d9c7be4c271af79364a1120c6c541",
+  "note": "Sorted stdout saved with the Dec 25 go bgrep timing run.",
+  "rows": [
+    {
+      "id": "rare",
+      "workload": "-n -e gogo",
+      "fang": {
+        "lines": 108,
+        "bytes": 8422,
+        "sorted_sha256": "b83100d5d89ee332b31af803e53875fbdf7284f9f82e55eb612ea8fde93a570f"
+      },
+      "rg": {
+        "lines": 108,
+        "bytes": 8422,
+        "sorted_sha256": "b83100d5d89ee332b31af803e53875fbdf7284f9f82e55eb612ea8fde93a570f"
+      },
+      "bgrep": {
+        "lines": 108,
+        "bytes": 8422,
+        "sorted_sha256": "b83100d5d89ee332b31af803e53875fbdf7284f9f82e55eb612ea8fde93a570f"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "common",
+      "workload": "-n -e runtime",
+      "fang": {
+        "lines": 25471,
+        "bytes": 2258025,
+        "sorted_sha256": "cd90e02e810fb569688c6dac0192accde46124414988f5bf819c05b8f7115228"
+      },
+      "rg": {
+        "lines": 25471,
+        "bytes": 2258025,
+        "sorted_sha256": "cd90e02e810fb569688c6dac0192accde46124414988f5bf819c05b8f7115228"
+      },
+      "bgrep": {
+        "lines": 25471,
+        "bytes": 2258025,
+        "sorted_sha256": "cd90e02e810fb569688c6dac0192accde46124414988f5bf819c05b8f7115228"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "ci",
+      "workload": "-n -i -e runtime",
+      "fang": {
+        "lines": 26207,
+        "bytes": 2338668,
+        "sorted_sha256": "2d15a65cef60980c7f063dde15a0c039c28c8d908a9a461b2d08f4efc7245973"
+      },
+      "rg": {
+        "lines": 26207,
+        "bytes": 2338668,
+        "sorted_sha256": "2d15a65cef60980c7f063dde15a0c039c28c8d908a9a461b2d08f4efc7245973"
+      },
+      "bgrep": {
+        "lines": 26207,
+        "bytes": 2338668,
+        "sorted_sha256": "2d15a65cef60980c7f063dde15a0c039c28c8d908a9a461b2d08f4efc7245973"
+      },
+      "sorted_equal": true
+    },
+    {
+      "id": "alt",
+      "workload": "-n -e 'gogo|goready|gosched'",
+      "fang": {
+        "lines": 163,
+        "bytes": 12002,
+        "sorted_sha256": "49bef2414ce319be2502640af926a70f1d47ed272bcb2fd715165338f4e89c17"
+      },
+      "rg": {
+        "lines": 163,
+        "bytes": 12002,
+        "sorted_sha256": "49bef2414ce319be2502640af926a70f1d47ed272bcb2fd715165338f4e89c17"
+      },
+      "bgrep": {
+        "lines": 163,
+        "bytes": 12002,
+        "sorted_sha256": "49bef2414ce319be2502640af926a70f1d47ed272bcb2fd715165338f4e89c17"
+      },
+      "sorted_equal": true
+    }
+  ]
+}
